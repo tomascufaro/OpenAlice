@@ -182,6 +182,22 @@ export const newsCollectorSchema = z.object({
       enabled: false,
     },
     {
+      name: 'Reddit r/insiderData',
+      url: 'https://www.reddit.com/r/insiderData/.rss',
+      source: 'reddit-insiderdata',
+      categories: ['reddit', 'signals', 'insider'],
+      description: 'Public Reddit discussion of insider and congressional trading leads.',
+      enabled: false,
+    },
+    {
+      name: 'Reddit r/stockstobuytoday',
+      url: 'https://www.reddit.com/r/stockstobuytoday/.rss',
+      source: 'reddit-stockstobuytoday',
+      categories: ['reddit', 'signals', 'stocks'],
+      description: 'Public Reddit stock-pick discussion; noisy discovery leads only.',
+      enabled: false,
+    },
+    {
       name: 'Reddit r/CongressStockTrading',
       url: 'https://www.reddit.com/r/CongressStockTrading/.rss',
       source: 'reddit-congressstocktrading',
