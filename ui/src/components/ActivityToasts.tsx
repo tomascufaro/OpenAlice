@@ -40,7 +40,8 @@ export function ActivityToasts() {
   }, [desktop, openOrFocus, queue, t])
   useEffect(() => {
     if (desktop || loading || error) return
-    announcements.current.accept(signals, queue, {
+    const alerts = signals.filter(signal => signal.kind !== 'news')
+    announcements.current.accept(alerts, queue, {
       t: (key, values) => t(key as `activityToast.${"agent"}`, values),
       agent: signal => sessionLabel(signal) ?? signal.agent ?? t('activityToast.agent'),
       action: signal => ({ label: t('activityToast.viewSession'), onClick: () => {

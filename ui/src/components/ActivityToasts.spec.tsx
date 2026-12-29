@@ -70,13 +70,12 @@ describe('activity bubble projection', () => {
     expect(show.mock.calls.map(call => call[1].status)).toEqual(['error', 'success'])
     expect(show.mock.calls[0][0]).not.toBe(show.mock.calls[1][0])
   })
-  it('groups new articles and atomically replaces the latest image/headline/id; large replay stays silent', () => {
+  it('keeps news silent while showing agent alerts from the same update', () => {
     const view = render(<ActivityToasts />)
-    const articles = Array.from({ length: 250 }, (_, index) => signal({ id: `news:${index}`, kind: 'news', taskId: undefined, source: 'Reuters', newsItemId: index, revision: index + 1, detail: `Headline ${index}`, image: index === 249 ? '/latest.jpg' : undefined }))
-    useActivity.mockReturnValue(data(articles)); view.rerender(<ActivityToasts />)
-    expect(show.mock.lastCall?.[1]).toMatchObject({ count: 250, articleId: 249, description: 'Headline 249', image: '/latest.jpg' })
-    const calls = show.mock.calls.length
-    useActivity.mockReturnValue(data([...articles])); view.rerender(<ActivityToasts />)
-    expect(show).toHaveBeenCalledTimes(calls)
+    const article = signal({ id: 'news:1', kind: 'news', taskId: undefined, newsItemId: 1 })
+    useActivity.mockReturnValue(data([article, signal({ revision: 2 })]))
+    view.rerender(<ActivityToasts />)
+    expect(show).toHaveBeenCalledTimes(1)
+    expect(show.mock.calls[0][1].status).toBe('running')
   })
 })
