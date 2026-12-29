@@ -1,3 +1,5 @@
+import { prepareProjectWorkspaces } from '../workspaces/project-workspace-setup.js'
+import { WorkspaceUpdateService } from '../workspaces/workspace-update-service.js'
 import { Hono, type Context } from 'hono'
 import { cors } from 'hono/cors'
 import { createAdaptorServer, serve } from '@hono/node-server'
@@ -13,17 +15,23 @@ import { createConfigRoutes, createMarketDataRoutes } from './routes/config.js'
 import { createConnectorRoutes } from './routes/connectors.js'
 import { createScheduleRoutes } from './routes/schedule.js'
 import { createIssuesRoutes } from './routes/issues.js'
+import { createDispatchRoutes } from './routes/dispatch.js'
 import { createInquiryRoutes } from './routes/inquiries.js'
 import { createTradingProxyRoutes } from './routes/trading-proxy.js'
 import { createTradingConfigRoutes } from './routes/trading-config.js'
+import { createTradingRoutes } from './routes/routes-trading.js'
+import { createSimulatorRoutes } from './routes/routes-simulator.js'
+import { createBrokerPluginRoutes } from './routes/broker.js'
 import { createToolsRoutes } from './routes/tools.js'
 import { createAgentStatusRoutes } from './routes/agent-status.js'
 import { createAgentConversationRoutes } from './routes/agent-conversations.js'
 import { createAgentRuntimeLogRoutes } from './routes/agent-runtime.js'
 import { createOfficeRoutes } from './routes/office.js'
 import { createNewsRoutes } from './routes/news.js'
+import { createNewsfeedRoutes } from './routes/newsfeed.js'
 import { createMarketRoutes } from './routes/market.js'
 import { createBarsRoutes } from './routes/bars.js'
+import { createDatafeedRoutes } from './routes/datafeed.js'
 import { createReferenceRoutes } from './routes/reference.js'
 import { createInboxRoutes } from './routes/inbox.js'
 import { createEntityRoutes } from './routes/entities.js'
@@ -33,6 +41,7 @@ import { createAliceProjectRoutes } from './routes/alice-project.js'
 import { createHarnessSurfaceRoutes } from './routes/harness-surfaces.js'
 import { createAuthRoutes } from './routes/auth.js'
 import { createPreferencesRoutes } from './routes/preferences.js'
+import { createUpdateRoutes } from './routes/updates.js'
 import { createUiLayoutRoutes } from './routes/ui-layout.js'
 import { initializeWindowsWorkspaceShellPreference } from '../core/windows-workspace-shell.js'
 import { createAuthMiddleware } from './middleware/auth.js'
@@ -52,12 +61,14 @@ export interface WorkspaceServiceRef {
 export function createWorkspaceServiceRef(): WorkspaceServiceRef {
   return { current: null }
 }
+import type { ScriptDatafeedManager } from '../domain/market-data/datafeed/index.js'
 import { createWorkspaceRoutes } from './routes/workspaces.js'
 import { createAgentRuntimeRoutes } from './routes/agent-runtimes.js'
 import { createHeadlessRoutes } from './routes/headless.js'
 import { attachWorkspacesWS, type AttachedWS } from './workspaces-ws.js'
 import { attachWorkspacesIpc, type AttachedWorkspaceIpc } from './workspaces-ipc.js'
 import { attachWebIpc, type AttachedWebIpc } from './web-ipc.js'
+import { registerCliRoutes } from '../server/cli.js'
 import { mountLocalToolGateway } from '../server/local-tool-gateway.js'
 import type { Server as HttpServer } from 'node:http'
 import { proxyHarnessSurface, attachHarnessSurfaceWS, type AttachedHarnessSurfaceWS } from './harness-surface-proxy.js'
@@ -87,6 +98,8 @@ export class WebPlugin implements Plugin {
   /** SSE clients grouped by channel ID. Default channel: 'default'. */
   private sseByChannel = new Map<string, Map<string, SSEClient>>()
   private workspaceService: WorkspaceService | null = null
+  private scriptDatafeedManager: ScriptDatafeedManager | null = null
+  private workspaceUpdates: WorkspaceUpdateService | null = null
   private workspacesWs: AttachedWS | null = null
   private workspacesIpc: AttachedWorkspaceIpc | null = null
   private webIpc: AttachedWebIpc | null = null
@@ -204,6 +217,9 @@ export class WebPlugin implements Plugin {
         inboxStore: ctx.inboxStore,
         entityStore: ctx.entityStore,
         getWorkspaceService: () => this.workspaceServiceRef?.current ?? this.workspaceService,
+        ...(ctx.scriptDatafeedManager ? { scriptDatafeedManager: ctx.scriptDatafeedManager } : {}),
+        ...(ctx.scriptNewsfeedManager ? { scriptNewsfeedManager: ctx.scriptNewsfeedManager } : {}),
+        ...(ctx.scriptBrokerManager ? { scriptBrokerManager: ctx.scriptBrokerManager } : {}),
       })
     }
 
@@ -215,7 +231,7 @@ export class WebPlugin implements Plugin {
     // Public surface (/api/auth/*, /api/version, /login, static assets, /mcp) is
     // allowlisted inside the middleware itself. Localhost requests
     // bypass when no trusted proxy is configured — preserving the
-    // zero-friction dev UX. See safe/playbooks/{01,02,03}-*.md for the
+    // zero-friction dev UX. The auth middleware spec tests are the
     // testable contract.
     const trustedProxies = (process.env['OPENALICE_TRUSTED_PROXIES'] ?? '')
       .split(',').map((s) => s.trim()).filter(Boolean)
@@ -229,6 +245,17 @@ export class WebPlugin implements Plugin {
       disabled: authDisabled,
     }))
 
+    registerCliRoutes(app, {
+      toolCenter: ctx.toolCenter,
+      workspaceToolCenter: ctx.workspaceToolCenter,
+      inboxStore: ctx.inboxStore,
+      entityStore: ctx.entityStore,
+      getWorkspaceService: () => this.workspaceServiceRef?.current ?? this.workspaceService,
+      ...(ctx.scriptDatafeedManager ? { scriptDatafeedManager: ctx.scriptDatafeedManager } : {}),
+      ...(ctx.scriptNewsfeedManager ? { scriptNewsfeedManager: ctx.scriptNewsfeedManager } : {}),
+      ...(ctx.scriptBrokerManager ? { scriptBrokerManager: ctx.scriptBrokerManager } : {}),
+    }, true)
+
     // ==================== Mount route modules ====================
     // /api/channels remains the compatibility boundary for legacy web
     // channels; Workspace Chat uses the Workspace APIs instead.
@@ -238,29 +265,46 @@ export class WebPlugin implements Plugin {
     app.route('/api/connectors', createConnectorRoutes({
       getWorkspaceService: () => this.workspaceService,
     }))
-    app.route('/api/preferences', createPreferencesRoutes())
+    app.route('/api/preferences', createPreferencesRoutes(undefined, undefined, () => {
+      void this.workspaceUpdates?.refreshAndApplyPolicy().catch((error: unknown) => {
+        console.warn('[workspace updates] Could not apply changed policy:', error)
+      })
+    }))
     app.route('/api/ui-layout', createUiLayoutRoutes())
     app.route('/api/market-data', createMarketDataRoutes(ctx))
+    app.route('/api/broker', createBrokerPluginRoutes(ctx))
     app.route('/api/trading/config', createTradingConfigRoutes(ctx))
-    // `/api/trading/*` and `/api/simulator/*` are proxied to the UTA carrier.
-    // UTA is optional, so the proxy owns the unavailable response instead of
-    // making WebPlugin startup fail.
-    const utaProxy = createTradingProxyRoutes({
-      utaBaseUrl: resolveUTAUrl(),
-      getPolicy: ctx.tradingModePolicy,
-    })
-    app.route('/api/trading', utaProxy)
-    app.route('/api/simulator', createTradingProxyRoutes({
-      utaBaseUrl: resolveUTAUrl(),
-      getPolicy: ctx.tradingModePolicy,
-    }))
+    if (ctx.inProcessUtaManager && ctx.fxService && ctx.snapshotService) {
+      const utaCtx = {
+        utaManager: ctx.inProcessUtaManager,
+        fxService: ctx.fxService,
+        snapshotService: ctx.snapshotService,
+        scriptBrokerManager: ctx.scriptBrokerManager,
+        startedAt: ctx.startedAt,
+        getPolicy: ctx.tradingModePolicy,
+      }
+      app.route('/api/trading', createTradingRoutes(utaCtx))
+      app.route('/api/simulator', createSimulatorRoutes(utaCtx))
+    } else {
+      const utaProxy = createTradingProxyRoutes({
+        utaBaseUrl: resolveUTAUrl(),
+        getPolicy: ctx.tradingModePolicy,
+      })
+      app.route('/api/trading', utaProxy)
+      app.route('/api/simulator', createTradingProxyRoutes({
+        utaBaseUrl: resolveUTAUrl(),
+        getPolicy: ctx.tradingModePolicy,
+      }))
+    }
     app.route('/api/tools', createToolsRoutes(ctx.toolCenter))
     app.route('/api/agent-status', createAgentStatusRoutes(ctx))
     app.route('/api/news', createNewsRoutes(ctx))
+    app.route('/api/newsfeed', createNewsfeedRoutes(ctx))
     app.route('/api/market', createMarketRoutes(ctx))
     app.route('/api/bars', createBarsRoutes(ctx))
+    app.route('/api/datafeed', createDatafeedRoutes(ctx))
     app.route('/api/reference', createReferenceRoutes(ctx))
-    app.route('/api/inbox', createInboxRoutes({ inboxStore: ctx.inboxStore }))
+    app.route('/api/inbox', createInboxRoutes({ inboxStore: ctx.inboxStore, resolveWorkspace: id => this.workspaceService?.resolveRuntimeWorkspace(id) ?? this.workspaceService?.registry.get(id) }))
     app.route('/api/version', createVersionRoutes())
     app.route('/api/alice-project', createAliceProjectRoutes())
 
@@ -278,8 +322,53 @@ export class WebPlugin implements Plugin {
         : {}),
       inboxStore: ctx.inboxStore,
     })
+    this.workspaceUpdates = new WorkspaceUpdateService(this.workspaceService)
+    const defaultWorkspaceService = this.workspaceService
+    const workspaceUpdates = this.workspaceUpdates
+    // Kick off Workspace auto-updates immediately on backend boot (non-blocking)
+    // so existing Workspaces receive Skills/template/Harness updates without waiting
+    // for a browser to hit `/api/updates/activate`.
+    setImmediate(() => {
+      if (this.workspaceUpdates === workspaceUpdates) workspaceUpdates.start()
+    })
+    let updatesActivated = false
+    app.route('/api/updates', createUpdateRoutes(workspaceUpdates, () => {
+      if (updatesActivated) return
+      updatesActivated = true
+      void prepareProjectWorkspaces(defaultWorkspaceService, {
+        onProgress: (workspace, error) => {
+          if (error) console.warn(`[workspace setup] ${workspace}: ${error}. Retry from Quick Start or restart the Runtime.`)
+          else console.log(`[workspace setup] Preparing ${workspace}…`)
+        },
+      }).catch((error: unknown) => console.warn('[workspace setup] Could not prepare default Workspaces:', error))
+        .finally(() => {
+          if (this.workspaceUpdates === workspaceUpdates) {
+            workspaceUpdates.start()
+            void workspaceUpdates.refreshAndApplyPolicy({ background: true }).catch(() => undefined)
+          }
+        })
+    }))
     this.workspacesIpc = attachWorkspacesIpc(this.workspaceService)
     if (this.workspaceServiceRef) this.workspaceServiceRef.current = this.workspaceService
+    if (ctx.scriptDatafeedManager) {
+      this.scriptDatafeedManager = ctx.scriptDatafeedManager
+      await ctx.scriptDatafeedManager.reload().catch((err: unknown) => {
+        console.warn('[datafeed] Failed to load custom script datafeeds:', err)
+      })
+      // Periodic low-frequency background health probe (30m interval, 15s boot delay,
+      // skips quota-limited API-key feeds and recently verified feeds).
+      ctx.scriptDatafeedManager.startHealthMonitor()
+    }
+    if (ctx.scriptNewsfeedManager) {
+      await ctx.scriptNewsfeedManager.reload().catch((err: unknown) => {
+        console.warn('[newsfeed] Failed to load custom script newsfeeds:', err)
+      })
+    }
+    if (ctx.scriptBrokerManager) {
+      await ctx.scriptBrokerManager.reload().catch((err: unknown) => {
+        console.warn('[broker] Failed to load custom broker plugins:', err)
+      })
+    }
     app.route('/api/workspaces', createWorkspaceRoutes(this.workspaceService))
     app.route('/api/harness-surfaces', createHarnessSurfaceRoutes(this.workspaceService.harnessSurfaces, {
       getGatewayPort: () => this.surfaceGatewayPort,
@@ -291,6 +380,7 @@ export class WebPlugin implements Plugin {
     app.route('/api/office', createOfficeRoutes(this.workspaceService))
     app.route('/api/schedule', createScheduleRoutes(this.workspaceService))
     app.route('/api/issues', createIssuesRoutes(this.workspaceService))
+    app.route('/api/dispatch', createDispatchRoutes(this.workspaceService))
     app.route('/api/inquiries', createInquiryRoutes({
       service: this.workspaceService,
       inboxStore: ctx.inboxStore,
@@ -300,7 +390,11 @@ export class WebPlugin implements Plugin {
     // workspace registry, which only exists once workspaceService is created.
     app.route(
       '/api/entities',
-      createEntityRoutes({ entityStore: ctx.entityStore, registry: this.workspaceService.registry }),
+      createEntityRoutes({
+        entityStore: ctx.entityStore,
+        registry: this.workspaceService.registry,
+        listActiveWorkspaces: () => this.workspaceService!.listActiveWorkspaces(),
+      }),
     )
     // Cross-namespace [[name]] resolver — entities (global store) + issues (per-
     // workspace scan) in one lookup so the UI can navigate or disambiguate a
@@ -401,6 +495,10 @@ export class WebPlugin implements Plugin {
   }
 
   async stop() {
+    this.scriptDatafeedManager?.stopHealthMonitor()
+    this.scriptDatafeedManager = null
+    this.workspaceUpdates?.stop()
+    this.workspaceUpdates = null
     this.sseByChannel.clear()
     this.webIpc?.dispose()
     this.webIpc = null

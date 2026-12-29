@@ -10,12 +10,17 @@ import { useState } from 'react'
 import { Section } from '../../components/form'
 import { formatRelativeTime } from '../../lib/intl'
 import type { SimulatorEvent } from './useSimulatorState'
+import { Button } from '../../components/ui/button'
 
 const COLLAPSED_COUNT = 5
 
 function formatTime(ts: number): string {
-  const d = new Date(ts)
-  return d.toTimeString().slice(0, 8)
+  return new Intl.DateTimeFormat(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date(ts))
 }
 
 export function EventLog({ events }: { events: SimulatorEvent[] }) {
@@ -23,10 +28,7 @@ export function EventLog({ events }: { events: SimulatorEvent[] }) {
   const visible = expanded ? events : events.slice(0, COLLAPSED_COUNT)
 
   return (
-    <Section
-      title="Event Log"
-      description="Every simulator action issued through this panel, newest first. Useful for retracing steps after a surprising state change."
-    >
+    <Section title="Event Log">
       {events.length === 0 ? (
         <p className="text-xs text-muted-foreground">No actions yet.</p>
       ) : (
@@ -35,8 +37,8 @@ export function EventLog({ events }: { events: SimulatorEvent[] }) {
             <tbody>
               {visible.map((ev) => (
                 <tr key={ev.id} className="text-foreground">
-                  <td className="py-0.5 pr-3 font-mono text-[11px] text-muted-foreground/80 w-20">{formatTime(ev.ts)}</td>
-                  <td className="py-0.5 pr-3 text-muted-foreground/60 text-[11px] w-20">{formatRelativeTime(ev.ts)}</td>
+                  <td className="py-0.5 pr-3 font-mono text-[11px] leading-[15px] tabular-nums text-muted-foreground/80 w-20">{formatTime(ev.ts)}</td>
+                  <td className="py-0.5 pr-3 text-muted-foreground/60 text-[11px] tabular-nums w-20">{formatRelativeTime(ev.ts)}</td>
                   <td className="py-0.5 pr-3">
                     <span className={ev.status === 'err' ? 'text-destructive' : 'text-foreground'}>{ev.label}</span>
                     {ev.detail && (
@@ -51,12 +53,14 @@ export function EventLog({ events }: { events: SimulatorEvent[] }) {
           </table>
 
           {events.length > COLLAPSED_COUNT && (
-            <button
+            <Button
               onClick={() => setExpanded(!expanded)}
-              className="mt-2 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+              className="mt-2 text-[11px] text-muted-foreground"
+              variant="ghost"
+              size="xs"
             >
               {expanded ? `Collapse (${COLLAPSED_COUNT})` : `Show all (${events.length})`}
-            </button>
+            </Button>
           )}
         </>
       )}

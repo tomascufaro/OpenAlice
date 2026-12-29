@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { BarsResponse } from '../../api/market'
@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   candleSetData: vi.fn(),
   volumeSetData: vi.fn(),
   fitContent: vi.fn(),
+  createChartOpts: [] as Array<Record<string, unknown>>,
+  chartApplyOptions: vi.fn(),
 }))
 
 vi.mock('../../api/market', async (importOriginal) => {
@@ -39,7 +41,8 @@ vi.mock('../../theme/semanticColors', () => ({
 vi.mock('lightweight-charts', () => ({
   CandlestickSeries: 'CandlestickSeries',
   HistogramSeries: 'HistogramSeries',
-  createChart: () => {
+  createChart: (_el: unknown, opts: Record<string, unknown>) => {
+    mocks.createChartOpts.push(opts)
     const timeScale = {
       applyOptions: vi.fn(),
       fitContent: mocks.fitContent,
@@ -49,6 +52,7 @@ vi.mock('lightweight-charts', () => ({
         priceScale: () => ({ applyOptions: vi.fn() }),
         setData: series === 'CandlestickSeries' ? mocks.candleSetData : mocks.volumeSetData,
       }),
+      applyOptions: mocks.chartApplyOptions,
       remove: vi.fn(),
       timeScale: () => timeScale,
     }
@@ -74,6 +78,7 @@ function response(symbol: string, barId: string): BarsResponse {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.createChartOpts.length = 0
   mocks.searchSources.mockResolvedValue({ candidates: [], count: 0 })
 })
 
@@ -230,4 +235,55 @@ describe('KlinePanel chart controls', () => {
       expect(mocks.bars).toHaveBeenCalledWith(expect.objectContaining({ interval: '1h' }))
     })
   })
+})
+
+it('renders timezone-bearing intraday bars as finite chart timestamps', async () => {
+  const data = response('AAPL', 'yfinance|AAPL')
+  data.results![0].date = '2026-07-17T13:30:00.000Z'
+  mocks.bars.mockResolvedValue(data)
+  render(<MemoryRouter><KlinePanel selection={{ symbol: 'AAPL', assetClass: 'equity' }} /></MemoryRouter>)
+  await waitFor(() => expect(mocks.candleSetData).toHaveBeenCalledWith([expect.objectContaining({ time: Date.parse('2026-07-17T13:30:00Z') / 1000 })]))
+})
+
+function CurrentRoute() { const location = useLocation(); return <output data-testid="route">{location.pathname}</output> }
+
+it('switches to a usable minute window from a stale workspace route', async () => {
+  mocks.bars.mockResolvedValue(response('AAPL', 'yfinance|AAPL'))
+  render(<MemoryRouter initialEntries={['/chat/workspaces/old/details']}><CurrentRoute /><KlinePanel selection={{ symbol: 'AAPL', assetClass: 'equity' }} /></MemoryRouter>)
+  fireEvent.click(screen.getByRole('button', { name: '5m' }))
+  await waitFor(() => expect(mocks.bars).toHaveBeenLastCalledWith(expect.objectContaining({ interval: '5m', start: expect.any(String) })))
+  expect(screen.getByRole('button', { name: '1M' }).getAttribute('aria-pressed')).toBe('true')
+  expect(screen.getByTestId('route').textContent).toBe('/market/equity/AAPL')
+})
+
+it('explains a newer rejected candle without substituting it into the chart', async () => {
+  const data = response('AAPL', 'yfinance|AAPL')
+  data.meta!.quality = { scope: 'fetched_window_before_count', inspectedRows: 2, excludedRows: 1, latestExcludedRecordAt: '2026-07-18', latestExcludedFields: ['close'], reason: 'missing_or_non_finite_ohlc' }
+  mocks.bars.mockResolvedValue(data)
+  render(<MemoryRouter><KlinePanel selection={{ symbol: 'AAPL', assetClass: 'equity' }} source="yfinance|AAPL" /></MemoryRouter>)
+  expect((await screen.findByRole('status')).textContent).toContain('2026-07-18 (close missing or invalid)')
+  expect(screen.getByText('Latest record: 2026-07-17')).toBeTruthy()
+})
+
+it('passes explicit localization.locale into lightweight-charts so date ticks follow UI language', async () => {
+  mocks.bars.mockResolvedValue(response('AAPL', 'yfinance|AAPL'))
+  render(<MemoryRouter><KlinePanel selection={{ symbol: 'AAPL', assetClass: 'equity' }} source="yfinance|AAPL" /></MemoryRouter>)
+  expect(mocks.createChartOpts[0]).toMatchObject({
+    localization: { locale: expect.any(String) },
+  })
+  expect(mocks.chartApplyOptions).toHaveBeenCalledWith({
+    localization: { locale: expect.any(String) },
+  })
+})
+
+it('embedded market references stay in chat and request 300 exact-source bars', async () => {
+  mocks.bars.mockResolvedValue(response('AAPL', 'yfinance|AAPL'))
+  function Location() { return <output data-testid="location">{useLocation().pathname}</output> }
+  render(<MemoryRouter initialEntries={['/chat/workspaces/test/s/session']}><Location /><KlinePanel selection={null} source="yfinance|AAPL" embeddedInterval="1d" /></MemoryRouter>)
+  await waitFor(() => expect(mocks.bars).toHaveBeenCalledWith({ barId: 'yfinance|AAPL', interval: '1d', count: 300 }))
+  expect(mocks.searchSources).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: '4h' }))
+  await waitFor(() => expect(mocks.bars).toHaveBeenLastCalledWith({ barId: 'yfinance|AAPL', interval: '4h', count: 300 }))
+  expect(screen.getByTestId('location').textContent).toBe('/chat/workspaces/test/s/session')
+  expect(screen.queryByRole('radiogroup', { name: 'Range' })).toBeNull()
 })

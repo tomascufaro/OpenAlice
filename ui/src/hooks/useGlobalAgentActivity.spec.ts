@@ -4,10 +4,10 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentRuntimeEvent } from '../api/agentRuntimeLog'
-import type { InboxEntry } from '../api/inbox'
 import {
   conversationActivityFilter,
   inboxActivityFilter,
+  newsActivityFilter,
   projectGlobalActivity,
   sonnerTestActivityFilter,
   summarizeAgentActivity,
@@ -16,12 +16,10 @@ import {
 } from './useGlobalAgentActivity'
 
 const queryRuntime = vi.fn()
-const queryInbox = vi.fn()
 
 vi.mock('../api', () => ({
   api: {
-    agentRuntime: { query: (...args: unknown[]) => queryRuntime(...args) },
-    inbox: { history: (...args: unknown[]) => queryInbox(...args) },
+    productActivity: { query: (...args: unknown[]) => queryRuntime(...args) },
   },
 }))
 
@@ -58,25 +56,8 @@ function conversationCause() {
   }
 }
 
-function inboxEntry(overrides: Partial<InboxEntry> = {}): InboxEntry {
-  return {
-    id: 'inbox-1',
-    ts: 10_000,
-    workspaceId: 'chat-1',
-    comments: 'Done',
-    origin: {
-      kind: 'headless',
-      agent: 'pi',
-      runId: 'task-1',
-      resumeId: 'resume-1',
-    },
-    ...overrides,
-  }
-}
-
 beforeEach(() => {
   queryRuntime.mockReset()
-  queryInbox.mockReset()
 })
 
 describe('global activity filters', () => {
@@ -100,7 +81,6 @@ describe('global activity filters', () => {
           toolStatus: 'running',
         }),
       ],
-      inboxEntries: [],
     }
 
     expect(conversationActivityFilter.project(sources, 5_000)).toEqual([
@@ -113,16 +93,14 @@ describe('global activity filters', () => {
     ])
   })
 
-  it('removes completed or paused scheduling and retains recent failures as the same signal family', () => {
+  it('projects distinct terminal states and retains recent failures as the same signal family', () => {
     const started = event(1, 'runtime.started', { cause: conversationCause() })
     expect(conversationActivityFilter.project({
       runtimeEvents: [started, event(2, 'runtime.stopped', { status: 'paused' })],
-      inboxEntries: [],
-    }, 2_000)).toEqual([])
+    }, 2_000)).toEqual([expect.objectContaining({ kind: 'conversation-paused' })])
 
     expect(conversationActivityFilter.project({
       runtimeEvents: [started, event(2, 'runtime.stopped', { status: 'failed', error: 'no auth' })],
-      inboxEntries: [],
     }, 2_000)).toEqual([
       expect.objectContaining({
         id: 'conversation-failed:task:task-1',
@@ -132,20 +110,65 @@ describe('global activity filters', () => {
     ])
   })
 
+  it('does not classify recoverable tool errors as terminal failure and resets a taskless restart', () => {
+    const started = event(1, 'runtime.started', { taskId: undefined, cause: conversationCause() })
+    const recoverable = event(2, 'runtime.turn.error', { taskId: undefined, message: 'Tool recovered' })
+    const first = conversationActivityFilter.project({ runtimeEvents: [started, recoverable] }, 2_000)
+    expect(first[0]).toMatchObject({ kind: 'conversation', revision: 1 })
+    const restarted = conversationActivityFilter.project({ runtimeEvents: [started, event(3, 'runtime.stopped', { taskId: undefined, status: 'done' }), event(4, 'runtime.started', { taskId: undefined, cause: conversationCause() })] }, 4_000)
+    expect(restarted[0]).toMatchObject({ kind: 'conversation', revision: 4 })
+    expect(restarted[0].operationId).not.toBe(first[0].operationId)
+  })
+
+  it('distinguishes launch failure, rejection, success, interruption and pause', () => {
+    const started = event(1, 'runtime.started', { cause: conversationCause() })
+    for (const status of ['done', 'interrupted', 'paused'] as const) {
+      const result = conversationActivityFilter.project({ runtimeEvents: [started, event(2, 'runtime.stopped', { status })] }, 2_000)
+      expect(result[0].kind).toBe(status === 'done' ? 'conversation-completed' : `conversation-${status}`)
+    }
+    for (const [type, failureKind] of [['runtime.spawn_failed', 'spawn'], ['runtime.rejected', 'rejected']] as const) {
+      expect(conversationActivityFilter.project({ runtimeEvents: [started, event(2, type, { error: 'No auth', reason: 'Busy' })] }, 2_000)[0]).toMatchObject({ kind: 'conversation-failed', failureKind })
+    }
+  })
+
   it('surfaces only recent Agent-originated Inbox deliveries', () => {
     expect(inboxActivityFilter.project({
-      runtimeEvents: [],
-      inboxEntries: [
-        inboxEntry(),
-        inboxEntry({ id: 'manual', origin: { kind: 'manual', agent: 'human' } }),
-        inboxEntry({ id: 'old', ts: 1_000 }),
-        inboxEntry({ id: 'anonymous', origin: undefined }),
+      runtimeEvents: [
+        event(10, 'inbox.received', {
+          workspaceId: 'chat-1', inboxEntryId: 'inbox-1', agent: 'pi',
+          originKind: 'headless', resumeId: 'resume-1', taskId: 'task-1',
+        }, 10_000),
+        event(11, 'inbox.received', {
+          inboxEntryId: 'manual', agent: 'human', originKind: 'manual',
+        }, 10_000),
+        event(12, 'inbox.received', { inboxEntryId: 'old', agent: 'pi' }, 1_000),
+        event(13, 'inbox.received', { inboxEntryId: 'anonymous', agent: undefined }, 10_000),
       ],
     }, 15_000)).toEqual([
       expect.objectContaining({
         id: 'inbox:inbox-1',
         kind: 'inbox',
         inboxEntryId: 'inbox-1',
+      }),
+    ])
+  })
+
+  it('projects each recently ingested News item as its own activity fact', () => {
+    expect(newsActivityFilter.project({
+      runtimeEvents: [event(20, 'news.ingested', {
+        workspaceId: undefined,
+        resumeId: undefined,
+        agent: undefined,
+        newsItemId: 42,
+        title: 'Markets reopen after holiday',
+        source: 'Reuters', image: 'https://cdn.example.com/photo.jpg',
+      }, 10_000)],
+    }, 11_000)).toEqual([
+      expect.objectContaining({
+        id: 'news:42',
+        kind: 'news',
+        detail: 'Markets reopen after holiday',
+        source: 'Reuters', image: 'https://cdn.example.com/photo.jpg',
       }),
     ])
   })
@@ -162,7 +185,7 @@ describe('global activity filters', () => {
       }],
     }
     const signals = projectGlobalActivity(
-      { runtimeEvents: [], inboxEntries: [] },
+      { runtimeEvents: [] },
       10_000,
       [customFilter],
     )
@@ -187,7 +210,6 @@ describe('global activity filters', () => {
           message: 'Sonner success test',
         }, 10_000),
       ],
-      inboxEntries: [],
     }
 
     expect(sonnerTestActivityFilter.project(sources, 11_000)).toEqual([
@@ -201,33 +223,32 @@ describe('global activity filters', () => {
 })
 
 describe('useGlobalAgentActivity', () => {
-  it('combines incremental runtime events with Inbox deliveries and preserves data on partial failure', async () => {
+  it('combines incremental product activity events and preserves data on failure', async () => {
     const now = Date.now()
     queryRuntime
       .mockResolvedValueOnce({
-        entries: [event(2, 'runtime.started', { cause: conversationCause() }, now)],
-        lastSeq: 2,
+        entries: [
+          event(2, 'runtime.started', { cause: conversationCause() }, now),
+          event(4, 'inbox.received', {
+            inboxEntryId: 'inbox-1', agent: 'pi', originKind: 'headless',
+          }, now),
+        ],
+        lastSeq: 4,
       })
       .mockResolvedValueOnce({
         entries: [event(3, 'runtime.turn.tool', { toolName: 'bash', toolStatus: 'running' }, now + 1_000)],
         lastSeq: 3,
       })
       .mockRejectedValueOnce(new Error('runtime offline'))
-    queryInbox
-      .mockResolvedValueOnce({ entries: [inboxEntry({ ts: now })], hasMore: false })
-      .mockResolvedValueOnce({ entries: [inboxEntry({ ts: now })], hasMore: false })
-      .mockResolvedValueOnce({ entries: [inboxEntry({ ts: now })], hasMore: false })
-
     const { result, unmount } = renderHook(() => useGlobalAgentActivity())
     await waitFor(() => expect(result.current.loading).toBe(false))
     expect(queryRuntime).toHaveBeenCalledWith({ page: 1, pageSize: 100 })
-    expect(queryInbox).toHaveBeenCalledWith({ limit: 25 })
     expect(result.current.signals.map((signal) => signal.kind).sort()).toEqual(['conversation', 'inbox'])
 
     await act(async () => {
       await result.current.refresh()
     })
-    expect(queryRuntime).toHaveBeenLastCalledWith({ afterSeq: 2, limit: 100 })
+    expect(queryRuntime).toHaveBeenLastCalledWith({ afterSeq: 4, limit: 100 })
     expect(result.current.signals.find((signal) => signal.kind === 'conversation')?.revision).toBe(2)
 
     await act(async () => {
@@ -236,5 +257,35 @@ describe('useGlobalAgentActivity', () => {
     expect(result.current.error).toBe('runtime offline')
     expect(result.current.signals).toHaveLength(2)
     unmount()
+  })
+
+  it('skips interval polling while hidden and refreshes when visible again', async () => {
+    vi.useFakeTimers()
+    const visibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    try {
+      queryRuntime.mockResolvedValue({ entries: [], lastSeq: 0 })
+      const { unmount } = renderHook(() => useGlobalAgentActivity())
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(queryRuntime).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      await act(async () => {
+        vi.advanceTimersByTime(8_000)
+      })
+      expect(queryRuntime).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      expect(queryRuntime).toHaveBeenCalledTimes(2)
+      unmount()
+    } finally {
+      if (visibility) Object.defineProperty(document, 'visibilityState', visibility)
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      vi.useRealTimers()
+    }
   })
 })

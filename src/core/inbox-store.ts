@@ -1,42 +1,8 @@
-/**
- * InboxStore — workspace-anchored push surface, Linear-inbox model.
- *
- * Atomic concept here is the **Workspace**, not Linear's "Issue". The
- * workspace's author (the AI agent) lives inside the workspace, and its
- * work product is the workspace folder's files — not single comments
- * authored at notification time. So an inbox entry carries:
- *
- *   - `docs`     pointers to files in the workspace ("go read these")
- *                — rendered live at view time, never snapshotted
- *   - `comments` the agent's voice — markdown, the actual message body
- *                ("hey boss, here's what I want to say about it")
- *
- * Both are optional but at least one must be present. Pointer-only on
- * docs is deliberate (matches Linear's "inbox row is a notification, the
- * issue is the SOR"): the workspace folder is its own version-controlled
- * source of truth, so snapshotting into the inbox would just create a
- * stale parallel copy. Workspace deletion → inbox tombstones; that's
- * correct semantics, not a lifecycle bug.
- *
- * v0.5 contract: append-only JSONL at `data/inbox/entries.jsonl`,
- * `workspaceId` required, at least one of {docs, comments} required.
- * No connector subscription, no outputGate, no dedup.
- *
- * Read/unread is deliberately NOT written back into entries.jsonl. An entry is
- * the immutable notification record; read state is mutable user-attention state
- * and lives beside it in `data/inbox/read-state.json`. Keeping the two files
- * separate preserves append-only inbox history while making read state shared
- * across Electron, browser, and any other client using the same data root.
- *
- * Write path: the production writer is the `inbox_push` MCP tool
- * (`tool/inbox-push.ts`), workspace-scoped via WorkspaceToolCenter at
- * `/mcp/:wsId` — the agent inside a workspace calls it; the wsId is
- * bound by the router, never supplied by the agent. The dev `/seed`
- * HTTP endpoint remains for manual/testing appends.
- */
+/** Immutable Markdown notifications with live source-Workspace file references.
+ * Read state lives separately in read-state.json. */
 
 import { randomUUID } from 'node:crypto'
-import { readFile, appendFile, mkdir, writeFile, rename } from 'node:fs/promises'
+import { readFile, appendFile, mkdir, writeFile, rename, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dataPath } from '@/core/paths.js'
 import { EventEmitter } from 'node:events'
@@ -88,11 +54,10 @@ export interface InboxInput {
   /** Display snapshot of the workspace label. Optional; readers fall
    *  back to workspaceId. */
   workspaceLabel?: string
-  /** Workspace files to render. Each entry is a pointer — content is
-   *  fetched live from the workspace folder at view time. */
-  docs?: InboxDoc[]
-  /** Agent's message body (markdown). Renders below docs. */
-  comments?: string
+  /** Markdown, frozen at publication. File references remain live. */
+  body: string
+  /** Published file fingerprints; paths are derived from body. */
+  fileRevisions?: Record<string, string>
   /** Agent-INVISIBLE provenance, stamped server-side from the spawn-injected
    *  run header (never supplied by the agent). Optional + additive: old JSONL
    *  entries parse with `origin === undefined`, so NO migration is needed. */
@@ -113,13 +78,21 @@ export interface InboxReadOpts {
   unread?: boolean
 }
 
+export interface InboxBulkReadResult {
+  unreadCount: number
+  ids: string[]
+  readAt: number
+}
+
 export interface IInboxStore {
   append(input: InboxInput): Promise<InboxEntry>
-  read(opts?: InboxReadOpts): Promise<{ entries: InboxEntry[]; hasMore: boolean }>
+  read(opts?: InboxReadOpts): Promise<{ entries: InboxEntry[]; hasMore: boolean; unreadCount: number }>
   /** Point lookup for business actions such as "ask this entry's sender". */
   get(id: string): Promise<InboxEntry | null>
   /** Mark an entry read. Returns false when the entry id does not exist. */
   markRead(id: string, readAt?: number): Promise<boolean>
+  /** Snapshot all existing unread entries, excluding active review targets. */
+  markAllRead(excludeIds?: readonly string[]): Promise<InboxBulkReadResult>
   /** Mark an entry unread. Returns false when the entry id does not exist. */
   markUnread(id: string): Promise<boolean>
   /** Hard-delete an entry by id. Returns true if removed, false if no
@@ -128,6 +101,8 @@ export interface IInboxStore {
   onAppended(listener: (entry: InboxEntry) => void): () => void
   /** Subscribe to live removals. Returns a dispose function. */
   onRemoved(listener: (id: string) => void): () => void
+  /** Lightweight content/read-state revision token for HTTP ETag/304 checks. */
+  fingerprint?(): Promise<string>
 }
 
 const INBOX_FILE = dataPath('inbox', 'entries.jsonl')
@@ -146,17 +121,8 @@ function validateInput(input: InboxInput): void {
   if (!input.workspaceId) {
     throw new Error('InboxStore.append: workspaceId is required')
   }
-  const hasDocs = (input.docs?.length ?? 0) > 0
-  const hasComments = (input.comments ?? '').trim().length > 0
-  if (!hasDocs && !hasComments) {
-    throw new Error('InboxStore.append: at least one of docs or comments must be present')
-  }
-  if (input.docs) {
-    for (const d of input.docs) {
-      if (!d.path || typeof d.path !== 'string') {
-        throw new Error('InboxStore.append: each doc must have a non-empty `path` string')
-      }
-    }
+  if (typeof input.body !== 'string' || !input.body.trim()) {
+    throw new Error('InboxStore.append: non-empty body is required')
   }
 }
 
@@ -167,12 +133,39 @@ export interface InboxStoreOptions {
   readStatePath?: string
 }
 
+interface FileStatSig {
+  mtimeMs: number
+  size: number
+  ino: number
+}
+
+function sameFileStat(a: FileStatSig | null, b: FileStatSig | null): boolean {
+  if (!a || !b) return false
+  return a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino
+}
+
+async function statSig(path: string): Promise<FileStatSig | null> {
+  try {
+    const info = await stat(path)
+    return { mtimeMs: info.mtimeMs, size: info.size, ino: info.ino }
+  } catch (err: unknown) {
+    if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null
+    }
+    throw err
+  }
+}
+
 export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
   const filePath = opts.filePath ?? INBOX_FILE
   const readStatePath = opts.readStatePath ?? INBOX_READ_STATE_FILE
   const emitter = new EventEmitter()
   emitter.setMaxListeners(50)
   let readStateQueue: Promise<void> = Promise.resolve()
+
+  let localVersion = 0
+  let entriesCache: { sig: FileStatSig; entries: InboxEntry[]; byId: Map<string, InboxEntry>; hasMalformed: boolean } | null = null
+  let readStateCache: { sig: FileStatSig; state: InboxReadStateFile } | null = null
 
   function withReadStateLock<T>(fn: () => Promise<T>): Promise<T> {
     const run = readStateQueue.then(fn, fn)
@@ -184,20 +177,37 @@ export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
   }
 
   async function readReadState(): Promise<InboxReadStateFile> {
+    if (readStateCache) {
+      const currentSig = await statSig(readStatePath)
+      if (sameFileStat(readStateCache.sig, currentSig)) {
+        return { version: 1, read: { ...readStateCache.state.read } }
+      }
+      if (!currentSig) {
+        readStateCache = null
+        return { ...EMPTY_READ_STATE, read: {} }
+      }
+    }
+
     let raw: string
     try {
       raw = await readFile(readStatePath, 'utf-8')
     } catch (err: unknown) {
       if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+        readStateCache = null
         return { ...EMPTY_READ_STATE, read: {} }
       }
       throw err
     }
     const parsed = JSON.parse(raw) as Partial<InboxReadStateFile>
-    return {
+    const state: InboxReadStateFile = {
       version: 1,
-      read: parsed.read && typeof parsed.read === 'object' ? parsed.read : {},
+      read: parsed.read && typeof parsed.read === 'object' ? { ...parsed.read } : {},
     }
+    const sig = await statSig(readStatePath)
+    if (sig) {
+      readStateCache = { sig, state: { version: 1, read: { ...state.read } } }
+    }
+    return state
   }
 
   async function writeReadState(state: InboxReadStateFile): Promise<void> {
@@ -205,29 +215,59 @@ export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
     const tmp = `${readStatePath}.tmp`
     await writeFile(tmp, JSON.stringify(state, null, 2) + '\n', 'utf-8')
     await rename(tmp, readStatePath)
+    localVersion++
+    const sig = await statSig(readStatePath)
+    readStateCache = sig ? { sig, state: { version: 1, read: { ...state.read } } } : null
   }
 
-  async function entryExists(id: string): Promise<boolean> {
+  async function loadEntries(tolerateMalformed: boolean): Promise<{ entries: InboxEntry[]; byId: Map<string, InboxEntry> } | null> {
+    if (entriesCache && (tolerateMalformed || !entriesCache.hasMalformed)) {
+      const currentSig = await statSig(filePath)
+      if (sameFileStat(entriesCache.sig, currentSig)) {
+        return { entries: entriesCache.entries, byId: entriesCache.byId }
+      }
+      if (!currentSig) {
+        entriesCache = null
+        return null
+      }
+    }
+
     let raw: string
     try {
       raw = await readFile(filePath, 'utf-8')
     } catch (err: unknown) {
       if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return false
+        entriesCache = null
+        return null
       }
       throw err
     }
+
+    const entries: InboxEntry[] = []
+    const byId = new Map<string, InboxEntry>()
+    let hasMalformed = false
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue
       try {
         const entry = JSON.parse(line) as InboxEntry
-        if (entry.id === id) return true
-      } catch {
-        // Ignore malformed lines here; read/delete preserve or surface them
-        // according to their own contracts.
+        entries.push(entry)
+        if (!byId.has(entry.id)) byId.set(entry.id, entry)
+      } catch (err) {
+        if (!tolerateMalformed) throw err
+        hasMalformed = true
       }
     }
-    return false
+
+    const sig = await statSig(filePath)
+    if (sig) {
+      entriesCache = { sig, entries, byId, hasMalformed }
+    }
+    return { entries, byId }
+  }
+
+  async function entryExists(id: string): Promise<boolean> {
+    const loaded = await loadEntries(true)
+    return loaded ? loaded.byId.has(id) : false
   }
 
   async function append(input: InboxInput): Promise<InboxEntry> {
@@ -239,32 +279,28 @@ export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
     }
     await mkdir(dirname(filePath), { recursive: true })
     await appendFile(filePath, JSON.stringify(entry) + '\n')
+    localVersion++
+    // Invalidate so the next read observes any concurrent external writes too.
+    entriesCache = null
     emitter.emit('appended', entry)
     return entry
   }
 
-  async function read(opts: InboxReadOpts = {}): Promise<{ entries: InboxEntry[]; hasMore: boolean }> {
-    let raw: string
-    try {
-      raw = await readFile(filePath, 'utf-8')
-    } catch (err: unknown) {
-      if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { entries: [], hasMore: false }
-      }
-      throw err
+  async function read(opts: InboxReadOpts = {}): Promise<{ entries: InboxEntry[]; hasMore: boolean; unreadCount: number }> {
+    const loaded = await loadEntries(false)
+    if (!loaded) {
+      return { entries: [], hasMore: false, unreadCount: 0 }
     }
 
     const readState = await readReadState()
-    let all = raw
-      .split('\n')
-      .filter((l) => l.trim())
-      .map((l) => {
-        const entry = JSON.parse(l) as InboxEntry
-        const readAt = readState.read[entry.id]
-        return typeof readAt === 'number' && Number.isFinite(readAt) && readAt > 0
-          ? { ...entry, readAt }
-          : entry
-      })
+    let all = loaded.entries.map((entry) => {
+      const readAt = readState.read[entry.id]
+      return typeof readAt === 'number' && Number.isFinite(readAt) && readAt > 0
+        ? { ...entry, readAt }
+        : entry
+    })
+
+    const unreadCount = all.filter((entry) => !entry.readAt).length
 
     if (opts.workspaceId) {
       all = all.filter((e) => e.workspaceId === opts.workspaceId)
@@ -283,29 +319,18 @@ export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
     const window = scoped.slice(-limit)
     const entries = [...window].reverse()
     const hasMore = window.length < scoped.length
-    return { entries, hasMore }
+    return { entries, hasMore, unreadCount }
   }
 
   async function get(id: string): Promise<InboxEntry | null> {
-    let raw: string
-    try {
-      raw = await readFile(filePath, 'utf-8')
-    } catch (err: unknown) {
-      if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return null
-      }
-      throw err
-    }
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue
-      try {
-        const entry = JSON.parse(line) as InboxEntry
-        if (entry.id === id) return entry
-      } catch {
-        // A malformed sibling entry must not hide a later valid id.
-      }
-    }
-    return null
+    const loaded = await loadEntries(true)
+    const entry = loaded?.byId.get(id)
+    if (!entry) return null
+    const readState = await readReadState()
+    const readAt = readState.read[id]
+    return typeof readAt === 'number' && Number.isFinite(readAt) && readAt > 0
+      ? { ...entry, readAt }
+      : entry
   }
 
   async function markRead(id: string, readAt = Date.now()): Promise<boolean> {
@@ -316,6 +341,27 @@ export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
       await writeReadState(state)
     })
     return true
+  }
+
+  async function markAllRead(excludeIds: readonly string[] = []): Promise<InboxBulkReadResult> {
+    // Capture IDs before waiting for another writer. Later appends are never
+    // covered by a timestamp watermark or a second history scan.
+    const snapshot = await read({ limit: Number.MAX_SAFE_INTEGER, unread: true })
+    const excluded = new Set(excludeIds)
+    const candidates = snapshot.entries.filter((entry) => !excluded.has(entry.id))
+    return withReadStateLock(async () => {
+      const state = await readReadState()
+      // Re-read only to count current messages and discard removed candidates.
+      // The original snapshot still exclusively determines which IDs may be read.
+      const current = await read({ limit: Number.MAX_SAFE_INTEGER })
+      const unreadIds = new Set(current.entries.filter((entry) => !entry.readAt).map((entry) => entry.id))
+      const ids = candidates.filter((entry) => unreadIds.has(entry.id)).map((entry) => entry.id)
+      const unreadCount = current.unreadCount - ids.length
+      const readAt = Date.now()
+      for (const id of ids) state.read[id] = readAt
+      if (ids.length) await writeReadState(state)
+      return { ids, readAt, unreadCount }
+    })
   }
 
   async function markUnread(id: string): Promise<boolean> {
@@ -364,6 +410,8 @@ export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
     const body = kept.length > 0 ? kept.join('\n') + '\n' : ''
     await writeFile(tmp, body, 'utf-8')
     await rename(tmp, filePath)
+    localVersion++
+    entriesCache = null
     await withReadStateLock(async () => {
       const state = await readReadState()
       if (!(id in state.read)) return
@@ -374,6 +422,13 @@ export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
     return true
   }
 
+  async function fingerprint(): Promise<string> {
+    const [entriesSig, readSig] = await Promise.all([statSig(filePath), statSig(readStatePath)])
+    const ePart = entriesSig ? `${entriesSig.ino}:${entriesSig.size}:${entriesSig.mtimeMs}` : 'none'
+    const rPart = readSig ? `${readSig.ino}:${readSig.size}:${readSig.mtimeMs}` : 'none'
+    return `${localVersion}|${ePart}|${rPart}`
+  }
+
   function onAppended(listener: (entry: InboxEntry) => void): () => void {
     emitter.on('appended', listener)
     return () => {
@@ -388,7 +443,7 @@ export function createInboxStore(opts: InboxStoreOptions = {}): IInboxStore {
     }
   }
 
-  return { append, read, get, markRead, markUnread, delete: deleteEntry, onAppended, onRemoved }
+  return { append, read, get, markRead, markAllRead, markUnread, delete: deleteEntry, onAppended, onRemoved, fingerprint }
 }
 
 // ==================== In-memory store (tests) ====================
@@ -397,6 +452,7 @@ export function createMemoryInboxStore(): IInboxStore {
   const entries: InboxEntry[] = []
   const emitter = new EventEmitter()
   emitter.setMaxListeners(50)
+  let version = 0
 
   async function append(input: InboxInput): Promise<InboxEntry> {
     validateInput(input)
@@ -406,11 +462,12 @@ export function createMemoryInboxStore(): IInboxStore {
       ts: Date.now(),
     }
     entries.push(entry)
+    version++
     emitter.emit('appended', entry)
     return entry
   }
 
-  async function read(opts: InboxReadOpts = {}): Promise<{ entries: InboxEntry[]; hasMore: boolean }> {
+  async function read(opts: InboxReadOpts = {}): Promise<{ entries: InboxEntry[]; hasMore: boolean; unreadCount: number }> {
     let scoped = opts.workspaceId ? entries.filter((e) => e.workspaceId === opts.workspaceId) : [...entries]
     if (opts.unread) scoped = scoped.filter((e) => !e.readAt)
     if (opts.before) {
@@ -419,7 +476,7 @@ export function createMemoryInboxStore(): IInboxStore {
     }
     const limit = opts.limit ?? 100
     const window = scoped.slice(-limit)
-    return { entries: [...window].reverse(), hasMore: window.length < scoped.length }
+    return { entries: [...window].reverse(), hasMore: window.length < scoped.length, unreadCount: entries.filter((entry) => !entry.readAt).length }
   }
 
   async function get(id: string): Promise<InboxEntry | null> {
@@ -430,6 +487,7 @@ export function createMemoryInboxStore(): IInboxStore {
     const idx = entries.findIndex((e) => e.id === id)
     if (idx < 0) return false
     entries.splice(idx, 1)
+    version++
     emitter.emit('removed', id)
     return true
   }
@@ -438,14 +496,29 @@ export function createMemoryInboxStore(): IInboxStore {
     const entry = entries.find((e) => e.id === id)
     if (!entry) return false
     entry.readAt = readAt
+    version++
     return true
+  }
+
+  async function markAllRead(excludeIds: readonly string[] = []): Promise<InboxBulkReadResult> {
+    const excluded = new Set(excludeIds)
+    const unread = entries.filter((entry) => !entry.readAt && !excluded.has(entry.id))
+    const readAt = Date.now()
+    for (const entry of unread) entry.readAt = readAt
+    if (unread.length > 0) version++
+    return { ids: unread.map((entry) => entry.id), readAt, unreadCount: entries.filter((entry) => !entry.readAt).length }
   }
 
   async function markUnread(id: string): Promise<boolean> {
     const entry = entries.find((e) => e.id === id)
     if (!entry) return false
     delete entry.readAt
+    version++
     return true
+  }
+
+  async function fingerprint(): Promise<string> {
+    return `mem:${version}`
   }
 
   function onAppended(listener: (entry: InboxEntry) => void): () => void {
@@ -462,5 +535,5 @@ export function createMemoryInboxStore(): IInboxStore {
     }
   }
 
-  return { append, read, get, markRead, markUnread, delete: deleteEntry, onAppended, onRemoved }
+  return { append, read, get, markRead, markAllRead, markUnread, delete: deleteEntry, onAppended, onRemoved, fingerprint }
 }

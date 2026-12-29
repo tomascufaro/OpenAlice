@@ -2,6 +2,18 @@ import { describe, expect, it } from 'vitest'
 
 import { getView, getViewShell } from './registry'
 
+it('keeps Quick Start, Commander, and Chat as separate URL identities', () => {
+  expect(getView('quick-start').toUrl({ kind: 'quick-start', params: {} })).toBe('/quick-start')
+  expect(getView('commander').toUrl({ kind: 'commander', params: {} })).toBe('/commander')
+  expect(getView('chat-landing').toUrl({ kind: 'chat-landing', params: {} })).toBe('/chat')
+})
+
+it.each(['chat', 'auto-quant', 'prediction'] as const)('keeps %s Workspace details inside its Harness shell', source => {
+  const spec = { kind: 'workspace-details', params: { wsId: 'workspace one', source } } as const
+  expect(getView('workspace-details').toUrl(spec)).toBe(`/${source}/workspaces/workspace%20one/details`)
+  expect(getViewShell(spec)).toBe(source)
+})
+
 describe('file-viewer URL projection', () => {
   it('projects Ask Alice artifacts into the chat route with Session context', () => {
     expect(getView('file-viewer').toUrl({
@@ -17,11 +29,11 @@ describe('file-viewer URL projection', () => {
     )
   })
 
-  it('preserves the existing Workspace file URL', () => {
+  it('never projects unresolved Workspace files into the retired global area', () => {
     expect(getView('file-viewer').toUrl({
       kind: 'file-viewer',
       params: { wsId: 'workspace-1', path: 'README.md' },
-    })).toBe('/workspaces/workspace-1/view/README.md')
+    })).toBe('/chat')
   })
 
   it('projects AutoQuant artifacts into its Harness route', () => {
@@ -71,7 +83,21 @@ describe('Market News URL projection', () => {
   })
 })
 
+describe('Canvas URL projection & shell policy', () => {
+  it('projects Canvas onto /canvas as a keep-mounted standalone workbench without MarketSidebar shell', () => {
+    const view = getView('canvas')
+    expect(view.toUrl({ kind: 'canvas', params: {} })).toBe('/canvas')
+    expect(view.lifecycle).toBe('keep-mounted')
+    expect(getViewShell({ kind: 'canvas', params: {} })).toBeNull()
+  })
+})
+
 describe('Settings URL projection', () => {
+  it.each(['runs', 'api'] as const)('projects current and saved legacy %s tabs into Developer', (tab) => {
+    expect(getView('dev').toUrl({ kind: 'dev', params: { tab } })).toBe(`/settings/developer/${tab}`)
+    expect(getView('automation').toUrl({ kind: 'automation', params: { section: tab } })).toBe(`/settings/developer/${tab}`)
+  })
+
   it('projects the Beta category onto /settings/beta', () => {
     expect(getView('settings').toUrl({
       kind: 'settings',
@@ -92,12 +118,19 @@ describe('Settings URL projection', () => {
       params: { category: 'agent-runtimes' },
     })).toBe('/settings/agent-runtimes')
   })
+
+  it('projects Developer tools into the Settings route', () => {
+    expect(getView('dev').toUrl({
+      kind: 'dev',
+      params: { tab: 'logs' },
+    })).toBe('/settings/developer/logs')
+  })
 })
 
 describe('shared product shells', () => {
-  it('assigns every Ask Alice surface to the shared chat shell', () => {
+  it('assigns every Ask Alice surface to the shared chat shell and keeps Commander standalone', () => {
     expect(getViewShell({ kind: 'chat-landing', params: {} })).toBe('chat')
-    expect(getViewShell({ kind: 'workspace-manager', params: {} })).toBe('chat')
+    expect(getViewShell({ kind: 'commander', params: {} })).toBeNull()
     expect(getViewShell({
       kind: 'workspace',
       params: { wsId: 'chat-1', sessionId: 'pi-1', source: 'chat' },
@@ -149,4 +182,8 @@ describe('shared product shells', () => {
     expect(getViewShell(studio)).toBe('prediction')
     expect(getView('harness-surface').toUrl(studio)).toBe('/prediction/workspaces/prediction-1/studio')
   })
+})
+
+it('projects Machines onto its independent settings URL', () => {
+  expect(getView('settings').toUrl({ kind: 'settings', params: { category: 'machines' } })).toBe('/settings/machines')
 })

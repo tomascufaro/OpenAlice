@@ -14,6 +14,7 @@ import {
   credentialToWorkspaceAiCred,
   resolveInjectionModel,
 } from './credential-injection.js'
+import { isDefaultRuntimeModel } from './workspace-runtime-settings.js'
 
 export class SessionRuntimeBindingError extends Error {
   constructor(
@@ -31,7 +32,7 @@ export class SessionRuntimeBindingError extends Error {
   }
 }
 
-/** Optional choices captured exactly once when a product Session is created. */
+/** Optional AI choices for Session creation or an explicit existing-Session edit. */
 export interface SessionRuntimeSelection {
   /** Explicitly bypass Workspace/provider files and use the runtime's own auth. */
   readonly credentialSource?: 'native'
@@ -69,6 +70,36 @@ export function createNativeSessionRuntimeBinding(input: {
   }
 }
 
+/** Patch an existing Session without importing Workspace defaults or another credential's model. */
+export function mergeSessionRuntimeSelection(
+  binding: SessionRuntimeBinding,
+  selection: SessionRuntimeSelection,
+): SessionRuntimeSelection {
+  const current = binding.credential
+  const changed = selection.credentialSource === 'native'
+    ? current.source !== 'native'
+    : selection.credentialSlug !== undefined
+      ? current.source !== 'vault' || current.credentialSlug !== selection.credentialSlug
+      : false
+  if (current.source === 'workspace' && !selection.credentialSource && !selection.credentialSlug) {
+    throw new SessionRuntimeBindingError('workspace_binding_changed', 'Select native authentication or a vault credential before editing a legacy Workspace binding')
+  }
+  const resetModel = isDefaultRuntimeModel(selection.model)
+  const { model: requestedModel, ...restSelection } = selection
+  const effectiveModel = resetModel
+    ? undefined
+    : requestedModel ?? (!changed ? binding.model : undefined)
+  return {
+    ...(selection.credentialSource ? { credentialSource: selection.credentialSource }
+      : selection.credentialSlug ? { credentialSlug: selection.credentialSlug }
+      : current.source === 'vault' ? { credentialSlug: current.credentialSlug }
+      : { credentialSource: 'native' as const }),
+    ...(!changed && binding.reasoningEffort ? { reasoningEffort: binding.reasoningEffort } : {}),
+    ...restSelection,
+    ...(effectiveModel ? { model: effectiveModel } : {}),
+  }
+}
+
 function providerFingerprint(ai: WorkspaceAiCred): string {
   return createHash('sha256').update(JSON.stringify({
     baseUrl: ai.baseUrl ?? null,
@@ -91,8 +122,9 @@ function modelFields(
   model: string | null | undefined,
   reasoningEffort: SessionRuntimeBinding['reasoningEffort'],
 ): Pick<SessionRuntimeBinding, 'model' | 'reasoningEffort'> {
+  const effectiveModel = model && !isDefaultRuntimeModel(model) ? model : undefined
   return {
-    ...(model ? { model } : {}),
+    ...(effectiveModel ? { model: effectiveModel } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
   }
 }
@@ -127,7 +159,7 @@ function resolveVault(
     ...(input.requestedWireShape ? { wireShape: input.requestedWireShape } : {}),
     ...(selectedModel ? { model: selectedModel } : {}),
     ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-  })
+  }, credentialSlug)
   if (!ai) {
     throw new SessionRuntimeBindingError(
       'credential_incompatible',
@@ -161,6 +193,9 @@ export async function createSessionRuntimeBinding(input: {
 }): Promise<ResolvedSessionRuntimeBinding> {
   assertedAgentContract(input.adapter)
   const selection = input.selection ?? {}
+  const model = selection.model && !isDefaultRuntimeModel(selection.model)
+    ? selection.model
+    : undefined
   if (selection.credentialSource === 'native') {
     if (selection.credentialSlug) {
       throw new SessionRuntimeBindingError(
@@ -171,7 +206,7 @@ export async function createSessionRuntimeBinding(input: {
     return createNativeSessionRuntimeBinding({
       adapter: input.adapter,
       selection: {
-        ...(selection.model ? { model: selection.model } : {}),
+        ...(model ? { model } : {}),
         ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
       },
     })
@@ -179,11 +214,17 @@ export async function createSessionRuntimeBinding(input: {
   if (selection.credentialSlug) {
     const credentials = input.credentials ?? await readCredentials()
     return resolveVault(input.adapter, credentials, selection.credentialSlug, {
-      ...(selection.model ? { model: selection.model } : {}),
+      ...(model ? { model } : {}),
       ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
     })
   }
-  return createNativeSessionRuntimeBinding({ adapter: input.adapter, selection })
+  return createNativeSessionRuntimeBinding({
+    adapter: input.adapter,
+    selection: {
+      ...(model ? { model } : {}),
+      ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+    },
+  })
 }
 
 /** Resolve a persisted binding without changing its credential/model choices. */

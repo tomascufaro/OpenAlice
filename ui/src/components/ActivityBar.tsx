@@ -1,19 +1,40 @@
-import { ChevronDown, Info, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { ChevronDown, X } from 'lucide-react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import { type Page } from '../App'
 import { useWorkspace } from '../tabs/store'
 import type { ActivitySection } from '../tabs/types'
+import { getFocusedTab } from '../tabs/types'
 import { useUnreadInboxCount } from '../live/inbox-read'
 import { usePendingPushCount } from '../live/trading-push'
 import { useConnectorWarningCount } from '../live/connector-health'
 import { useActivityBarCollapse } from '../live/activity-bar-collapse'
 import { useTranslation } from 'react-i18next'
-import { ThemeToggle } from './ThemeToggle'
+import { ActivityBarUtilityMenu } from './ActivityBarUtilityMenu'
 import { useAliceProject } from '../hooks/useAliceProject'
 import { useBetaFeatures } from '../live/beta-features'
 import { joinNavLayout, NAV_SECTIONS } from './activity-navigation'
 import { useUiLayout } from '../hooks/useUiLayout'
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import { SelectionIndicator } from './SelectionIndicator'
+import { Button } from '@/components/ui/button'
+import { ChatWorkspaceSection } from './workspace/ChatWorkspaceSection'
+import { useOptionalWorkspaces } from '../contexts/workspaces-context'
+import { useUpdateLifecycle } from '../hooks/useUpdateLifecycle'
+import { focusVersionOverviewAfterNavigation } from '../lib/updates/focusVersionOverview'
 
 /**
  * Map ActivityBar page enum (visual layout grouping) to the ActivitySection
@@ -22,6 +43,7 @@ import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet'
 function activitySectionFor(page: Page): ActivitySection {
   switch (page) {
     case 'chat':                 return 'chat'
+    case 'commander':            return 'commander'
     case 'auto-quant':           return 'auto-quant'
     case 'prediction':           return 'prediction'
     case 'inbox':                return 'inbox'
@@ -29,8 +51,8 @@ function activitySectionFor(page: Page): ActivitySection {
     case 'workspaces':           return 'workspaces'
     case 'connectors':           return 'connectors'
     case 'settings':             return 'settings'
-    case 'dev':                  return 'dev'
     case 'market':               return 'market'
+    case 'canvas':               return 'canvas'
     case 'portfolio':            return 'portfolio'
     case 'issue':                return 'issue'
     case 'automation':           return 'automation'
@@ -45,8 +67,10 @@ interface ActivityBarProps {
   desktopStatic?: boolean
   /** Static desktop rail width chosen by App's shell breakpoints. */
   railMode?: 'compact' | 'narrow' | 'full'
-  /** Force the static rail into icon-only mode at narrow desktop widths. */
-  compactRailForced?: boolean
+  /** Effective shell state, including temporary workbench expansion. */
+  collapsed?: boolean
+  /** Shell-owned collapse control, shown beside the expanded brand only. */
+  headerAction?: ReactNode
   /** Mobile drawer trigger that receives focus again when the drawer closes. */
   returnFocusRef?: RefObject<HTMLElement | null>
 }
@@ -65,6 +89,31 @@ function useMediaQuery(query: string): boolean {
   return matches
 }
 
+const HOVER_PEEK_ENTER_MS = 150
+const HOVER_PEEK_LEAVE_MS = 110
+const HOVER_SUPPRESS_AFTER_DISMISS_MS = 320
+
+function hasActivePopupInsideRail(railEl: HTMLElement | null): boolean {
+  if (!railEl) return false
+  if (
+    railEl.querySelector(
+      '[data-popup-open], [data-open], [data-slot="dropdown-menu-trigger"][aria-expanded="true"]',
+    )
+  ) {
+    return true
+  }
+  if (typeof document !== 'undefined') {
+    if (
+      document.querySelector(
+        '[data-slot="dropdown-menu-content"], [data-slot="dropdown-menu-sub-content"], [data-slot="dialog-content"], [data-slot="alert-dialog-content"]',
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 // ==================== ActivityBar ====================
 
 /**
@@ -73,7 +122,7 @@ function useMediaQuery(query: string): boolean {
  * (one elevation step up from the secondary Sidebar and the base main
  * pane) — rail → sidebar → main read as three distinct tiers. Top
  * section (no header) is the pinned product-navigation block — Chat, Inbox,
- * Issues, etc. — always visible. Labeled sections (Beta, System)
+ * Issues, etc. — always visible. User-arranged labeled sections
  * get collapsible chevron headers; collapse state persists to
  * localStorage.
  *
@@ -86,53 +135,188 @@ export function ActivityBar({
   onClose,
   desktopStatic = true,
   railMode = 'full',
-  compactRailForced = false,
+  collapsed,
+  headerAction,
   returnFocusRef,
 }: ActivityBarProps) {
   const { t } = useTranslation()
   const { project } = useAliceProject()
   const officeNav = useBetaFeatures((s) => s.office)
+  const autoPredictionNav = useBetaFeatures((s) => s.autoPrediction)
+  const commanderNav = useBetaFeatures((s) => s.commander)
   const { layout } = useUiLayout()
   const navSections = useMemo(
-    () => joinNavLayout(NAV_SECTIONS, layout, { product: project?.product, office: officeNav }),
-    [layout, officeNav, project?.product],
+    () => joinNavLayout(NAV_SECTIONS, layout, {
+      product: project?.product,
+      office: officeNav,
+      autoPrediction: autoPredictionNav,
+      commander: commanderNav,
+    })
+      .map(section => ({ ...section, items: section.items.filter(item => item.page !== 'auto-quant' && item.page !== 'prediction') }))
+      .filter(section => section.items.length > 0),
+    [layout, officeNav, autoPredictionNav, commanderNav, project?.product],
   )
   const selectedSidebar = useWorkspace((state) => state.selectedSidebar)
+  const focusedKind = useWorkspace((state) => getFocusedTab(state)?.spec.kind)
   const setSidebar = useWorkspace((state) => state.setSidebar)
   const openOrFocus = useWorkspace((state) => state.openOrFocus)
   const unreadInbox = useUnreadInboxCount()
   const pendingPush = usePendingPushCount()
   const connectorWarnings = useConnectorWarningCount()
+  const commanderUnreadReports = useOptionalWorkspaces()?.commander?.unreadReports ?? 0
+  const updateGuidance = useUpdateLifecycle({ optional: true })?.guidance
+  const updateGuidanceCount = (updateGuidance?.availableCount ?? 0) + (updateGuidance?.needsAttentionCount ?? 0) + (updateGuidance?.setupCount ?? 0)
   const collapsedSections = useActivityBarCollapse((s) => s.collapsedSections)
   const setCollapsed = useActivityBarCollapse((s) => s.setCollapsed)
   const railCollapsed = useActivityBarCollapse((s) => s.railCollapsed)
-  const setRailCollapsed = useActivityBarCollapse((s) => s.setRailCollapsed)
   const shortRailHeight = useMediaQuery('(max-height: 700px)')
-  const veryShortRailHeight = useMediaQuery('(max-height: 520px)')
-  const forcedCompactRail = desktopStatic && (
-    compactRailForced || railMode === 'compact' || veryShortRailHeight
+  const isCollapsedSlot = desktopStatic && (collapsed ?? railCollapsed ?? railMode === 'compact')
+
+  // Chrome Vertical-Tabs style Hover Peek state:
+  // Layout slot stays fixed at 50px (`isCollapsedSlot`), while dwelling >= 150ms
+  // expands the rail as an elevated 260px floating overlay without reflowing content.
+  const [hoverPeekOpen, setHoverPeekOpen] = useState(false)
+  const desktopAsideRef = useRef<HTMLElement | null>(null)
+  const pointerInsideRef = useRef(false)
+  const enterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const popupWatchTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const suppressHoverUntilRef = useRef(0)
+  const prevCollapsedSlotRef = useRef(isCollapsedSlot)
+
+  const clearHoverTimers = useCallback(() => {
+    if (enterTimerRef.current !== null) {
+      clearTimeout(enterTimerRef.current)
+      enterTimerRef.current = null
+    }
+    if (leaveTimerRef.current !== null) {
+      clearTimeout(leaveTimerRef.current)
+      leaveTimerRef.current = null
+    }
+    if (popupWatchTimerRef.current !== null) {
+      clearInterval(popupWatchTimerRef.current)
+      popupWatchTimerRef.current = null
+    }
+  }, [])
+
+  const dismissHoverPeek = useCallback(() => {
+    clearHoverTimers()
+    suppressHoverUntilRef.current = Date.now() + HOVER_SUPPRESS_AFTER_DISMISS_MS
+    setHoverPeekOpen(false)
+  }, [clearHoverTimers])
+
+  // Reset hover peek when pinning/unpinning so clicking Collapse immediately shrinks to 50px
+  useEffect(() => {
+    if (prevCollapsedSlotRef.current !== isCollapsedSlot) {
+      prevCollapsedSlotRef.current = isCollapsedSlot
+      clearHoverTimers()
+      suppressHoverUntilRef.current = Date.now() + HOVER_SUPPRESS_AFTER_DISMISS_MS
+      setHoverPeekOpen(false)
+    }
+  }, [isCollapsedSlot, clearHoverTimers])
+
+  useEffect(() => () => clearHoverTimers(), [clearHoverTimers])
+
+  const scheduleRetractAfterLeave = useCallback(() => {
+    if (leaveTimerRef.current !== null) clearTimeout(leaveTimerRef.current)
+    leaveTimerRef.current = setTimeout(() => {
+      leaveTimerRef.current = null
+      if (pointerInsideRef.current) return
+      if (hasActivePopupInsideRail(desktopAsideRef.current)) {
+        // Keep the floating rail locked open while a portaled dropdown/dialog is active,
+        // then automatically retract once the menu closes and the pointer is outside.
+        if (popupWatchTimerRef.current === null) {
+          popupWatchTimerRef.current = setInterval(() => {
+            if (pointerInsideRef.current) {
+              if (popupWatchTimerRef.current !== null) {
+                clearInterval(popupWatchTimerRef.current)
+                popupWatchTimerRef.current = null
+              }
+              return
+            }
+            if (!hasActivePopupInsideRail(desktopAsideRef.current)) {
+              if (popupWatchTimerRef.current !== null) {
+                clearInterval(popupWatchTimerRef.current)
+                popupWatchTimerRef.current = null
+              }
+              setHoverPeekOpen(false)
+            }
+          }, 120)
+        }
+        return
+      }
+      setHoverPeekOpen(false)
+    }, HOVER_PEEK_LEAVE_MS)
+  }, [])
+
+  const handleDesktopPointerEnter = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      if (e.pointerType === 'touch') return
+      pointerInsideRef.current = true
+      if (leaveTimerRef.current !== null) {
+        clearTimeout(leaveTimerRef.current)
+        leaveTimerRef.current = null
+      }
+      if (!isCollapsedSlot || hoverPeekOpen) return
+      if (Date.now() < suppressHoverUntilRef.current) return
+      if (enterTimerRef.current !== null) clearTimeout(enterTimerRef.current)
+      enterTimerRef.current = setTimeout(() => {
+        enterTimerRef.current = null
+        if (pointerInsideRef.current) {
+          setHoverPeekOpen(true)
+        }
+      }, HOVER_PEEK_ENTER_MS)
+    },
+    [hoverPeekOpen, isCollapsedSlot],
   )
-  const compactRail = desktopStatic && (forcedCompactRail || railCollapsed)
-  const narrowRail = desktopStatic && railMode === 'narrow' && !compactRail
+
+  const handleDesktopPointerLeave = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      if (e.pointerType === 'touch') return
+      pointerInsideRef.current = false
+      if (enterTimerRef.current !== null) {
+        clearTimeout(enterTimerRef.current)
+        enterTimerRef.current = null
+      }
+      if (!isCollapsedSlot || !hoverPeekOpen) return
+      scheduleRetractAfterLeave()
+    },
+    [hoverPeekOpen, isCollapsedSlot, scheduleRetractAfterLeave],
+  )
+
+  const isHoverPeeking = isCollapsedSlot && hoverPeekOpen
+  const compactRail = isCollapsedSlot && !isHoverPeeking
+  const narrowRail = desktopStatic && railMode !== 'full' && !isCollapsedSlot
   const denseRail = desktopStatic && shortRailHeight
   const mobileDrawerRef = useRef<HTMLDivElement>(null)
-
+  const handleNavigateFromRail = useCallback(() => {
+    dismissHoverPeek()
+    onClose()
+  }, [dismissHoverPeek, onClose])
+  const harnesses = (['chat', 'auto-quant', 'prediction'] as const)
+    .filter(mode => mode === 'chat' || ((mode !== 'prediction' || autoPredictionNav) && !layout.hidden.includes(mode)))
   const railContent = (
     <>
-        {/* Branding — h-10 to line up with the Sidebar header and preserve
-            the shell's 40px header rhythm. */}
-        <div className={`${denseRail ? 'h-10 mb-2 md:h-7 md:mb-0.5' : 'h-10 mb-2'} flex items-center shrink-0 ${compactRail ? 'justify-center px-0' : narrowRail ? 'pl-[18px] pr-3 gap-2' : 'pl-[22px] pr-4 gap-2.5'}`}>
-          <img
-            src="/alice.ico"
-            alt="Alice"
-            className={`${denseRail ? 'h-6 w-6 md:h-5 md:w-5' : 'h-6 w-6'} shrink-0 rounded-full ring-1 ring-border shadow-[0_0_14px_var(--primary-muted)]`}
-            draggable={false}
-          />
-          <h1 className={`min-w-0 flex-1 truncate text-[15px] font-semibold text-foreground ${compactRail ? 'md:hidden' : ''}`}>OpenAlice</h1>
+        <div className={`oa-activity-brand ${denseRail ? 'h-10 md:h-8' : 'h-10'} flex shrink-0 items-center ${compactRail ? 'justify-center px-0' : narrowRail ? 'gap-1.5 px-2.5' : 'gap-2.5 px-3.5'}`}>
+              <h1 className={`min-w-0 flex-1 truncate text-[13px] font-semibold leading-[18px] tracking-[-0.01em] text-foreground ${compactRail ? 'md:hidden' : ''}`}>OpenAlice</h1>
+              {!desktopStatic ? (
+                <Button
+                  type="button"
+                  onClick={onClose}
+                  aria-label={t('common.closePanel', { title: t('nav.primaryNavigation') })}
+                  className="-mr-1 shrink-0 text-muted-foreground"
+                  variant="ghost"
+                  size="icon"
+                >
+                  <X size={15} strokeWidth={1.75} aria-hidden />
+                </Button>
+              ) : !compactRail ? headerAction : null}
         </div>
 
         {/* Navigation */}
-        <nav className={`flex-1 flex flex-col overflow-x-hidden overflow-y-auto ${denseRail ? 'pb-3 md:pb-0.5' : 'pb-3'} ${compactRail ? 'px-2 md:items-center' : narrowRail ? 'px-2.5' : 'px-3'}`}>
+        <nav
+          className={`flex flex-1 flex-col overflow-x-hidden overflow-y-auto ${denseRail ? 'pb-3 md:pb-1' : 'pb-3 pt-1'} ${compactRail ? 'px-2 md:items-center' : 'px-2'}`}
+        >
           {navSections.map((section, si) => {
             const labeled = section.id !== 'primary'
             // User toggle wins over default. The collapse store stores
@@ -149,11 +333,11 @@ export function ActivityBar({
                 key={section.id}
                 className={
                   compactRail && si > 0
-                    ? `${denseRail ? 'mt-3 pt-3 md:mt-0.5 md:pt-0.5 md:w-8' : 'mt-3 pt-3 md:w-11'} border-t border-border/70`
+                    ? `${denseRail ? 'mt-3 pt-3 md:mt-0.5 md:pt-0.5 md:w-8' : 'mt-3 pt-3 md:w-8'} border-t border-sidebar-border/70`
                     : si > 0
-                      ? denseRail ? 'mt-2' : 'mt-4'
+                      ? denseRail ? 'mt-2' : 'mt-3'
                       : compactRail
-                        ? denseRail ? 'md:w-8' : 'md:w-11'
+                        ? 'md:w-8'
                         : ''
                 }
               >
@@ -168,128 +352,172 @@ export function ActivityBar({
                       section.defaultCollapsed,
                     )}
                     controlsId={`activity-section-${section.id}`}
-                    showItems={showItems}
                   />
                 )}
                 {showItems && (
-                  <div className={`oa-disclosure-enter flex flex-col ${denseRail ? 'gap-1 md:gap-px' : 'gap-1'}`} id={`activity-section-${section.id}`}>
+                  <div className={`flex flex-col ${denseRail ? 'gap-1 md:gap-px' : 'gap-px'}`} id={`activity-section-${section.id}`}>
                     {section.items.map((item) => {
                       const sec = activitySectionFor(item.page)
-                      const isActive = selectedSidebar === sec
+                      const isActive = item.page === 'chat'
+                        ? focusedKind === 'quick-start'
+                        : item.page === 'commander'
+                          ? focusedKind === 'commander' || selectedSidebar === 'commander'
+                          : selectedSidebar === sec
                       const Icon = item.icon
-                      const handleClick = () => {
-                        setSidebar(sec)
-                        openOrFocus(item.defaultTab)
-                        onClose()
+                      let badge: { count: number; label: string; tone: string } | null = null
+                      if (item.page === 'commander' && commanderUnreadReports > 0) {
+                        badge = {
+                          count: commanderUnreadReports,
+                          label: t('commander.pendingReports', { count: commanderUnreadReports }),
+                          tone: 'bg-primary text-primary-foreground',
+                        }
+                      } else if (item.page === 'inbox' && unreadInbox > 0) {
+                        badge = {
+                          count: unreadInbox,
+                          label: t('nav.unread', { count: unreadInbox }),
+                          tone: 'oa-inbox-unread-count',
+                        }
+                      } else if (item.page === 'portfolio' && pendingPush > 0) {
+                        badge = {
+                          count: pendingPush,
+                          label: t('nav.pendingPush', { count: pendingPush }),
+                          tone: 'bg-info text-info-foreground',
+                        }
                       }
-                      return (
+                      const handleClick = () => {
+                        setSidebar(item.page === 'chat' ? 'quick-start' : sec)
+                        openOrFocus(item.defaultTab)
+                        handleNavigateFromRail()
+                      }
+                      const label = t(item.labelKey)
+                      const control = (
                         <button
                           key={item.page}
                           type="button"
                           onClick={handleClick}
-                          title={t(item.labelKey)}
+                          aria-label={label}
                           aria-current={isActive ? 'page' : undefined}
                           className={`oa-nav-item relative flex items-center rounded-md text-left ${
                             compactRail
                               ? denseRail
                                 ? 'md:h-[26px] md:w-8 md:min-h-[26px] md:justify-center md:gap-0 md:px-0 md:py-0'
-                                : 'md:h-9 md:w-11 md:min-h-9 md:justify-center md:gap-0 md:px-0 md:py-0'
+                                : 'md:h-8 md:w-8 md:min-h-8 md:justify-center md:gap-0 md:px-0 md:py-0'
                               : denseRail
-                                ? `min-h-[28px] ${narrowRail ? 'gap-2 px-2' : 'gap-2.5 px-2.5'} py-1 text-[12px]`
-                                : `min-h-10 md:min-h-[34px] ${narrowRail ? 'gap-2 px-2.5' : 'gap-3 px-3'} py-1.5 text-[13px]`
+                                ? `min-h-[28px] md:min-h-[26px] ${narrowRail ? 'gap-2 px-2' : 'gap-2.5 px-[7px]'} py-1 text-[12px]`
+                                : 'min-h-10 gap-2.5 px-2.5 md:px-[7px] py-1 text-[13px] leading-[18px] md:min-h-8'
                           } ${
                             isActive
-                              ? 'bg-primary-muted text-foreground'
-                              : 'text-muted-foreground hover:text-foreground hover:bg-accent'
+                              ? 'bg-sidebar-accent text-sidebar-accent-foreground'
+                              : 'text-sidebar-foreground/75 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground'
                           }`}
                         >
-                          {/* Active indicator — left vertical bar */}
-                          <span
-                            className={`absolute left-0 ${denseRail ? 'top-1.5 bottom-1.5 md:top-0.5 md:bottom-0.5' : 'top-1.5 bottom-1.5'} w-[2px] rounded-r-full bg-primary transition-opacity duration-150 ${
-                              isActive ? 'opacity-100' : 'opacity-0'
-                            }`}
-                            aria-hidden
-                          />
-                          <span className={`oa-nav-icon relative flex items-center justify-center w-5 h-5 shrink-0 ${denseRail ? 'md:w-3.5 md:h-3.5' : ''}`}>
-                            <Icon size={denseRail ? 14 : 16} strokeWidth={1.75} />
+                          {isActive && <SelectionIndicator />}
+                          <span className={`oa-nav-icon relative flex h-[18px] w-[18px] shrink-0 items-center justify-center ${denseRail ? 'md:h-3.5 md:w-3.5' : ''}`}>
+                            <Icon size={denseRail ? 14 : 15} strokeWidth={1.75} />
                           </span>
-                          <span className={`flex-1 truncate ${compactRail ? 'md:hidden' : ''}`}>{t(item.labelKey)}</span>
-                          {item.page === 'inbox' && unreadInbox > 0 && (
+                          <span className={`flex-1 truncate ${compactRail ? 'md:hidden' : ''}`}>{label}</span>
+                          {badge !== null && (
                             <span
-                              aria-label={t('nav.unread', { count: unreadInbox })}
-                              className={`shrink-0 min-w-[18px] h-[18px] px-1.5 rounded-full bg-destructive text-[10px] font-semibold text-destructive-foreground tabular-nums flex items-center justify-center ${
+                              aria-label={badge.label}
+                              className={`flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] leading-[14px] font-semibold tabular-nums ${badge.tone} ${
                                 compactRail ? 'md:absolute md:-right-1 md:-top-1 md:h-4 md:min-w-4 md:px-1 md:text-[9px]' : ''
                               }`}
                             >
-                              {unreadInbox > 99 ? '99+' : unreadInbox}
-                            </span>
-                          )}
-                          {item.page === 'portfolio' && pendingPush > 0 && (
-                            <span
-                              aria-label={t('nav.pendingPush', { count: pendingPush })}
-                              className={`shrink-0 min-w-[18px] h-[18px] px-1.5 rounded-full bg-destructive text-[10px] font-semibold text-destructive-foreground tabular-nums flex items-center justify-center ${
-                                compactRail ? 'md:absolute md:-right-1 md:-top-1 md:h-4 md:min-w-4 md:px-1 md:text-[9px]' : ''
-                              }`}
-                            >
-                              {pendingPush > 99 ? '99+' : pendingPush}
-                            </span>
-                          )}
-                          {item.page === 'connectors' && connectorWarnings > 0 && (
-                            <span
-                              aria-label={t('nav.connectorNeedsAttention', { count: connectorWarnings })}
-                              className={`shrink-0 min-w-[18px] h-[18px] px-1.5 rounded-full bg-destructive text-[10px] font-semibold text-destructive-foreground tabular-nums flex items-center justify-center ${
-                                compactRail ? 'md:absolute md:-right-1 md:-top-1 md:h-4 md:min-w-4 md:px-1 md:text-[9px]' : ''
-                              }`}
-                            >
-                              {connectorWarnings > 99 ? '99+' : connectorWarnings}
+                              {badge.count > 99 ? '99+' : badge.count}
                             </span>
                           )}
                         </button>
                       )
+                      return control
                     })}
                   </div>
                 )}
               </div>
             )
           })}
+          <div className={compactRail ? 'mt-4 flex flex-col gap-1 border-t border-sidebar-border/70 pt-3' : 'mt-5 space-y-1'}>
+            {harnesses.map(mode => (
+              <ChatWorkspaceSection key={mode} mode={mode} placement="navigation" compact={compactRail} onNavigate={handleNavigateFromRail} />
+            ))}
+          </div>
         </nav>
 
-        {/* Footer — global icon controls pinned to the bottom of the rail. */}
-        <div className={`shrink-0 flex items-center ${compactRail ? `${denseRail ? 'py-2 md:py-0.5 md:gap-px' : 'py-2 md:gap-1'} px-4 md:flex-col md:items-center md:px-2` : `${narrowRail ? 'px-3' : 'px-4'} border-t border-border py-1.5 justify-between gap-2`}`}>
-          <ThemeToggle compact={denseRail} />
-          {!forcedCompactRail && (
-            <button
-              type="button"
-              onClick={() => setRailCollapsed(!railCollapsed)}
-              title={t(railCollapsed ? 'nav.expandRail' : 'nav.collapseRail')}
-              aria-label={t(railCollapsed ? 'nav.expandRail' : 'nav.collapseRail')}
-              aria-hidden={!desktopStatic ? true : undefined}
-              tabIndex={!desktopStatic ? -1 : undefined}
-              className={`oa-icon-action hidden ${denseRail ? 'h-9 w-9 md:h-[26px] md:w-[26px]' : 'h-9 w-9'} shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:flex`}
-            >
-              {railCollapsed
-                ? <PanelLeftOpen size={denseRail ? 14 : 17} strokeWidth={1.75} aria-hidden />
-                : <PanelLeftClose size={denseRail ? 14 : 17} strokeWidth={1.75} aria-hidden />}
-            </button>
-          )}
+        {/* Application controls pinned to the bottom of the rail. */}
+        <div className={`shrink-0 border-t border-border/55 ${compactRail ? `flex justify-center ${denseRail ? 'py-0.5' : 'py-2'}` : 'p-1.5'}`}>
+          <ActivityBarUtilityMenu
+            compactRail={compactRail}
+            denseRail={denseRail}
+            connectorWarnings={connectorWarnings}
+            connectorsActive={selectedSidebar === 'connectors'}
+            onOpenConnectors={() => {
+              setSidebar('connectors')
+              openOrFocus({ kind: 'connectors', params: {} })
+              handleNavigateFromRail()
+            }}
+            onOpenSettings={() => {
+              setSidebar('settings')
+              openOrFocus({ kind: 'settings', params: { category: 'general' } })
+              handleNavigateFromRail()
+              if (updateGuidanceCount > 0) focusVersionOverviewAfterNavigation()
+            }}
+          />
         </div>
     </>
   )
 
-  const railClassName = `
-    w-[280px] ${compactRail ? 'md:w-[60px]' : narrowRail ? 'md:w-[152px]' : 'md:w-[188px]'} h-full flex flex-col shrink-0
-    bg-muted border-r border-border/80
+  const desktopSlotWidthClass = isCollapsedSlot
+    ? 'md:w-[50px]'
+    : narrowRail
+      ? 'md:w-[232px]'
+      : 'md:w-[260px]'
+
+  const desktopAsideWidthClass = isHoverPeeking
+    ? 'md:w-[260px]'
+    : compactRail
+      ? 'md:w-[50px]'
+      : narrowRail
+        ? 'md:w-[232px]'
+        : 'md:w-[260px]'
+
+  const mobileRailClassName = `
+    w-[280px] h-full flex flex-col shrink-0
+    bg-sidebar border-r border-sidebar-border/70
   `
 
   if (desktopStatic) {
     return (
-      <aside
-        id="activity-bar"
-        data-testid="activity-bar"
-        className={`${railClassName} static z-auto transition-[width] duration-200 motion-reduce:transition-none`}
+      <div
+        className={`relative h-full shrink-0 ${desktopSlotWidthClass} ${
+          isHoverPeeking ? 'z-50' : 'z-20'
+        } transition-[width] duration-[var(--motion-standard)] [transition-timing-function:var(--motion-ease-out)] motion-reduce:transition-none`}
       >
-        {railContent}
-      </aside>
+        <aside
+          ref={desktopAsideRef}
+          id="activity-bar"
+          data-testid="activity-bar"
+          data-rail-layout={isCollapsedSlot ? 'compact' : narrowRail ? 'narrow' : 'full'}
+          data-rail-peek={isHoverPeeking ? 'true' : undefined}
+          onPointerEnter={handleDesktopPointerEnter}
+          onPointerLeave={handleDesktopPointerLeave}
+          onKeyDown={(e) => {
+            if (
+              e.key === 'Escape' &&
+              isHoverPeeking &&
+              !hasActivePopupInsideRail(desktopAsideRef.current)
+            ) {
+              e.stopPropagation()
+              dismissHoverPeek()
+            }
+          }}
+          className={`w-[280px] ${desktopAsideWidthClass} md:absolute md:inset-y-0 md:left-0 h-full flex flex-col bg-sidebar border-r ${
+            isHoverPeeking
+              ? 'border-sidebar-border shadow-[14px_0_36px_-8px_rgba(0,0,0,0.45)]'
+              : 'border-sidebar-border/70'
+          } transition-[width,box-shadow] duration-150 [transition-timing-function:var(--motion-ease-out)] motion-reduce:transition-none`}
+        >
+          {railContent}
+        </aside>
+      </div>
     )
   }
 
@@ -304,11 +532,13 @@ export function ActivityBar({
         ref={mobileDrawerRef}
         id="activity-bar"
         data-testid="activity-bar"
+        data-rail-layout="drawer"
         side="left"
         aria-modal="true"
         aria-describedby={undefined}
         showCloseButton={false}
-        className={`${railClassName} max-w-[85vw] gap-0 p-0 shadow-none motion-reduce:animate-none motion-reduce:transition-none data-[side=left]:w-[280px] data-[side=left]:max-w-[85vw] sm:max-w-[85vw]`}
+        style={window.openAlice?.windowChrome?.platform === 'darwin' ? { paddingTop: 44 } : undefined}
+        className={`${mobileRailClassName} max-w-[85vw] gap-0 overflow-hidden rounded-r-[20px] p-0 motion-reduce:animate-none motion-reduce:transition-none data-[side=left]:w-[280px] data-[side=left]:max-w-[85vw] sm:max-w-[85vw]`}
         initialFocus={() => {
           const drawer = mobileDrawerRef.current
           const current = drawer?.querySelector<HTMLElement>('[aria-current="page"]')
@@ -326,77 +556,44 @@ export function ActivityBar({
 
 // ==================== SectionHeader ====================
 
-/**
- * Section header row: collapse-toggle on the left + optional (i)
- * disclosure on the right that expands the section's `description`
- * prose inline below the row, pushing items down.
- *
- * Why inline rather than a floating popover: the nav uses
- * `overflow-y: auto` for scrolling, which clips horizontally-
- * overflowing absolute children. An inline disclosure sidesteps that
- * entirely and lets the prose use full sidebar width.
- *
- * Hint visibility is component-local state — every fresh mount starts
- * collapsed. Intentional: the description is reference info, not a
- * preference worth persisting.
- */
 function SectionHeader({
   label,
   description,
   isCollapsed,
   onToggleCollapse,
   controlsId,
-  showItems,
 }: {
   label: string
   description?: string
   isCollapsed: boolean
   onToggleCollapse: () => void
   controlsId: string
-  showItems: boolean
 }) {
-  const { t } = useTranslation()
-  const [hintOpen, setHintOpen] = useState(false)
+  const control = (
+    <button
+      type="button"
+      onClick={onToggleCollapse}
+      className="mb-0.5 flex min-h-10 w-full items-center gap-1.5 px-2.5 py-1 text-left text-[12px] font-medium leading-4 text-muted-foreground/75 transition-colors hover:text-foreground md:min-h-6"
+      aria-expanded={!isCollapsed}
+      aria-controls={controlsId}
+      aria-label={label}
+    >
+      <ChevronDown
+        size={11}
+        strokeWidth={2.25}
+        className={`shrink-0 transition-transform duration-[var(--motion-fast)] ${
+          isCollapsed ? '-rotate-90' : 'rotate-0'
+        }`}
+        aria-hidden
+      />
+      <span className="truncate">{label}</span>
+    </button>
+  )
+  if (!description) return control
   return (
-    <>
-      <div className="flex items-center px-3 mb-1">
-        <button
-          type="button"
-          onClick={onToggleCollapse}
-          className="flex min-h-10 flex-1 items-center gap-1.5 py-1 text-left text-[12px] font-semibold text-muted-foreground transition-colors hover:text-foreground md:min-h-7"
-          aria-expanded={!isCollapsed}
-          aria-controls={controlsId}
-          title={label}
-        >
-          <ChevronDown
-            size={12}
-            strokeWidth={2.25}
-            className={`shrink-0 transition-transform duration-150 ${
-              isCollapsed ? '-rotate-90' : 'rotate-0'
-            }`}
-            aria-hidden
-          />
-          <span>{label}</span>
-        </button>
-        {description && (
-          <button
-            type="button"
-            onClick={() => setHintOpen((o) => !o)}
-            className={`flex min-h-10 min-w-10 items-center justify-center p-0.5 transition-colors md:min-h-7 md:min-w-7 ${
-              hintOpen ? 'text-muted-foreground' : 'text-muted-foreground/50 hover:text-muted-foreground'
-            }`}
-            aria-label={t('nav.about', { label })}
-            aria-expanded={hintOpen}
-          >
-            <Info size={11} strokeWidth={2.25} aria-hidden />
-          </button>
-        )}
-      </div>
-      {showItems && description && hintOpen && (
-        <p className="oa-disclosure-enter mb-2 px-3 text-[11px] leading-relaxed text-muted-foreground">
-          {description}
-        </p>
-      )}
-    </>
+    <Tooltip>
+      <TooltipTrigger render={control} />
+      <TooltipContent side="right" sideOffset={8}>{description}</TooltipContent>
+    </Tooltip>
   )
 }

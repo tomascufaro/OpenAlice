@@ -1,3 +1,6 @@
+import type { BarQuality } from './quality.js'
+import type { DatafeedRegistry } from '../datafeed/types.js'
+import type { BarFreshness } from './freshness.js'
 /**
  * Federated bar layer — types.
  *
@@ -18,13 +21,7 @@
  */
 
 import type { Bar, BarParams, ContractSearchHit } from '@traderalice/uta-protocol'
-import type { AssetClass, MarketSearchDeps } from '../aggregate-search.js'
-import type {
-  EquityClientLike,
-  CryptoClientLike,
-  CurrencyClientLike,
-  CommodityClientLike,
-} from '../client/types.js'
+import type { AssetClass } from '../aggregate-search.js'
 
 // ==================== barId ====================
 
@@ -64,11 +61,13 @@ export interface OhlcvBar {
   [key: string]: unknown
 }
 
-export type BarSourceKind = 'vendor' | 'uta'
+export type BarSourceKind = 'vendor' | 'uta' | 'custom'
 export type BarCapability = 'free' | 'delayed' | 'subscription' | 'iex' | 'realtime'
 
 /** Data-source metadata — structurally a superset of `DataSourceMeta`. */
 export interface BarMeta {
+  quality?: BarQuality
+  freshness?: BarFreshness
   symbol: string
   from: string
   to: string
@@ -78,16 +77,21 @@ export interface BarMeta {
   barId?: string
   provider?: string
   barCapability?: BarCapability
-  // ---- freshness contract ----
-  // The point-in-time the request was anchored to (opts.end ?? asOf ?? today),
-  // and whether the data actually REACHES it. A delayed vendor silently
-  // stopping a day behind "now" is the failure mode this makes loud: never let
-  // a stale `to` masquerade as the current price.
+  /** True when the request resolved through a Project-level asset binding. */
+  bound?: boolean
+  /** Requested interval. Sources may reject unsupported intervals. */
+  interval?: string
+  /** Local response ceiling; not a guarantee of upstream history completeness. */
+  limit?: number
+  /** Rows omitted by this service's hard ceiling, before count selection. */
+  truncatedRows?: number
+  // Legacy weekday comparisons retained for existing consumers.
+  // Use freshness for record timestamps; neither establishes measured feed latency.
   /** Effective anchor of the request (YYYY-MM-DD): explicit end/asOf, else today. */
   asOf?: string
-  /** True when the last bar reaches `asOf` (no trading-day gap); false = stale. */
+  /** Legacy weekday comparison only; does not establish realtime freshness. */
   isLatestActual?: boolean
-  /** Trading-day gap between the last bar and `asOf` (0 when current). */
+  /** Weekday gap to `asOf`, ignoring exchange holidays and session hours. */
   staleTradingDays?: number
 }
 
@@ -117,7 +121,7 @@ export interface GetBarsOpts {
   count?: number
   /** Explicit lower bound (YYYY-MM-DD). */
   start?: string
-  /** Explicit upper bound (YYYY-MM-DD); also the count anchor. */
+  /** Inclusive upper calendar-day bound (YYYY-MM-DD); also the count anchor. */
   end?: string
   /** Point-in-time anchor for `count` (alias of `end`; default now). */
   asOf?: string
@@ -154,16 +158,15 @@ export interface UtaBarGateway {
    *  the BROKER's honest entitlement (Alpaca free = 'iex', CCXT = 'realtime')
    *  instead of blanket-labeling every broker source 'realtime'. Optional: a
    *  gateway that can't surface it falls back to 'realtime'. */
-  getBarCapabilities?(): Promise<Record<string, BarCapability>>
+  getBarCapabilities?(aliceId?: string): Promise<Record<string, BarCapability>>
 }
 
 export interface BarServiceDeps {
-  marketSearch: MarketSearchDeps
-  equityClient: EquityClientLike
-  cryptoClient: CryptoClientLike
-  currencyClient: CurrencyClientLike
-  commodityClient: CommodityClientLike
-  utaManager: UtaBarGateway
+  utaManager?: UtaBarGateway
   /** Configured default provider per asset class — the `provider` we report. */
   vendorProviders: Record<AssetClass, string>
+  /** Shared DatafeedRegistry. When omitted, createBarService builds a UTA-only baseline registry. */
+  datafeedRegistry?: DatafeedRegistry
+  /** Optional asset-to-source binding resolver (checked before built-in vendor defaults). */
+  resolveBinding?: (assetClass: AssetClass, symbol: string) => { sourceId: string; nativeSymbol: string } | null
 }

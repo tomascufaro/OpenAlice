@@ -1,9 +1,11 @@
+import { useMemo } from 'react'
+import { useEastmoneyIdentity } from '../components/market/useEastmoneyIdentity'
 import { PageHeader } from '../components/PageHeader'
 import { SearchBox } from '../components/market/SearchBox'
+import { useDatafeedCatalog } from '../live/datafeed-catalog'
 import { EquityDetail } from './market/EquityDetail'
 import { CurrencyDetail } from './market/CurrencyDetail'
 import { GenericDetail } from './market/GenericDetail'
-import { useWatchlist } from '../tabs/watchlist-store'
 import type { ViewSpec } from '../tabs/types'
 
 interface MarketDetailPageProps {
@@ -12,20 +14,54 @@ interface MarketDetailPageProps {
 
 export function MarketDetailPage({ spec }: MarketDetailPageProps) {
   const { assetClass, symbol, source } = spec.params
+  const identity = useEastmoneyIdentity(assetClass === 'equity' ? source : undefined)
+  const { sources, bindings, loaded: catalogLoaded } = useDatafeedCatalog()
+
+  const activeBinding = useMemo(
+    () => bindings.find((b) => b.assetClass === assetClass && b.symbol.toLowerCase() === symbol.toLowerCase()) ?? null,
+    [bindings, assetClass, symbol],
+  )
+
+  const klineOnlyEquity = useMemo(() => {
+    if (assetClass !== 'equity') return false
+    if (source?.startsWith('eastmoney|')) return true
+    // Wait for the lightweight /api/datafeed/catalog fetch before firing US-equity
+    // Yahoo/FMP fundamental cards so cold reloads of bound/custom equities never
+    // trigger spurious 500/502 fundamental requests while the K-line loads immediately.
+    if (!catalogLoaded) return true
+    if (activeBinding && activeBinding.sourceOrigin !== 'uta' && activeBinding.sourceId !== 'yfinance' && activeBinding.sourceId !== 'fmp') {
+      return true
+    }
+    if (source && source.includes('|')) {
+      const sourceId = source.slice(0, source.indexOf('|'))
+      const item = sources.find((s) => s.id === sourceId)
+      if (item && (item.origin === 'workspace' || item.id === 'eastmoney')) return true
+    }
+    return false
+  }, [assetClass, source, catalogLoaded, activeBinding, sources])
+
+  const headerTitle = activeBinding?.displayName ?? identity?.name ?? identity?.code ?? symbol
+  const headerDesc = activeBinding
+    ? `${symbol} · ${activeBinding.sourceDisplayName}`
+    : identity
+      ? `${identity.code} · ${identity.market}`
+      : assetClass === 'currency'
+        ? 'FX spot, carry, macro, and scenario analysis'
+        : `${assetClass} price history`
 
   return (
-    <div className="flex flex-col flex-1 min-h-0">
-      <PageHeader
-        title={symbol}
-        description={assetClass === 'currency'
-          ? 'FX workbench · spot, carry, macro divergence and manual scenarios'
-          : `${assetClass} · price history`}
-        right={<PinButton assetClass={assetClass} symbol={symbol} />}
-      />
-      <div className="flex-1 flex flex-col gap-3 px-4 md:px-8 py-4 min-h-0 overflow-y-auto">
+    <div className="flex flex-col flex-1 min-h-0 min-w-0">
+      <PageHeader title={headerTitle} description={headerDesc} />
+      <div className="flex-1 flex flex-col gap-3 px-4 md:px-8 py-4 min-h-0 min-w-0 overflow-y-auto">
         <SearchBox />
         {assetClass === 'equity' ? (
-          <EquityDetail symbol={symbol} source={source} />
+          <EquityDetail
+            symbol={symbol}
+            source={source}
+            displayName={activeBinding?.displayName ?? identity?.name}
+            securityCode={identity?.code}
+            klineOnly={klineOnlyEquity}
+          />
         ) : assetClass === 'currency' ? (
           <CurrencyDetail symbol={symbol} source={source} />
         ) : (
@@ -33,34 +69,5 @@ export function MarketDetailPage({ spec }: MarketDetailPageProps) {
         )}
       </div>
     </div>
-  )
-}
-
-interface PinButtonProps {
-  assetClass: Extract<ViewSpec, { kind: 'market-detail' }>['params']['assetClass']
-  symbol: string
-}
-
-/** Pin / unpin from the Market sidebar's watchlist. */
-function PinButton({ assetClass, symbol }: PinButtonProps) {
-  const pinned = useWatchlist((s) => s.entries.some((e) => e.assetClass === assetClass && e.symbol === symbol))
-  const add = useWatchlist((s) => s.add)
-  const remove = useWatchlist((s) => s.remove)
-  return (
-    <button
-      type="button"
-      onClick={() => (pinned ? remove(assetClass, symbol) : add(assetClass, symbol))}
-      title={pinned ? 'Remove from watchlist' : 'Add to watchlist'}
-      className={`flex items-center gap-1.5 px-2.5 py-1 text-[12px] rounded-md border transition-colors ${
-        pinned
-          ? 'border-warning/40 text-warning bg-warning/10 hover:bg-warning/15'
-          : 'border-border text-muted-foreground hover:text-foreground hover:bg-muted'
-      }`}
-    >
-      <svg width="13" height="13" viewBox="0 0 24 24" fill={pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-      </svg>
-      {pinned ? 'Pinned' : 'Pin'}
-    </button>
   )
 }

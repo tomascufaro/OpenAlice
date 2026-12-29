@@ -1,4 +1,6 @@
+import type { ConnectorModelRequest, ConnectorModelPanel } from '@traderalice/connector-protocol'
 import type {
+  ConnectorAttachment,
   ConnectorAdapterConfig,
   ConnectorAdapterHealth,
   ConnectorArtifactDelivery,
@@ -29,17 +31,18 @@ export type ConnectorCommandHandler = (context: ConnectorCommandContext) => Prom
 export type ConnectorStartFailureDisposition = 'fatal' | 'retry'
 
 export interface ConnectorAdapterContext {
+  sessionModel?(request: ConnectorModelRequest): Promise<ConnectorModelPanel>
   commands: CommandRegistry
   updateSettings(patch: Record<string, string | number | boolean>): Promise<void>
   getServiceStatus(): string
   sendTest(connectorId: string): Promise<string>
-  forwardOwnerText(input: { text: string; userId: string; chatId?: string }): Promise<void>
-  enqueueArtifactRequest(input: { entryId: string; docIndex: number }): string
+  forwardOwnerText(input: { text: string; userId: string; chatId?: string; eventId?: string }): Promise<void>
+  enqueueArtifactRequest(input: { entryId: string; docIndex: number }): Promise<string>
   enqueueUtaRequest(input: {
     action: 'review' | 'push' | 'reject'
     utaId?: string
     pendingHash?: string
-  }): string
+  }): Promise<string>
 }
 
 export interface ConnectorAdapter {
@@ -53,8 +56,11 @@ export interface ConnectorAdapter {
   stop(): Promise<void>
   deliver(notification: InboxNotification): Promise<void>
   sendOwnerText(text: string): Promise<void>
+  sendOwnerFile?(attachment: ConnectorAttachment, presentation?: import('./reply-directives.js').ReplyMedia): Promise<void>
   /** Optional transport-native lifecycle projection for desk-capable adapters. */
   sendOwnerChat?(message: OwnerChatMessage): Promise<void>
+  /** Stop ephemeral activity after a lost lease, without claiming the Agent ended. */
+  stopOwnerActivity?(conversationId: string): Promise<void>
   /** Directed current-file delivery. Must not send an Inbox summary. */
   deliverArtifact?(delivery: ConnectorArtifactDelivery): Promise<void>
   /** Directed UTA review panel. Must not send an Inbox summary. */

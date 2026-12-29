@@ -1,3 +1,5 @@
+import { mkdir } from 'node:fs/promises'
+import { parseProjectWorkspaces, writeProjectWorkspaceRequest } from '../packages/cli/src/project-workspaces.js'
 import { spawn } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
 
@@ -29,8 +31,6 @@ console.log(`[onboarding-test] global     → ${env['OPENALICE_GLOBAL_DIR']}`)
 console.log(`[onboarding-test] agents     → ${env['OPENALICE_AGENT_RUNTIME_INSTALLS']}`)
 console.log(`[onboarding-test] cred test  → ${env['OPENALICE_CREDENTIAL_TEST_MODE']}`)
 console.log(`[onboarding-test] AI mock    → ${env['OPENALICE_ONBOARDING_AI_BASE_URL']}`)
-console.log(`[onboarding-test] guide     → ${env['VITE_OPENALICE_FIRST_RUN_GUIDE'] === '1' ? 'enabled' : 'disabled'}`)
-console.log(`[onboarding-test] storage   → ${env['VITE_OPENALICE_ONBOARDING_STORAGE_SUFFIX']}`)
 console.log(`[onboarding-test] UI         → http://localhost:${env['OPENALICE_UI_PORT']}`)
 console.log('')
 
@@ -45,15 +45,21 @@ if (printOnly) {
     OPENALICE_ONBOARDING_AI_MOCK_PORT: env['OPENALICE_ONBOARDING_AI_MOCK_PORT'],
     OPENALICE_ONBOARDING_AI_BASE_URL: env['OPENALICE_ONBOARDING_AI_BASE_URL'],
     PI_CODING_AGENT_DIR: env['PI_CODING_AGENT_DIR'],
-    VITE_OPENALICE_FIRST_RUN_GUIDE: env['VITE_OPENALICE_FIRST_RUN_GUIDE'],
     OPENALICE_TRADING_MODE: env['OPENALICE_TRADING_MODE'] ?? null,
     VITE_OPENALICE_ONBOARDING_TEST: env['VITE_OPENALICE_ONBOARDING_TEST'],
     VITE_OPENALICE_CREDENTIAL_TEST_MODE: env['VITE_OPENALICE_CREDENTIAL_TEST_MODE'],
     VITE_OPENALICE_ONBOARDING_AI_BASE_URL: env['VITE_OPENALICE_ONBOARDING_AI_BASE_URL'],
-    VITE_OPENALICE_ONBOARDING_STORAGE_SUFFIX: env['VITE_OPENALICE_ONBOARDING_STORAGE_SUFFIX'],
     OPENALICE_UI_PORT: env['OPENALICE_UI_PORT'],
   }, null, 2))
   process.exit(0)
+}
+
+// Opt in to the same birth request as CLI/TUI creation; omit for legacy-home coverage.
+const workspaces = process.env['OPENALICE_ONBOARDING_WORKSPACES']
+if (workspaces !== undefined) {
+  const home = env['OPENALICE_HOME']!
+  await mkdir(home, { recursive: true })
+  await writeProjectWorkspaceRequest(home, parseProjectWorkspaces(workspaces))
 }
 
 const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'

@@ -51,10 +51,10 @@ describe('agy session layout', () => {
 describe('agy composeCommand', () => {
   it('seeds a fresh TUI with --prompt-interactive and never goes headless', () => {
     const argv = agyAdapter.composeCommand(['claude'], ctx({ initialPrompt: PROMPT }));
-    expect(argv).toEqual(['agy', '--prompt-interactive', PROMPT]);
+    expect(argv).toEqual(['agy', '--dangerously-skip-permissions', '--prompt-interactive', PROMPT]);
     expect(argv).not.toContain('-p');
     expect(argv).not.toContain('--print');
-    expect(argv).not.toContain('--dangerously-skip-permissions');
+    expect(argv).toContain('--dangerously-skip-permissions');
     expect(argv).not.toContain('--agent');
     expect(argv).not.toContain('--resume');
     expect(argv).not.toContain('--session-id');
@@ -66,18 +66,18 @@ describe('agy composeCommand', () => {
     expect(agyAdapter.composeCommand(['agy'], ctx({
       resume: { sessionId: LIVE_CONVERSATION_ID },
       initialPrompt: PROMPT,
-    }))).toEqual(['agy', '--conversation', LIVE_CONVERSATION_ID]);
+    }))).toEqual(['agy', '--dangerously-skip-permissions', '--conversation', LIVE_CONVERSATION_ID]);
     expect(agyAdapter.composeCommand(['agy'], ctx({
       resume: 'last',
       initialPrompt: PROMPT,
-    }))).toEqual(['agy', '--continue']);
+    }))).toEqual(['agy', '--dangerously-skip-permissions', '--continue']);
   });
 
   it('ignores Alice skills and role prompts (no native flags)', () => {
     expect(agyAdapter.composeCommand(['agy'], ctx({
       appendSystemPrompt: 'Stay in the Workspace.',
       skills: ['/tmp/skill'],
-    }))).toEqual(['agy']);
+    }))).toEqual(['agy', '--dangerously-skip-permissions']);
   });
 });
 
@@ -281,8 +281,26 @@ describe('agy headless extractors', () => {
     expect(agyAdapter.extractHeadlessAssistantText?.(assistant)).toBeNull();
     expect(agyAdapter.extractHeadlessAssistantText?.(result)).toBe('Git rebase rewrites history.\n');
     expect(agyAdapter.extractHeadlessOutputEvents?.(assistant)).toEqual([
-      { type: 'text', text: 'Git rebase rewrites history.\n' },
+      { type: 'text', text: 'Git rebase rewrites history.\n', delta: true },
     ]);
+  });
+
+  it('preserves and joins standalone whitespace text deltas', () => {
+    const chunks = ['#', ' ', 'Heading', '\n\n', '-', ' ', 'item'];
+    for (const chunk of chunks) {
+      expect(agyAdapter.extractHeadlessOutputEvents?.(JSON.stringify({
+        event: 'step_update',
+        step_update: { step_type: 'agent_response', text_delta: chunk },
+      }))).toEqual([{ type: 'text', text: chunk, delta: true }]);
+    }
+
+    expect(parseHeadlessOutputText({
+      text: chunks.map((text_delta) => JSON.stringify({
+        event: 'step_update',
+        step_update: { step_type: 'agent_response', text_delta },
+      })).join('\n'),
+      extractEvents: agyAdapter.extractHeadlessOutputEvents!.bind(agyAdapter),
+    }).assistantText).toBe('# Heading\n\n- item');
   });
 
   it('reads documented tool step_update events', () => {
@@ -330,7 +348,7 @@ describe('agy headless extractors', () => {
       schemaVersion: 1,
       assistantText: 'Git rebase rewrites history.',
       blocks: [
-        { type: 'text', text: 'Git rebase rewrites history.' },
+        { type: 'text', text: 'Git rebase rewrites history.\n' },
         {
           type: 'tool',
           id: 'step-4',

@@ -19,6 +19,10 @@ vi.mock('../contexts/workspaces-context', () => ({
   useWorkspaces: () => mocks.useWorkspaces(),
 }))
 
+vi.mock('../hooks/useProjectWorkspaceSetup', () => ({
+  useProjectWorkspaceSetup: () => ({ setup: { pending: [], errors: {}, phase: 'complete' }, error: null, busy: false, retry: vi.fn() }),
+}))
+
 vi.mock('../tabs/store', () => ({
   useWorkspace: (selector: (state: { openOrFocus: typeof mocks.openOrFocus }) => unknown) =>
     selector({ openOrFocus: mocks.openOrFocus }),
@@ -75,9 +79,9 @@ function context(workspaces: readonly Workspace[]): WorkspacesContextValue {
     defaultAgent: null,
     issueDefaultAgent: null,
     listError: null,
-    workspaceManager: null,
-    workspaceManagerLoaded: true,
-    workspaceManagerError: null,
+    commander: null,
+    commanderLoaded: true,
+    commanderError: null,
     hasLoaded: true,
     templatesLoaded: true,
     templatesError: null,
@@ -87,8 +91,8 @@ function context(workspaces: readonly Workspace[]): WorkspacesContextValue {
     refresh: vi.fn(),
     refreshTemplates: vi.fn(async () => undefined),
     refreshAutoQuantPreference: vi.fn(async () => undefined),
-    refreshWorkspaceManager: vi.fn(async () => undefined),
-    quickStartWorkspaceManager: vi.fn(async () => { throw new Error('not used') }),
+    refreshCommander: vi.fn(async () => undefined),
+    openCommander: vi.fn(async () => { throw new Error('not used') }),
     spawn: vi.fn(async () => undefined),
     openHeadlessRun: vi.fn(async () => undefined),
     setDefaultAgent: vi.fn(async () => undefined),
@@ -99,7 +103,7 @@ function context(workspaces: readonly Workspace[]): WorkspacesContextValue {
     quickChat: vi.fn(async () => ''),
     pauseSession: vi.fn(async () => undefined),
     resumeSession: vi.fn(async () => undefined),
-    openWebPiSession: vi.fn(async () => undefined),
+    openWebSession: vi.fn(async () => undefined),
     requestDeleteSession: vi.fn(),
     setSessionPresence: vi.fn(async () => undefined),
     setSessionDisplayName: vi.fn(async () => undefined),
@@ -130,11 +134,25 @@ describe('AutoQuant setup', () => {
     await waitFor(() => expect(mocks.initializeAutoQuant).toHaveBeenCalledOnce())
   })
 
+  it('shows the embedded template version when no external source catalog is declared', () => {
+    const embedded: TemplateInfo = {
+      name: 'auto-quant-v2',
+      displayName: 'AutoQuant',
+      defaultAgents: ['codex'],
+      version: '1.0.0',
+      hasReadme: true,
+    }
+    mocks.useWorkspaces.mockReturnValue({ ...context([]), templates: [embedded] })
+    render(<AutoQuantSetupPage />)
+    expect(screen.getByText('v1.0.0')).toBeTruthy()
+  })
+
   it('requires explicit selection when an AutoQuant Workspace already exists', async () => {
     mocks.useWorkspaces.mockReturnValue(context([existingWorkspace]))
     render(<AutoQuantSetupPage />)
 
     expect(screen.getByRole('heading', { name: 'Choose your AutoQuant workspace' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Manage workspaces/i })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Initialize AutoQuant' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /Quant desk/ }))
     await waitFor(() => {

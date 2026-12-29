@@ -18,6 +18,10 @@ vi.mock('../contexts/workspaces-context', () => ({
   useWorkspaces: () => mocks.useWorkspaces(),
 }))
 
+vi.mock('../hooks/useProjectWorkspaceSetup', () => ({
+  useProjectWorkspaceSetup: () => ({ setup: { pending: [], errors: {}, phase: 'complete' }, error: null, busy: false, retry: vi.fn() }),
+}))
+
 const workspace: Workspace = {
   id: 'prediction-existing',
   tag: 'prediction',
@@ -51,15 +55,15 @@ function context(workspaces: readonly Workspace[]): WorkspacesContextValue {
       },
     }],
     agents: [], defaultAgent: null, issueDefaultAgent: null,
-    listError: null, workspaceManager: null, workspaceManagerLoaded: true, workspaceManagerError: null,
+    listError: null, commander: null, commanderLoaded: true, commanderError: null,
     hasLoaded: true, templatesLoaded: true, templatesError: null,
     autoQuantDefaultWorkspaceId: null, autoQuantPreferenceLoaded: true, autoQuantPreferenceError: null,
     autoPredictionDefaultWorkspaceId: null, autoPredictionPreferenceLoaded: true, autoPredictionPreferenceError: null,
     refresh: vi.fn(), refreshTemplates: vi.fn(async () => undefined),
     refreshAutoQuantPreference: vi.fn(async () => undefined),
     refreshAutoPredictionPreference: vi.fn(async () => undefined),
-    refreshWorkspaceManager: vi.fn(async () => undefined),
-    quickStartWorkspaceManager: vi.fn(async () => { throw new Error('not used') }),
+    refreshCommander: vi.fn(async () => undefined),
+    openCommander: vi.fn(async () => { throw new Error('not used') }),
     spawn: vi.fn(async () => undefined), openHeadlessRun: vi.fn(async () => undefined),
     setDefaultAgent: vi.fn(async () => undefined), setIssueDefaultAgent: vi.fn(async () => undefined),
     initializeChat: vi.fn(async () => { throw new Error('not used') }),
@@ -68,7 +72,7 @@ function context(workspaces: readonly Workspace[]): WorkspacesContextValue {
     setAutoQuantDefaultWorkspace: vi.fn(async () => undefined),
     setAutoPredictionDefaultWorkspace: mocks.select,
     quickChat: vi.fn(async () => ''), pauseSession: vi.fn(async () => undefined),
-    resumeSession: vi.fn(async () => undefined), openWebPiSession: vi.fn(async () => undefined),
+    resumeSession: vi.fn(async () => undefined), openWebSession: vi.fn(async () => undefined),
     requestDeleteSession: vi.fn(), setSessionPresence: vi.fn(async () => undefined),
     setSessionDisplayName: vi.fn(async () => undefined), updateSessionRuntime: vi.fn(async () => undefined),
     openAgentConfig: vi.fn(), saveWorkspaceMetadata: vi.fn(async () => undefined),

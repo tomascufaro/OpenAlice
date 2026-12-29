@@ -1,3 +1,4 @@
+import { optionResearchSchema, orderBookSchema } from '@traderalice/uta-protocol'
 /**
  * AI Trading Tool Factory — pure tool shell layer
  *
@@ -186,15 +187,25 @@ async function filterVendorSearchTargets<T extends { id: string }>(
  *  flow. The approval wall (push) is untouched. */
 async function stageAndMaybeCommit(
   uta: { stage: () => Promise<unknown> | unknown; commit: (msg: string) => Promise<unknown> | unknown },
-  commitMessage?: string,
+  commitMessage: string | undefined,
+  allowAiTrading: () => boolean,
 ): Promise<Record<string, unknown>> {
   const staged = compactStageResult(await uta.stage())
-  if (!commitMessage) return staged
+  if (!commitMessage) {
+    return {
+      ...staged,
+      executed: false,
+      nextStep: 'Staged only (not sent to broker) — run `alice-uta git commit --message "<thesis>"` then `alice-uta git push` to execute (or pass `--commit-message` when staging).',
+    }
+  }
   const committed = await uta.commit(commitMessage) as Record<string, unknown>
   return {
     ...staged,
     committed: { hash: committed['hash'], message: committed['message'] },
-    nextStep: 'Awaiting user approval — they approve in the Web UI (push executes there).',
+    executed: false,
+    nextStep: allowAiTrading()
+      ? 'Staged and committed (not sent to broker yet) — run `alice-uta git push` to execute.'
+      : 'Staged and committed (not sent to broker yet) — run `alice-uta git push` or ask the user to approve in the Web UI (Trading as Git) to execute.',
   }
 }
 
@@ -470,6 +481,43 @@ If the result is an object with a \`degraded\` array, one or more accounts could
       },
     }),
 
+    getOptionContracts: tool({
+      description: 'Read one page of option contracts, including open interest and its observation date when supplied. Currently Alpaca. Returns nextPageToken; reuse filters to continue. Read-only; does not enable options trading.',
+      inputSchema: optionResearchSchema,
+      execute: async request => {
+        try {
+          const parsed = parseAliceId(request.aliceId)
+          if (!parsed) return { error: 'Invalid aliceId. Use contract search first.' }
+          const uta = await manager.resolveOne(parsed.utaId)
+          return { source: uta.id, ...await uta.getOptionContracts(request) }
+        } catch (err) { return handleBrokerError(err) }
+      },
+    }),
+    getOptionChain: tool({
+      description: 'Read one page of option snapshots: latest trade, quote, IV and Greeks when available. Currently Alpaca. Indicative feed has modified quotes and delayed trades; not executable OPRA. Inspect metadata and per-observation timestamps. Follow nextPageToken for more contracts.',
+      inputSchema: optionResearchSchema,
+      execute: async request => {
+        try {
+          const parsed = parseAliceId(request.aliceId)
+          if (!parsed) return { error: 'Invalid aliceId. Use contract search first.' }
+          const uta = await manager.resolveOne(parsed.utaId)
+          return { source: uta.id, ...await uta.getOptionChain(request) }
+        } catch (err) { return handleBrokerError(err) }
+      },
+    }),
+    getOrderBook: tool({
+      description: 'Read broker order-book depth for a contract. Available on Alpaca crypto and CCXT. Bids/asks are [price, quantity] levels; inspect the observation timestamp.',
+      inputSchema: orderBookSchema,
+      execute: async request => {
+        try {
+          const parsed = parseAliceId(request.aliceId)
+          if (!parsed) return { error: 'Invalid aliceId. Use contract search first.' }
+          const uta = await manager.resolveOne(parsed.utaId)
+          return { source: uta.id, ...await uta.getOrderBook(request) }
+        } catch (err) { return handleBrokerError(err) }
+      },
+    }),
+
     getQuote: tool({
       description: `Query the latest quote/price for a contract.
 If this tool returns an error with transient=true, wait a few seconds and retry once before reporting to the user.`,
@@ -506,7 +554,7 @@ Venue search returns two species: LEAVES (tradeable, with conId-style aliceId) a
 - Bond issuer hub (aliceId like "ibkr-x|issuer:e1400789"): expands to the issuer's individual bonds.
 - Stock underlying (numeric aliceId): no expiry → option-chain parameter grid (expirations × strikes); with expiry → concrete option contracts for that expiry.
 - secType=FUT on an underlying: futures contract months.
-Every returned leaf carries its own aliceId usable with getQuote / placeOrder.`,
+Returned leaves carry aliceId. Broker capabilities still govern trading; Alpaca options are read-only (use option-chain for snapshots).`,
       inputSchema: z.object({
         aliceId: z.string().describe('Hub or underlying contract ID (format: accountId|nativeKey, from searchContracts)'),
         expiry: z.string().optional().describe('Expiry YYYYMMDD or YYYYMM — switches option expansion from the grid to concrete contracts'),
@@ -660,7 +708,6 @@ Optional: attach takeProfit and/or stopLoss for automatic exit orders.`,
         outsideRth: z.boolean().optional().describe('Allow execution outside regular trading hours'),
         parentId: z.string().optional().describe('Parent order ID (bracket orders)'),
         ocaGroup: z.string().optional().describe('One-Cancels-All group name'),
-        ocaType: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional().describe('IBKR OCA handling: 1 cancel remaining with block, 2 reduce with block, 3 reduce without block'),
         takeProfit: z.object({
           price: z.string().describe('Take profit price'),
         }).optional().describe('Take profit order (single-level, full quantity)'),
@@ -675,7 +722,7 @@ Optional: attach takeProfit and/or stopLoss for automatic exit orders.`,
         const uta = await manager.resolveOne(source ?? parseAliceId(params.aliceId)?.utaId ?? '')
         return {
           source: uta.id,
-          ...await stageAndMaybeCommit({ stage: () => uta.stagePlaceOrder(params), commit: (m) => uta.commit(m) }, commitMessage),
+          ...await stageAndMaybeCommit({ stage: () => uta.stagePlaceOrder(params), commit: (m) => uta.commit(m) }, commitMessage, allowAiTrading),
         }
       },
     }),
@@ -699,7 +746,7 @@ Optional: attach takeProfit and/or stopLoss for automatic exit orders.`,
         const uta = await manager.resolveOne(source)
         return {
           source: uta.id,
-          ...await stageAndMaybeCommit({ stage: () => uta.stageModifyOrder(params), commit: (m) => uta.commit(m) }, commitMessage),
+          ...await stageAndMaybeCommit({ stage: () => uta.stageModifyOrder(params), commit: (m) => uta.commit(m) }, commitMessage, allowAiTrading),
         }
       },
     }),
@@ -718,7 +765,7 @@ Optional: attach takeProfit and/or stopLoss for automatic exit orders.`,
         const uta = await manager.resolveOne(source ?? parseAliceId(params.aliceId)?.utaId ?? '')
         return {
           source: uta.id,
-          ...await stageAndMaybeCommit({ stage: () => uta.stageClosePosition(params), commit: (m) => uta.commit(m) }, commitMessage),
+          ...await stageAndMaybeCommit({ stage: () => uta.stageClosePosition(params), commit: (m) => uta.commit(m) }, commitMessage, allowAiTrading),
         }
       },
     }),
@@ -734,7 +781,7 @@ Optional: attach takeProfit and/or stopLoss for automatic exit orders.`,
         const uta = await manager.resolveOne(source)
         return {
           source: uta.id,
-          ...await stageAndMaybeCommit({ stage: () => uta.stageCancelOrder({ orderId }), commit: (m) => uta.commit(m) }, commitMessage),
+          ...await stageAndMaybeCommit({ stage: () => uta.stageCancelOrder({ orderId }), commit: (m) => uta.commit(m) }, commitMessage, allowAiTrading),
         }
       },
     }),
@@ -747,11 +794,14 @@ Optional: attach takeProfit and/or stopLoss for automatic exit orders.`,
       }).meta({ examples: [{ message: 'Entry: long AAPL on momentum' }] }),
       execute: async ({ source, message }) => {
         const targets = await manager.resolve(source)
+        const nextStep = allowAiTrading()
+          ? 'Committed (not sent to broker yet) — run `alice-uta git push` to execute.'
+          : 'Committed (not sent to broker yet) — run `alice-uta git push` or ask the user to approve in the Web UI (Trading as Git) to execute.'
         const results: Array<Record<string, unknown>> = []
         for (const uta of targets) {
           const status = await uta.status()
           if (status.staged.length === 0) continue
-          results.push({ source: uta.id, ...await uta.commit(message) })
+          results.push({ source: uta.id, ...await uta.commit(message), executed: false, nextStep })
         }
         if (results.length === 0) return { message: 'No staged operations to commit.' }
         return results.length === 1 ? results[0] : results

@@ -1,3 +1,4 @@
+import { discoverNativeModels } from '../native-model-discovery.js';
 import { realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -184,6 +185,7 @@ function agyToolEvents(step: Record<string, unknown>): readonly HeadlessOutputEv
  * this adapter does not validate the id.
  */
 export const agyAdapter: CliAdapter = {
+  discoverModels: (cwd) => discoverNativeModels('agy', 'agy', cwd),
   id: 'agy',
   displayName: 'Antigravity',
   binary: 'agy',
@@ -213,6 +215,7 @@ export const agyAdapter: CliAdapter = {
     // Ignore the workspace default command (usually `claude`).
     const cmd = [
       'agy',
+      '--dangerously-skip-permissions',
       ...(ctx.sessionRuntime?.interactiveArgs ?? []),
     ];
     if (ctx.resume === undefined) {
@@ -262,7 +265,7 @@ export const agyAdapter: CliAdapter = {
     if (evt['event'] === 'step_update' && isRecord(evt['step_update'])) {
       const step = evt['step_update'];
       if (step['step_type'] === 'agent_response' && typeof step['text_delta'] === 'string' && step['text_delta']) {
-        return [{ type: 'text', text: step['text_delta'] }];
+        return [{ type: 'text', text: step['text_delta'], delta: true }];
       }
       if (step['step_type'] === 'tool') return agyToolEvents(step);
       return [];

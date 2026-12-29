@@ -121,6 +121,17 @@ beforeEach(async () => {
 afterEach(cleanup)
 
 describe('AgentLaunchSelectors keyboard menus', () => {
+  it('offers API account setup when the native runtime has no saved credentials', async () => {
+    const user = userEvent.setup()
+    const onConfigureProvider = vi.fn()
+    const config = launchConfig({ credentials: [], credential: null, effectiveCredential: null, accessMode: 'native', needsCredential: false })
+    render(<AgentLaunchSelectors config={config} onConfigureProvider={onConfigureProvider} />)
+    await user.click(screen.getByRole('button', { name: i18n.t('chatLanding.selectCredential') }))
+    await user.click(await screen.findByRole('menuitem', { name: new RegExp(i18n.t('chatLanding.addApiAccount')) }))
+    expect(onConfigureProvider).toHaveBeenCalledOnce()
+    expect(config.selectRuntimeDefault).not.toHaveBeenCalled()
+  })
+
   it('keeps model and effort together above the phone breakpoint', () => {
     render(<AgentLaunchSelectors config={launchConfig()} onConfigureProvider={vi.fn()} />)
 
@@ -195,15 +206,17 @@ describe('AgentLaunchSelectors keyboard menus', () => {
     trigger.focus()
     await user.keyboard('{ArrowUp}')
     expect(screen.getByText(i18n.t('chatLanding.credentialMenuTitle', { runtime: 'OpenCode' }))).toBeTruthy()
-    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Backup/ }))
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Add API account/ }))
 
     await user.keyboard('{Escape}')
     expect(screen.queryByRole('menu')).toBeNull()
     expect(document.activeElement).toBe(trigger)
 
     await user.keyboard('{ArrowDown}')
-    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Managed by OpenCode/ }))
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /OpenCode account/ }))
     await user.keyboard('{End}')
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Add API account/ }))
+    await user.keyboard('{ArrowUp}')
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Backup/ }))
     await user.keyboard('{Enter}')
     expect(selectCredential).toHaveBeenCalledWith('backup')
@@ -243,7 +256,8 @@ describe('AgentLaunchSelectors keyboard menus', () => {
     expect(selectRuntimeDefault).toHaveBeenCalledOnce()
   })
 
-  it('shows the provider as the saved access identity instead of exposing only its slug', () => {
+  it('shows the provider as the saved access identity instead of exposing only its slug', async () => {
+    const user = userEvent.setup()
     const deepseek = {
       ...credentials[0]!,
       slug: 'deepseek-1',
@@ -267,6 +281,11 @@ describe('AgentLaunchSelectors keyboard menus', () => {
     const trigger = screen.getByRole('button', { name: i18n.t('chatLanding.selectCredential') })
     expect(trigger.textContent).toContain('DeepSeek API')
     expect(trigger.textContent).toContain('deepseek-1')
+    expect(trigger.querySelector('[data-ai-provider-icon="deepseek"]')).not.toBeNull()
+
+    await user.click(trigger)
+    const savedCredential = screen.getByRole('menuitem', { name: /deepseek-1/ })
+    expect(savedCredential.querySelector('[data-ai-provider-icon="deepseek"]')).not.toBeNull()
   })
 
   it('renders paused-session settings as two full-width rows', () => {
@@ -284,8 +303,7 @@ describe('AgentLaunchSelectors keyboard menus', () => {
     const inferenceTrigger = screen.getByRole('button', { name: i18n.t('chatLanding.selectModelAndEffort') })
     expect(credentialTrigger.className).toContain('w-full')
     expect(inferenceTrigger.className).toContain('w-full')
-    expect(inferenceTrigger.textContent).toContain('gpt-5')
-    expect(inferenceTrigger.textContent).toContain('Effort not specified')
+    expect(inferenceTrigger.textContent).toContain('GPT 5')
   })
 
   it('combines model and reasoning into a nested toolbar menu', async () => {
@@ -319,14 +337,16 @@ describe('AgentLaunchSelectors keyboard menus', () => {
     )
 
     const trigger = screen.getByRole('button', { name: i18n.t('chatLanding.selectModelAndEffort') })
-    expect(trigger.textContent).toContain('gpt-5')
-    expect(trigger.textContent).toContain('high reasoning')
+    expect(trigger.textContent).toContain('GPT-5')
+    expect(trigger.textContent).not.toContain('·')
 
     trigger.focus()
     await user.keyboard('{ArrowDown}')
     await user.click(screen.getByRole('menuitem', { name: /Model/ }))
+    expect(document.body.textContent).not.toContain('·')
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /GPT-5.6/ }))
     expect(selectModel).toHaveBeenCalledWith('gpt-5.6-sol')
+    expect(screen.getByRole('menuitem', { name: /Model/ })).toBeTruthy()
 
     await user.keyboard('{Escape}{Escape}')
     trigger.focus()
@@ -354,11 +374,75 @@ describe('AgentLaunchSelectors keyboard menus', () => {
     await user.click(screen.getByRole('menuitem', { name: /Model/ }))
     fireEvent.click(await screen.findByRole('menuitem', { name: i18n.t('chatLanding.customModel') }))
 
-    const input = await screen.findByRole('textbox', { name: i18n.t('chatLanding.customModelId') })
+    const input = await screen.findByRole('combobox', { name: i18n.t('chatLanding.customModelId') })
     await user.clear(input)
     await user.type(input, 'private-model-1')
     await user.click(screen.getByRole('button', { name: i18n.t('common.save') }))
     expect(selectModel).toHaveBeenCalledWith('private-model-1')
+  })
+
+  it('filters models in the model submenu search bar and shows an empty state when no model matches', async () => {
+    const user = userEvent.setup()
+    const selectModel = vi.fn()
+    render(
+      <AgentLaunchSelectors
+        config={launchConfig({
+          modelOptions: [
+            { id: 'gpt-5', label: 'GPT-5' },
+            { id: 'gpt-5.6-sol', label: 'GPT-5.6 (Latest)' },
+            { id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash (deepseek)' },
+          ],
+          selectModel,
+        })}
+        onConfigureProvider={vi.fn()}
+        showRuntime={false}
+        toolbar
+      />,
+    )
+
+    const trigger = screen.getByRole('button', { name: i18n.t('chatLanding.selectModelAndEffort') })
+    trigger.focus()
+    await user.keyboard('{ArrowDown}')
+    await user.click(screen.getByRole('menuitem', { name: /Model/ }))
+
+    const searchInput = await screen.findByRole('textbox', { name: i18n.t('chatLanding.searchModels') })
+    fireEvent.change(searchInput, { target: { value: 'deepseek flash' } })
+
+    expect(screen.queryByRole('menuitemradio', { name: /GPT-5.6/ })).toBeNull()
+    const deepseekOption = screen.getByRole('menuitemradio', { name: /DeepSeek V4 Flash/ })
+    expect(deepseekOption).toBeTruthy()
+    fireEvent.click(deepseekOption)
+    expect(selectModel).toHaveBeenCalledWith('deepseek-v4-flash')
+
+    fireEvent.change(searchInput, { target: { value: 'nonexistent-xyz' } })
+    expect(screen.getByText(i18n.t('chatLanding.noModelMatches', { query: 'nonexistent-xyz' }))).toBeTruthy()
+  })
+
+  it('ignores Enter in the inline model editor while IME composition is active', () => {
+    const selectModel = vi.fn()
+    render(
+      <AgentLaunchSelectors
+        config={launchConfig({ selectModel })}
+        onConfigureProvider={vi.fn()}
+        showRuntime={false}
+      />,
+    )
+
+    const input = screen.getByRole('combobox', { name: i18n.t('chatLanding.selectModel') }) as HTMLInputElement
+    input.focus()
+    fireEvent.change(input, { target: { value: 'deepseek-r1' } })
+
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    expect(document.activeElement).toBe(input)
+    expect(selectModel).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+    expect(document.activeElement).toBe(input)
+    expect(selectModel).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: false, keyCode: 13 })
+    expect(document.activeElement).not.toBe(input)
+    expect(selectModel).toHaveBeenCalledWith('deepseek-r1')
   })
 })
 

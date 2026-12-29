@@ -8,12 +8,14 @@
 import { tool } from 'ai'
 import { z } from 'zod'
 import type { INewsProvider, NewsItem } from '../types.js'
+import type { ScriptNewsfeedManager } from '../newsfeed/script-manager.js'
 
-const NEWS_LIMIT = 500
+const SEARCH_DEFAULT_LIMIT = 500
 /** Default cap on windowRss OUTPUT — a wide date window can match hundreds; we
  *  bound what's returned and report how many were omitted, rather than wall the
  *  caller's context. */
 const WINDOW_DEFAULT_LIMIT = 40
+
 const REDDIT_SIGNAL_LIMIT = 40
 
 const REDDIT_SIGNAL_SOURCES: Record<string, string> = {
@@ -77,14 +79,6 @@ export interface RedditSignalResult {
   source: 'public_reddit'
   verificationRequired: true
 }
-
-const ON_DEMAND_REDDIT_SOURCES = [
-  'reddit-tradewithcongress',
-  'reddit-insiderdata',
-  'reddit-stockstobuytoday',
-  'reddit-securityanalysis',
-  'reddit-valueinvesting',
-] as const
 
 function truncateMetadata(metadata: Record<string, string | null>, maxLength: number = 40): string {
   const str = JSON.stringify(metadata)
@@ -305,15 +299,23 @@ function reasonForRedditSignal(subreddit: string, tickers: string[]): string {
 
 export function createNewsArchiveTools(
   provider: INewsProvider,
-  refreshRedditFeeds?: () => Promise<Array<{ source: string; fetched?: number; ingested?: number; error?: string }>>,
+  newsfeedManager?: Pick<ScriptNewsfeedManager, 'searchNews' | 'pullSource'>,
 ) {
   return {
     refreshRedditSignals: tool({
       description: 'Refresh the selected Reddit RSS feeds only when the current user explicitly asks for Reddit or Reddit sentiment. Never call this as background market research or because Reddit might be useful. Returns a result for each source; an error means that source was unavailable and must not be reported as an empty result.',
       inputSchema: z.object({}),
-      execute: async () => refreshRedditFeeds
-        ? { sources: await refreshRedditFeeds() }
-        : { sources: ON_DEMAND_REDDIT_SOURCES.map((source) => ({ source, error: 'News collector is unavailable.' })) },
+      execute: async () => ({
+        sources: await Promise.all(Object.keys(REDDIT_SIGNAL_SOURCES).map(async (source) => {
+          try {
+            if (!newsfeedManager) throw new Error('Newsfeed manager is unavailable.')
+            const { fetched, ingested } = await newsfeedManager.pullSource(`rss:${source}`)
+            return { source, fetched, ingested }
+          } catch (error) {
+            return { source, error: error instanceof Error ? error.message : String(error) }
+          }
+        })),
+      }),
     }),
     globRss: tool({
       description: `Search the collected-RSS archive by title pattern (like "ls" / "glob").
@@ -323,26 +325,25 @@ coverage is exactly the feed list, not the news at large. Empty results mean
 "not in the subscribed feeds", not "nothing happened".
 
 Returns matching headlines with a stable \`id\`, title, content length, and metadata preview.
-Pass an \`id\` to readRss to read the full article — the id is stable across calls,
+Pass an \`id\` to readRss to read the stored feed content — the id is stable across calls,
 so you do NOT need to repeat your \`lookback\`.
 Use this to quickly scan what the subscribed feeds picked up.
 
-Search pool: the most recent ${NEWS_LIMIT} items within \`lookback\` (or the
-most recent ${NEWS_LIMIT} overall when \`lookback\` is omitted). Older items
-within the lookback window are NOT searched. Your \`limit\` then bounds the
-match count returned from that pool.
+Searches the complete available recent index within \`lookback\`, then applies
+\`limit\` to matching results (default ${SEARCH_DEFAULT_LIMIT}, oldest-first). The collector
+index is bounded by its memory/retention settings; it is not the full disk archive.
 
 Example: globRss({ pattern: "BTC|Bitcoin", lookback: "1d" })`,
       inputSchema: z.object({
         pattern: z.string().describe('Regex to match against article titles'),
-        lookback: z.string().optional().describe(`Time range: "1h", "12h", "1d", "7d" (searches up to ${NEWS_LIMIT} most recent items in the window)`),
+        lookback: z.string().optional().describe('Time range: "1h", "12h", "1d", "7d" within the available recent index'),
         metadataFilter: z.record(z.string(), z.string()).optional().describe('Filter by metadata key-value'),
-        limit: z.number().int().positive().optional().describe('Max results'),
+        limit: z.number().int().positive().optional().describe(`Max matching results, oldest-first (default ${SEARCH_DEFAULT_LIMIT})`),
       }).meta({ examples: [{ pattern: 'BTC|Bitcoin', lookback: '1d' }] }),
       execute: async ({ pattern, lookback, metadataFilter, limit }) => {
         return globRss(
-          { getNews: () => provider.getNewsV2({ endTime: new Date(), lookback, limit: NEWS_LIMIT }) },
-          { pattern, metadataFilter, limit },
+          { getNews: () => provider.getNewsV2({ endTime: new Date(), lookback }) },
+          { pattern, metadataFilter, limit: limit ?? SEARCH_DEFAULT_LIMIT },
         )
       },
     }),
@@ -354,22 +355,22 @@ Searches articles pulled from the user's SUBSCRIBED RSS feeds (coverage = the
 feed list). Returns matched text with surrounding context.
 Use this to find specific mentions in the collected articles.
 
-Search pool: the most recent ${NEWS_LIMIT} items within \`lookback\` (or the
-most recent ${NEWS_LIMIT} overall when \`lookback\` is omitted). Older items
-within the lookback window are NOT searched.
+Searches the complete available recent index within \`lookback\`, then applies
+\`limit\` to matching results (default ${SEARCH_DEFAULT_LIMIT}, oldest-first). The collector
+index is bounded by its memory/retention settings; it is not the full disk archive.
 
 Example: grepRss({ pattern: "interest rate", lookback: "2d" })`,
       inputSchema: z.object({
         pattern: z.string().describe('Regex to search in title and content'),
-        lookback: z.string().optional().describe(`Time range: "1h", "12h", "1d", "7d" (searches up to ${NEWS_LIMIT} most recent items in the window)`),
+        lookback: z.string().optional().describe('Time range: "1h", "12h", "1d", "7d" within the available recent index'),
         contextChars: z.number().int().positive().optional().describe('Context chars around match (default: 50)'),
         metadataFilter: z.record(z.string(), z.string()).optional().describe('Filter by metadata key-value'),
-        limit: z.number().int().positive().optional().describe('Max results'),
+        limit: z.number().int().positive().optional().describe(`Max matching results, oldest-first (default ${SEARCH_DEFAULT_LIMIT})`),
       }).meta({ examples: [{ pattern: 'interest rate', lookback: '2d' }] }),
       execute: async ({ pattern, lookback, contextChars, metadataFilter, limit }) => {
         return grepRss(
-          { getNews: () => provider.getNewsV2({ endTime: new Date(), lookback, limit: NEWS_LIMIT }) },
-          { pattern, contextChars, metadataFilter, limit },
+          { getNews: () => provider.getNewsV2({ endTime: new Date(), lookback }) },
+          { pattern, contextChars, metadataFilter, limit: limit ?? SEARCH_DEFAULT_LIMIT },
         )
       },
     }),
@@ -377,9 +378,10 @@ Example: grepRss({ pattern: "interest rate", lookback: "2d" })`,
     windowRss: tool({
       description: `Articles within a DATE WINDOW (event study), oldest-first — for aligning news against a price path ("what hit between the gap-up and the fade").
 
-Returns id + ISO time + title (+ matched snippet when a pattern is given), sorted oldest→newest so the timeline lines up with bars. Pair with marketSnapshot/simulate to attribute a move to a catalyst.
+Returns id + ISO time + title (+ matched snippet when a pattern is given), sorted oldest→newest so the timeline lines up with bars. Pair with dated market snapshots to compare the price path with candidate catalysts.
 
-Coverage is the user's SUBSCRIBED RSS feeds only (not the news at large) — an empty window means "nothing in the subscribed feeds for that span", not "nothing happened". Pass a \`pattern\` to filter, or omit it to get everything in the window.
+Coverage is the available recent collector index, bounded by memory/retention settings,
+not the full disk archive. It contains the user's SUBSCRIBED RSS feeds only (not the news at large) — an empty window means "nothing in the subscribed feeds for that span", not "nothing happened". Pass a \`pattern\` to filter, or omit it to get everything in the window.
 
 Example: windowRss({ from: "2026-06-20", to: "2026-06-26", pattern: "Iran|oil" })`,
       inputSchema: z.object({
@@ -399,7 +401,7 @@ Example: windowRss({ from: "2026-06-20", to: "2026-06-26", pattern: "Iran|oil" }
         // Fetch ALL matches in the window, then bound the OUTPUT (a wide window can
         // be a wall of hundreds) — and say how many we left out, oldest-first.
         const all = await windowRss(
-          { getNews: () => provider.getNewsV2({ startTime, endTime, limit: 5000 }) },
+          { getNews: () => provider.getNewsV2({ startTime, endTime }) },
           { pattern, contextChars, metadataFilter },
         )
         const cap = limit ?? WINDOW_DEFAULT_LIMIT
@@ -417,17 +419,19 @@ Example: windowRss({ from: "2026-06-20", to: "2026-06-26", pattern: "Iran|oil" }
     }),
 
     readRss: tool({
-      description: `Read full content of a collected-RSS article by stable id (like "cat").
+      description: `Read stored feed content of a collected-RSS article by stable id (like "cat").
 
 Use after globRss/grepRss to read a specific article — pass the \`id\` from their
 results. The id is stable, so it resolves regardless of what \`lookback\` you used
-to find the item (no need to repeat it).`,
+to find the item (no need to repeat it). The collector can retrieve retained disk records
+even after they leave the recent search index. Content is what the feed supplied,
+which may be a summary; this does not fetch the publisher webpage.`,
       inputSchema: z.object({
         id: z.number().int().nonnegative().describe('Stable article id from globRss/grepRss results'),
       }).meta({ examples: [{ id: 0 }] }),
       execute: async ({ id }) => {
-        const result = await readRss(
-          { getNews: () => provider.getNewsV2({ endTime: new Date(), limit: NEWS_LIMIT }) },
+        const result = provider.getNewsById ? await provider.getNewsById(id) : await readRss(
+          { getNews: () => provider.getNewsV2({ endTime: new Date() }) },
           { id },
         )
         return result ?? { error: `Article id ${id} not found` }
@@ -444,7 +448,7 @@ Each is a lead only and requires verification.
 Returns public leads only: every result is marked verificationRequired=true. Use filings,
 broker data, and ordinary news tools before treating any post as trade-relevant.`,
       inputSchema: z.object({
-        lookback: z.string().optional().describe(`Time range: "1h", "12h", "1d", "7d" (searches up to ${NEWS_LIMIT} most recent Reddit feed items in the window)`),
+        lookback: z.string().optional().describe(`Time range: "1h", "12h", "1d", "7d" (searches up to ${SEARCH_DEFAULT_LIMIT} most recent archive items in the window)`),
         tickers: z.array(z.string()).optional().describe('Optional ticker filter, e.g. ["NVDA", "TSLA"]. "$NVDA" is accepted.'),
         subreddits: z.array(z.string()).optional().describe('Optional subreddit names without r/, e.g. ["tradewithcongress", "SecurityAnalysis"].'),
         pattern: z.string().optional().describe('Optional regex over title+content, e.g. "congress|disclosure|pelosi".'),
@@ -452,9 +456,41 @@ broker data, and ordinary news tools before treating any post as trade-relevant.
       }).meta({ examples: [{ lookback: '7d', tickers: ['NVDA'], subreddits: ['tradewithcongress'] }] }),
       execute: async ({ lookback, tickers, subreddits, pattern, limit }) => {
         return redditSignals(
-          { getNews: () => provider.getNewsV2({ endTime: new Date(), lookback, limit: NEWS_LIMIT }) },
+          { getNews: () => provider.getNewsV2({ endTime: new Date(), lookback, limit: SEARCH_DEFAULT_LIMIT }) },
           { tickers, subreddits, pattern, limit },
         )
+      },
+    }),
+
+    searchNews: tool({
+      description: [
+        'On-demand live news search by symbol and/or keyword across active Newsfeed hot scrapers',
+        '(such as Eastmoney for China/HK equities, Yahoo Finance for US/global markets, FMP, and custom Workspace scrapers).',
+        'Newly discovered articles are automatically deduplicated and persisted into the local news archive.',
+      ].join(' '),
+      inputSchema: z.object({
+        symbol: z.string().optional().describe('Ticker symbol to search news for (e.g. "AAPL", "600519", "0700.HK", "BTC")'),
+        keyword: z.string().optional().describe('Keyword or phrase to search for'),
+        sourceId: z.string().optional().describe('Optional specific newsfeed sourceId to query (e.g. "eastmoney", "yfinance")'),
+        limit: z.number().int().min(1).max(100).optional().describe('Maximum number of articles to return (default 20)'),
+      }).meta({ examples: [{ symbol: 'AAPL', limit: 10 }, { symbol: '600519', keyword: '分红' }] }),
+      execute: async ({ symbol, keyword, sourceId, limit }) => {
+        if (!symbol?.trim() && !keyword?.trim()) {
+          return { error: 'Provide at least one of symbol or keyword' }
+        }
+        if (!newsfeedManager) {
+          return { error: 'Live script newsfeed manager is unavailable; use glob/grep on collected archive' }
+        }
+        try {
+          return await newsfeedManager.searchNews({
+            ...(symbol?.trim() ? { symbol: symbol.trim() } : {}),
+            ...(keyword?.trim() ? { keyword: keyword.trim() } : {}),
+            ...(sourceId?.trim() ? { sourceId: sourceId.trim() } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          })
+        } catch (err) {
+          return { error: err instanceof Error ? err.message : String(err) }
+        }
       },
     }),
   }

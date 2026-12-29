@@ -1,8 +1,10 @@
 import { tool } from 'ai'
 import { z } from 'zod'
 
+import { ALICE_HARNESS_SKILLS } from '../workspaces/alice-harness-policy.js'
 import type { WorkspaceToolFactory } from '../core/workspace-tool-center.js'
 import type {
+  SkillProjectionRequest,
   TemplateUpgradeFilePlan,
   TemplateUpgradePlan,
   TemplateUpgradeResolution,
@@ -19,6 +21,10 @@ function fileSummary(file: TemplateUpgradeFilePlan, mode: OutputMode) {
     ...(file.note ? { note: file.note } : {}),
     ...(mode === 'detailed'
       ? {
+          basePreview: file.basePreview,
+          baseTruncated: file.baseTruncated,
+          mergedPreview: file.mergedPreview,
+          mergedTruncated: file.mergedTruncated,
           currentPreview: file.currentPreview,
           templatePreview: file.templatePreview,
           currentTruncated: file.currentTruncated,
@@ -32,18 +38,13 @@ function previewPayload(plan: TemplateUpgradePlan, mode: OutputMode, explicitTar
   const changes = plan.files.filter((file) => file.status === 'ready')
   const preserved = plan.files.filter((file) => file.status === 'preserved')
   const conflicts = plan.files.filter((file) => file.status === 'conflict')
-  const sameVersion = plan.fromVersion === plan.toVersion
-  const versionMismatch = sameVersion && (changes.length > 0 || conflicts.length > 0)
-  const current = sameVersion && !versionMismatch
-  const status = plan.blocked
-    ? 'blocked'
-    : versionMismatch
-      ? 'template_version_not_bumped'
-      : current
-      ? 'current'
-      : conflicts.length > 0
-        ? 'needs_resolution'
-        : 'ready'
+  const versionMismatch = plan.blockers.includes('template_version_not_bumped')
+  const current = plan.update.status === 'current' && !plan.blocked
+  const status = versionMismatch ? 'template_version_not_bumped'
+    : plan.blocked ? 'blocked'
+      : current ? 'current'
+        : conflicts.length > 0 ? 'needs_resolution' : 'ready'
+
 
   return {
     status,
@@ -52,6 +53,7 @@ function previewPayload(plan: TemplateUpgradePlan, mode: OutputMode, explicitTar
     fromVersion: plan.fromVersion,
     toVersion: plan.toVersion,
     source: plan.source,
+    update: plan.update,
     summary: plan.summary,
     blockers: plan.blockers,
     activity: {
@@ -65,8 +67,8 @@ function previewPayload(plan: TemplateUpgradePlan, mode: OutputMode, explicitTar
     nextCommand: plan.blocked || current || versionMismatch
       ? null
       : conflicts.length > 0
-        ? 'Resolve every conflict with repeatable --keep-workspace <path> or --use-template <path>, then add --apply.'
-        : `alice-workspace template upgrade${explicitTarget ? ` --id ${plan.workspaceId}` : ''} --apply`,
+        ? 'Run with --mode detailed to compare Base, Workspace and incoming content. Edit conflicting files to retain user intent and adopt current CLI instructions, then re-run the preview. Use --keep-workspace <path> for your resolved file or --use-template <path> to replace it; add --apply to finish.'
+        : `alice ${plan.template === 'alice-harness' ? 'harness' : 'template'} upgrade${explicitTarget ? ` --id ${plan.workspaceId}` : ''} --apply`,
   }
 }
 
@@ -101,7 +103,8 @@ export const workspaceTemplateUpgradeFactory: WorkspaceToolFactory = {
         'With --apply it re-plans and submits the exact current plan through the launcher transaction.',
         'Omit --id for this Workspace, or pass a peer Workspace id when acting as an interactive manager.',
         'Research, reports, Issues, credentials, runtime state, and other user files are outside the managed set.',
-        'If conflicts exist, resolve every one with repeatable --keep-workspace <path> or --use-template <path>.',
+        'Non-overlapping text changes merge automatically with Git; the official source remains the next baseline.',
+        'If conflicts exist, inspect --mode detailed, edit the files to resolve them, then resolve every one with repeatable --keep-workspace <path> or --use-template <path>.',
       ].join('\n'),
       inputSchema: z.object({
         id: z.string().min(1).optional()
@@ -112,10 +115,12 @@ export const workspaceTemplateUpgradeFactory: WorkspaceToolFactory = {
           .describe('Conflict path to keep from the Workspace (repeatable; requires --apply).'),
         useTemplate: z.array(z.string().min(1)).optional()
           .describe('Conflict path to replace with the template copy (repeatable; requires --apply).'),
+        skill: z.enum(ALICE_HARNESS_SKILLS).optional().describe('Alice Harness only: scope the operation to this Skill.'),
+        action: z.enum(['install', 'update', 'remove', 'restore']).optional().describe('Requires --skill. Defaults to update; restore replaces local files with the Project copy.'),
         mode: z.enum(['summary', 'detailed']).optional().default('summary')
           .describe('Detailed includes conflict file previews; summary is the compact default.'),
       }),
-      execute: async ({ id, apply, keepWorkspace = [], useTemplate = [], mode }) => {
+      execute: async ({ id, apply, keepWorkspace = [], useTemplate = [], mode, skill, action }) => {
         const manager = ctx.templateUpgrades
         const workspaceId = id ?? ctx.workspaceId
         const explicitTarget = id !== undefined
@@ -148,30 +153,26 @@ export const workspaceTemplateUpgradeFactory: WorkspaceToolFactory = {
           }
         }
 
+        if (action && !skill) return { ok: false as const, error: { code: 'skill_required', message: '--action requires --skill.' } }
+        const projection: SkillProjectionRequest | undefined = skill ? { skill, action: action ?? 'update' } : undefined
         try {
-          const plan = await manager.plan(workspaceId)
+          const plan = await (projection ? manager.plan(workspaceId, projection) : manager.plan(workspaceId))
           const preview = previewPayload(plan, mode, explicitTarget)
+          if (projection && typeof preview.nextCommand === 'string' && preview.nextCommand.startsWith('alice ')) {
+            preview.nextCommand += ` --skill ${projection.skill} --action ${projection.action}`
+          }
           if (!apply) return { ok: true as const, action: 'preview' as const, preview }
           if (plan.blocked) {
             return {
               ok: false as const,
-              error: { code: 'blocked', message: 'Prepare this Workspace before applying the upgrade.' },
-              preview,
-            }
-          }
-          const changedAtSameVersion = plan.fromVersion === plan.toVersion
-            && plan.files.some((file) => file.status === 'ready' || file.status === 'conflict')
-          if (changedAtSameVersion) {
-            return {
-              ok: false as const,
               error: {
-                code: 'template_version_not_bumped',
-                message: 'The template contents changed without a version bump. Update the template version before applying.',
+                code: plan.blockers.includes('template_version_not_bumped') ? 'template_version_not_bumped' : 'blocked',
+                message: 'Resolve the blockers in the Workspace upgrade preview before applying.',
               },
               preview,
             }
           }
-          if (plan.fromVersion === plan.toVersion) {
+          if (plan.update.status === 'current') {
             return { ok: true as const, action: 'noop' as const, preview }
           }
 
@@ -201,6 +202,7 @@ export const workspaceTemplateUpgradeFactory: WorkspaceToolFactory = {
           for (const path of useTemplate) resolutions[path] = 'template'
           const result = await manager.apply(workspaceId, {
             planDigest: plan.planDigest,
+            ...(projection ? { projection } : {}),
             ...(Object.keys(resolutions).length > 0 ? { resolutions } : {}),
           })
           return {
@@ -213,5 +215,14 @@ export const workspaceTemplateUpgradeFactory: WorkspaceToolFactory = {
         }
       },
     })
+  },
+}
+
+/** Same reconciliation contract, independently versioned Project injection layer. */
+export const aliceHarnessUpgradeFactory: WorkspaceToolFactory = {
+  name: 'alice_harness_upgrade',
+  build(ctx) {
+    const result = workspaceTemplateUpgradeFactory.build({ ...ctx, templateUpgrades: ctx.aliceHarnessUpgrades })
+    return { ...result, description: result.description?.replace('managed template upgrade', 'Alice Harness Skills file update (respects Workspace Skill preferences; CLI runtime updates with the Project, independently of this operation)') }
   },
 }

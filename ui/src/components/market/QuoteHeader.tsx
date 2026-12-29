@@ -42,74 +42,76 @@ export function QuoteHeader({ symbol }: Props) {
   const loading = !quote && !error
 
   return (
-    <div className="flex flex-wrap items-end gap-x-6 gap-y-2 px-4 py-3 border border-border rounded bg-secondary/30">
-      <div className="flex flex-col min-w-0">
-        <div className="flex items-baseline gap-2 min-w-0">
-          <span className="text-[20px] font-semibold text-foreground tracking-tight">{symbol}</span>
-          {loading ? (
-            <Skeleton className="h-3.5 w-28 rounded" />
-          ) : (
-            <>
-              {name && <span className="text-[13px] text-muted-foreground truncate">{name}</span>}
-              {exchange && (
-                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">
-                  {exchange}
-                </span>
-              )}
-              {provider && (
-                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">
-                  {provider}
-                </span>
-              )}
-            </>
-          )}
-        </div>
-        <div className="flex items-baseline gap-3 mt-1">
-          <span className="text-[22px] font-mono font-semibold text-foreground">
+    <section className="@container oa-data-surface w-full min-w-0 rounded-lg border px-4 py-3">
+      <div className="flex flex-col gap-3 @[46rem]:flex-row @[46rem]:items-stretch @[46rem]:gap-x-5">
+        <div className="flex min-w-0 shrink-0 flex-col justify-center @[46rem]:min-w-[14rem]">
+          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+            <span className="text-[20px] font-semibold text-foreground tracking-tight">{symbol}</span>
             {loading ? (
-              <Skeleton className="inline-block h-6 w-28 rounded align-baseline" />
+              <Skeleton className="h-3.5 w-28 rounded" />
             ) : (
-              fmtNumber(lastPrice)
+              <>
+                {name && <span className="text-[13px] text-muted-foreground truncate">{name}</span>}
+                {exchange && (
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {exchange}
+                  </span>
+                )}
+                {provider && (
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {provider}
+                  </span>
+                )}
+              </>
             )}
-          </span>
-          {loading ? (
-            <Skeleton className="h-3.5 w-24 rounded" />
-          ) : (
-            change != null &&
-            changePct != null && (
-              <span className={`text-[13px] font-medium ${up ? 'text-success' : 'text-destructive'}`}>
-                {up ? '+' : ''}{fmtNumber(change)} ({up ? '+' : ''}{fmtPercent(changePct)})
-              </span>
-            )
-          )}
+          </div>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 mt-1">
+            <span className="text-[22px] font-mono font-semibold text-foreground">
+              {loading ? (
+                <Skeleton className="inline-block h-6 w-28 rounded align-baseline" />
+              ) : (
+                fmtNumber(lastPrice)
+              )}
+            </span>
+            {loading ? (
+              <Skeleton className="h-3.5 w-24 rounded" />
+            ) : (
+              change != null &&
+              changePct != null && (
+                <span className={`text-[13px] font-medium ${up ? 'text-success' : 'text-destructive'}`}>
+                  {up ? '+' : ''}{fmtNumber(change)} ({up ? '+' : ''}{fmtPercent(changePct)})
+                </span>
+              )
+            )}
+          </div>
         </div>
+
+        {/* Bid / ask intentionally omitted — they're real-time L1 quote data
+            that belongs at the execution layer (UTA), not in analysis. */}
+        <dl className="grid min-w-0 flex-1 grid-cols-[repeat(auto-fit,minmax(5.5rem,1fr))] content-center gap-x-4 gap-y-1.5 border-t border-border/60 pt-2.5 text-[11px] @[46rem]:border-t-0 @[46rem]:pt-0 @[46rem]:border-l @[46rem]:pl-5 @[56rem]:grid-cols-5">
+          <Field label="Open"      value={fmtNumber(quote?.open)}        loading={loading} />
+          <Field label="Prev"      value={fmtNumber(quote?.prev_close)}  loading={loading} />
+          <Field label="High"      value={fmtNumber(quote?.high)}        loading={loading} />
+          <Field label="Low"       value={fmtNumber(quote?.low)}         loading={loading} />
+          <Field label="Volume"    value={fmtInt(quote?.volume)}         loading={loading} />
+          <Field label="Mkt Cap"   value={fmtMoneyShort(quote?.market_cap)} loading={loading} />
+          <Field label="52W High"  value={fmtNumber(quote?.year_high)}   loading={loading} />
+          <Field label="52W Low"   value={fmtNumber(quote?.year_low)}    loading={loading} />
+          <Field label="MA50"      value={fmtNumber(quote?.ma50)}        loading={loading} />
+          <Field label="MA200"     value={fmtNumber(quote?.ma200)}       loading={loading} />
+        </dl>
       </div>
 
-      {/* Bid / ask intentionally omitted — they're real-time L1 quote data
-          that belongs at the execution layer (UTA), not in analysis. */}
-      <dl className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-x-4 gap-y-1 text-[11px]">
-        <Field label="Open"      value={fmtNumber(quote?.open)}        loading={loading} />
-        <Field label="Prev"      value={fmtNumber(quote?.prev_close)}  loading={loading} />
-        <Field label="High"      value={fmtNumber(quote?.high)}        loading={loading} />
-        <Field label="Low"       value={fmtNumber(quote?.low)}         loading={loading} />
-        <Field label="Volume"    value={fmtInt(quote?.volume)}         loading={loading} />
-        <Field label="Mkt Cap"   value={fmtMoneyShort(quote?.market_cap)} loading={loading} />
-        <Field label="52W High"  value={fmtNumber(quote?.year_high)}   loading={loading} />
-        <Field label="52W Low"   value={fmtNumber(quote?.year_low)}    loading={loading} />
-        <Field label="MA50"      value={fmtNumber(quote?.ma50)}        loading={loading} />
-        <Field label="MA200"     value={fmtNumber(quote?.ma200)}       loading={loading} />
-      </dl>
-
-      {error && <div className="w-full text-[11px] text-destructive">{error}</div>}
-    </div>
+      {error && <div className="mt-2 w-full text-[11px] text-destructive">{error}</div>}
+    </section>
   )
 }
 
 function Field({ label, value, loading }: { label: string; value: string; loading?: boolean }) {
   return (
-    <div className="flex flex-col min-w-0">
-      <dt className="text-muted-foreground/60 uppercase tracking-wide">{label}</dt>
-      <dd className="font-mono text-foreground truncate">
+    <div className="flex min-w-0 flex-col justify-center py-0.5">
+      <dt className="truncate whitespace-nowrap text-[11px] font-medium leading-4 text-muted-foreground/70">{label}</dt>
+      <dd className="mt-px truncate font-mono leading-[16px] tabular-nums text-foreground">
         {loading ? <Skeleton className="h-3 w-12 rounded mt-0.5" /> : value}
       </dd>
     </div>

@@ -1,7 +1,7 @@
 /**
  * Guardian dev smoke test.
  *
- * Boots the full `pnpm dev` stack (UTA → Alice → Vite) as a black box,
+ * Boots the full `pnpm dev` stack (UTA → Alice → relay → Vite) as a black box,
  * verifies all three children actually spawned and bound their ports, then
  * exercises the UTA restart path and checks for orphaned processes on
  * teardown.
@@ -22,7 +22,7 @@
  *     wrapper, not the grandchild). We want the signal in CI logs without
  *     blocking the boot fix on a separately-scoped teardown concern.
  *
- * Runnable locally on POSIX too (`pnpm test:smoke`) — there it's the control
+ * Runnable locally on POSIX too (`pnpm test:system:dev-stack`) — there it's the control
  * case where everything already works, useful for validating the harness
  * itself when you can't run Windows.
  */
@@ -31,7 +31,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { connect } from 'node:net'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { resolve, dirname, join } from 'node:path'
+import { resolve, join } from 'node:path'
 import { appendFileSync } from 'node:fs'
 import { resolveLaunchCommand } from '../../src/workspaces/win-command.js'
 import {
@@ -41,7 +41,6 @@ import {
 
 const IS_WIN = process.platform === 'win32'
 const BOOT_TIMEOUT_MS = 120_000
-const RESTART_TIMEOUT_MS = 30_000
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
@@ -88,18 +87,6 @@ async function waitForPortFree(port: number, timeoutMs: number): Promise<boolean
   return false
 }
 
-interface UtaHealth { ok: boolean; startedAt: string; utas: number }
-
-async function fetchHealth(utaPort: number): Promise<UtaHealth | null> {
-  try {
-    const r = await fetch(`http://127.0.0.1:${utaPort}/__uta/health`)
-    if (!r.ok) return null
-    return (await r.json()) as UtaHealth
-  } catch {
-    return null
-  }
-}
-
 async function main(): Promise<void> {
   const root = process.cwd()
   // Every Guardian smoke gets a disposable data root. Startup and recovery
@@ -107,7 +94,6 @@ async function main(): Promise<void> {
   // leave runtime locks in the checkout under test.
   const dataHome = await mkdtemp(join(tmpdir(), 'openalice-guardian-smoke-'))
   const launcherRoot = resolve(dataHome, 'workspaces')
-  const flagPath = resolve(dataHome, 'data/control/restart-uta.flag')
   await mkdir(resolve(dataHome, 'data/config'), { recursive: true })
   await writeFile(resolve(dataHome, 'data/config/connector-service.json'), JSON.stringify({ enabled: true }))
 
@@ -191,38 +177,43 @@ async function main(): Promise<void> {
 
   // Parse the ports Guardian prints in its banner (robust to port-probe shifts).
   await waitFor('guardian banner printed', () => /Alice\s+→\s+http:\/\/localhost:\d+/.test(out))
-  const utaPort = Number(/UTA\s+→\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(out)?.[1])
+  const utaInProcess = /UTA\s+→\s+in-process/i.test(out)
   const connectorPort = Number(/Connector→\s+http:\/\/127\.0\.0\.1:(\d+)/.exec(out)?.[1])
   const webPort = Number(/Alice\s+→\s+http:\/\/localhost:(\d+)/.exec(out)?.[1])
-  if (!utaPort || !connectorPort || !webPort) fail(`could not parse ports from banner:\n${out.slice(-600)}`)
-  console.log(`  parsed ports → UTA:${utaPort} Connector:${connectorPort} Alice:${webPort}`)
+  if (!utaInProcess || !connectorPort || !webPort) fail(`could not parse ports from banner:\n${out.slice(-600)}`)
+  console.log(`  parsed ports → UTA:in-process Connector:${connectorPort} Alice:${webPort}`)
 
-  // UTA tsx spawn worked → health responds.
-  let health: UtaHealth | null = null
-  await waitFor('UTA health 200 (uta child spawned)', async () => {
-    health = await fetchHealth(utaPort)
-    return health !== null
-  })
-  const startedAt0 = health!.startedAt
   await waitFor('Connector health 200 (connector child spawned)', async () => {
     try { return (await fetch(`http://127.0.0.1:${connectorPort}/__connector/health`)).ok } catch { return false }
   })
 
-  // Alice tsx spawn worked → web plugin bound its port.
+  // Alice tsx spawn worked → web plugin bound its port (and hosts in-process UTA).
   await waitFor('Alice listening (alice child spawned)', () => portBound(webPort))
+  await waitFor('In-process UTA trading routes mounted on Alice', async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${webPort}/api/trading/status`)
+      return res.status === 200 || res.status === 401
+    } catch { return false }
+  })
 
-  // Vite pnpm spawn worked → it announces the stable IPv4 loopback URL that
-  // Guardian exposes to other local surfaces through Runtime discovery.
+  // Vite stays behind the relay; the advertised UI port is the relay origin.
   await waitFor('Vite dev server up (vite child spawned)', () => /\[vite\][^\n]*127\.0\.0\.1:\d+/i.test(out))
-  const uiPort = Number(/\[vite\][^\n]*127\.0\.0\.1:(\d+)/i.exec(out)?.[1])
-  if (!uiPort) fail(`could not parse Vite port from output:\n${out.slice(-600)}`)
+  const uiPort = Number(/UI\s+→\s+http:\/\/127\.0\.0\.1:(\d+) \(relay\)/i.exec(out)?.[1])
+  if (!uiPort) fail(`could not parse relay port from output:\n${out.slice(-600)}`)
+  await waitFor('relay frontend and HMR client ready', async () => {
+    try {
+      return (await fetch(`http://127.0.0.1:${uiPort}/@vite/client`)).ok
+    } catch { return false }
+  })
+  const relayStatus = await (await fetch(`http://127.0.0.1:${uiPort}/relay/v1/status`)).json() as { target?: { machine?: string } }
+  if (relayStatus.target?.machine !== 'local') fail(`dev relay did not select its local Runtime: ${JSON.stringify(relayStatus)}`)
 
   // A second process may inspect and open this dev-owned Runtime, but may not
   // stop or replace it. This is the discovery contract that prevents CLI and
   // dev surfaces from treating a healthy shared home as an opaque dead end.
   const discovered = await readRuntimeStatus({ homeRoot: dataHome, timeoutMs: 5_000 })
-  if (discovered.class !== 'owned_elsewhere') {
-    fail(`dev owner classified as ${discovered.class} instead of owned_elsewhere`)
+  if (discovered.class !== 'running') {
+    fail(`dev owner classified as ${discovered.class} instead of running`)
   }
   if (discovered.state !== 'running' || discovered.components.alice !== 'ready') {
     fail(`dev discovery did not report running Alice: ${JSON.stringify(discovered)}`)
@@ -231,7 +222,7 @@ async function main(): Promise<void> {
     fail(`dev discovery did not identify its owner: ${JSON.stringify(discovered.owner)}`)
   }
   if (discovered.endpoints.web !== `http://127.0.0.1:${uiPort}`) {
-    fail(`dev discovery advertised ${String(discovered.endpoints.web)} instead of Vite ${uiPort}`)
+    fail(`dev discovery advertised ${String(discovered.endpoints.web)} instead of relay ${uiPort}`)
   }
   const discoveredWeb = await fetch(`${discovered.endpoints.web}/api/auth/status`)
   if (!discoveredWeb.ok) {
@@ -280,31 +271,7 @@ async function main(): Promise<void> {
   })
 
   console.log('\n✅ HARD checks passed — all three children spawned and bound.')
-  summary(`✅ **Guardian boot smoke passed (${process.platform})** — UTA/Alice/Vite spawned; dev discovery stayed read-only through a duplicate start.`)
-
-  // ── SOFT: UTA restart (never fails the run) ───────────────
-  // Triggers the same flag Alice touches after a broker-config change. On
-  // Windows this is the path most likely to expose the shell-wrapper kill
-  // problem: old UTA orphaned holding the port → new UTA can't bind.
-  console.log('\n— SOFT checks (logged, do not affect exit code) —')
-  let restartOk = false
-  try {
-    await mkdir(dirname(flagPath), { recursive: true })
-    await writeFile(flagPath, `smoke ${startedAt0}`)
-    const rDeadline = Date.now() + RESTART_TIMEOUT_MS
-    while (Date.now() < rDeadline) {
-      const h = await fetchHealth(utaPort)
-      if (h && h.startedAt !== startedAt0) { restartOk = true; break }
-      await sleep(500)
-    }
-  } catch { /* reported below */ }
-  if (restartOk) {
-    console.log('✓ UTA restarted cleanly (startedAt changed)')
-    summary(`✅ UTA restart on ${process.platform}: clean re-spawn.`)
-  } else {
-    console.warn('⚠️  UTA did NOT re-spawn within timeout after the restart flag. Either the flag watcher never fired or the old UTA was not reaped (port still held). This is the broker-config restart path — see scripts/guardian/shared.ts startFlagWatcher + OptionalServiceController.restart().')
-    summary(`⚠️ UTA restart on ${process.platform}: did not re-spawn — broker-config restart path is broken.`)
-  }
+  summary(`✅ **Guardian boot smoke passed (${process.platform})** — UTA/Alice/relay/Vite spawned; dev discovery stayed read-only through a duplicate start.`)
 
   // ── SOFT: teardown orphan check ───────────────────────────
   // Tree-kill the whole stack, then check the ports actually freed. A port
@@ -313,11 +280,11 @@ async function main(): Promise<void> {
   console.log('\n— teardown orphan check —')
   forceCleanup()
   await sleep(5_000)
-  const stillUta = await portBound(utaPort)
   const stillConnector = await portBound(connectorPort)
   const stillWeb = await portBound(webPort)
-  if (stillUta || stillConnector || stillWeb) {
-    const which = [stillUta && `UTA:${utaPort}`, stillConnector && `Connector:${connectorPort}`, stillWeb && `Alice:${webPort}`].filter(Boolean).join(', ')
+  const stillUi = await portBound(uiPort)
+  if (stillConnector || stillWeb || stillUi) {
+    const which = [stillConnector && `Connector:${connectorPort}`, stillWeb && `Alice:${webPort}`, stillUi && `UI:${uiPort}`].filter(Boolean).join(', ')
     console.warn(`⚠️  Ports still bound after tree-kill (a process escaped the tree): ${which}`)
     summary(`⚠️ Teardown on ${process.platform}: ${which} still bound after tree-kill.`)
   } else {
@@ -327,7 +294,8 @@ async function main(): Promise<void> {
 
   // Ensure the CI runner is left clean regardless of the above.
   forceCleanup()
-  await waitForPortFree(utaPort, 10_000)
+  await waitForPortFree(webPort, 10_000)
+  await waitForPortFree(connectorPort, 10_000)
   await rm(dataHome, { recursive: true, force: true })
   console.log('\n✅ Smoke complete (HARD checks passed).')
   process.exit(0)

@@ -4,13 +4,12 @@ import { api } from '../api'
 import type { ToolInfo } from '../api/tools'
 import { Toggle } from '../components/Toggle'
 import { SaveIndicator } from '../components/SaveIndicator'
-import { ConfigSection, Field, SettingsScrollArea, inputClass } from '../components/form'
+import { ConfigSection, SettingsScrollArea } from '../components/form'
 import { useAutoSave } from '../hooks/useAutoSave'
 import { PageHeader } from '../components/PageHeader'
 import { PageLoading, EmptyState } from '../components/StateViews'
 import { useTranslation } from 'react-i18next'
 import { useLocale, useSetLocale, LOCALE_LABELS } from '../i18n/useLocale'
-import { preferencesApi, type WorkspaceShellStatus } from '../api/preferences'
 import {
   DEFAULT_DAY_PALETTE,
   DEFAULT_NIGHT_PALETTE,
@@ -26,7 +25,14 @@ import {
   type UiStyleProfileId,
 } from '../theme/styleProfiles'
 import { useEffectivePreferenceSlot } from '../theme/useEffectiveTheme'
-import { AboutOpenAliceSection } from '../components/settings/AboutOpenAliceSection'
+import { VersionOverviewSection } from '../components/settings/VersionOverviewSection'
+import { OverviewStatusCards } from '../components/settings/OverviewStatusCards'
+import {
+  DataHomeSection,
+  WorkspaceShellSection,
+} from '../components/settings/LocalEnvironmentSections'
+import { Button } from '../components/ui/button'
+import { SelectionCheckIcon } from '../components/ui/selection-check-icon'
 
 // ==================== Appearance ====================
 
@@ -53,6 +59,7 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
   const [paletteFilter, setPaletteFilter] = useState<PaletteLibraryFilter>('recommended')
   const [customizingPalettes, setCustomizingPalettes] = useState(false)
   const paletteEditorId = useId()
+  const styleGroupName = useId()
   const modes: readonly AppTheme[] = ['auto', 'day', 'night']
   const activeStyleDefinition: UiStyleProfileDefinition = UI_STYLE_PROFILES.find(
     (profile) => profile.id === uiStyle,
@@ -123,6 +130,7 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
             <StyleProfileCard
               key={profile.id}
               profile={profile.id}
+              groupName={styleGroupName}
               label={t(profile.labelKey)}
               description={t(profile.descriptionKey)}
               selected={uiStyle === profile.id}
@@ -132,7 +140,7 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
         </div>
         {recommendedPalettePair && (
           <div
-            data-palette-preview={recommendedPalettePair.day}
+            data-palette-preview={recommendedPalettePair[effectiveSlot]}
             className="oa-palette-preview mt-3 flex min-w-0 flex-col gap-3 rounded-lg border border-border bg-background p-3 sm:flex-row sm:items-center"
           >
             <span className="oa-palette-preview-shell flex h-11 w-full shrink-0 overflow-hidden rounded border sm:w-24" aria-hidden>
@@ -153,24 +161,23 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
               </span>
               <p className="mt-0.5 text-[10.5px] leading-snug text-muted-foreground">
                 {t('settings.appearance.recommendedPaletteDescription', {
-                  palette: t(paletteDefinition(recommendedPalettePair.day).labelKey),
+                  day: t(paletteDefinition(recommendedPalettePair.day).labelKey),
+                  night: t(paletteDefinition(recommendedPalettePair.night).labelKey),
                 })}
               </p>
             </div>
-            <button
+            <Button
               type="button"
               onClick={applyRecommendedPalette}
               aria-pressed={recommendedPaletteApplied}
-              className={`oa-pressable min-h-10 shrink-0 rounded-md border px-3 py-1.5 text-[11px] font-medium sm:min-h-8 ${
-                recommendedPaletteApplied
-                  ? 'border-primary bg-primary text-primary-foreground'
-                  : 'border-border bg-background text-foreground hover:border-primary/35 hover:text-primary'
-              }`}
+              variant={recommendedPaletteApplied ? 'default' : 'outline'}
+              size="sm"
+              className="min-h-10 shrink-0 sm:min-h-8"
             >
               {t(recommendedPaletteApplied
                 ? 'settings.appearance.useSavedPalettes'
                 : 'settings.appearance.applyRecommendedPalette')}
-            </button>
+            </Button>
           </div>
         )}
       </div>
@@ -194,7 +201,7 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
                 if (mode !== 'auto') chooseSlot(mode)
               }}
               aria-pressed={theme === mode}
-              className={`oa-pressable min-h-10 rounded-md border px-3 py-1.5 text-[12px] font-medium transition-colors sm:min-h-0 ${
+              className={`oa-pressable min-h-10 rounded-md border px-3 py-1.5 text-[12px] leading-[18px] font-medium transition-colors sm:min-h-0 ${
                 theme === mode
                   ? 'border-primary bg-primary-muted text-primary'
                   : 'border-border bg-background text-muted-foreground hover:text-foreground'
@@ -206,7 +213,7 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
         </div>
         <div
           data-palette-preview={activePalette}
-          className="mt-3 inline-flex max-w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-[11px]"
+          className="mt-3 inline-flex max-w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-[11px] leading-[15px]"
           aria-live="polite"
         >
           <span className="h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden />
@@ -217,8 +224,8 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
             })}
           </span>
           {theme === 'auto' && (
-            <span className="oa-palette-preview-muted shrink-0">
-              · {t('settings.appearance.followsSystem')}
+            <span className="oa-palette-preview-muted ml-1 shrink-0">
+              {t('settings.appearance.followsSystem')}
             </span>
           )}
         </div>
@@ -234,35 +241,37 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
               {t('settings.appearance.themePairDescription')}
             </p>
           </div>
-          <button
+          <Button
             type="button"
             onClick={() => setCustomizingPalettes((current) => !current)}
             aria-expanded={customizingPalettes}
             aria-controls={paletteEditorId}
-            className="oa-pressable inline-flex min-h-10 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-[11px] font-medium text-foreground hover:border-primary/35 hover:text-primary sm:min-h-8"
+            variant="outline"
+            size="sm"
+            className="min-h-10 sm:min-h-8"
           >
             {t(customizingPalettes
               ? 'settings.appearance.hidePaletteEditor'
               : 'settings.appearance.customizePalettes')}
             <ChevronDown
-              className={`h-3.5 w-3.5 transition-transform ${customizingPalettes ? 'rotate-180' : ''}`}
+              className={`h-3.5 w-3.5 transition-transform duration-[var(--motion-fast)] ${customizingPalettes ? 'rotate-180' : ''}`}
               aria-hidden
             />
-          </button>
+          </Button>
         </div>
 
         <div className="mt-3 grid grid-cols-2 gap-2.5 sm:gap-3">
           <PaletteSlotCard
             slot="day"
             palette={paletteDefinition(dayPalette)}
-            active={effectiveSlot === 'day'}
+            active={effectiveSlot === 'day' && activePalette === dayPalette}
             editing={editingSlot === 'day'}
             onSelect={() => editSlot('day')}
           />
           <PaletteSlotCard
             slot="night"
             palette={paletteDefinition(nightPalette)}
-            active={effectiveSlot === 'night'}
+            active={effectiveSlot === 'night' && activePalette === nightPalette}
             editing={editingSlot === 'night'}
             onSelect={() => editSlot('night')}
           />
@@ -272,7 +281,7 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
           id={paletteEditorId}
           hidden={!customizingPalettes}
           inert={!customizingPalettes ? true : undefined}
-          className="oa-disclosure-enter mt-4 border-t border-border/60 pt-4"
+          className="mt-4 border-t border-border/60 pt-4"
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -284,15 +293,17 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <button
+              <Button
                 type="button"
                 onClick={resetPair}
                 disabled={isDefaultPair}
-                className="oa-pressable inline-flex min-h-10 items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground disabled:cursor-default disabled:opacity-45 sm:min-h-8"
+                variant="outline"
+                size="sm"
+                className="min-h-10 text-muted-foreground sm:min-h-8"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden />
                 {t('settings.appearance.resetPair')}
-              </button>
+              </Button>
               <div
                 className="inline-flex rounded-md border border-border bg-background p-0.5"
                 role="group"
@@ -341,39 +352,52 @@ export function AppearanceSection({ standalone = false }: { standalone?: boolean
 
 function StyleProfileCard({
   profile,
+  groupName,
   label,
   description,
   selected,
   onSelect,
 }: {
   profile: UiStyleProfileId
+  groupName: string
   label: string
   description: string
   selected: boolean
   onSelect: (profile: UiStyleProfileId) => void
 }) {
   return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={selected}
-      aria-label={label}
-      data-ui-style-preview={profile}
+    <label
+      title={description}
       data-selected={selected}
-      onClick={() => onSelect(profile)}
-      className="oa-style-profile-card oa-pressable min-h-24 min-w-0 border border-border bg-background p-2.5 text-left"
+      className="oa-style-profile-card"
     >
-      <span className="oa-style-profile-preview flex h-10 overflow-hidden border border-border bg-card" aria-hidden>
-        <span className="oa-style-profile-rail w-3.5 shrink-0 border-r border-border bg-sidebar" />
-        <span className="flex min-w-0 flex-1 flex-col gap-1 p-1.5">
-          <span className="oa-style-profile-toolbar h-1.5 w-full bg-muted" />
-          <span className="oa-style-profile-row h-2 w-4/5 border border-border bg-background" />
-          <span className="oa-style-profile-row h-2 w-3/5 border border-border bg-background" />
+      <input
+        className="absolute inset-0 m-0 size-full cursor-pointer opacity-0"
+        type="radio"
+        name={groupName}
+        value={profile}
+        checked={selected}
+        aria-label={label}
+        aria-checked={selected}
+        onChange={() => onSelect(profile)}
+      />
+      <span className="oa-style-profile-preview" data-ui-style-preview={profile} aria-hidden>
+        <span className="oa-style-profile-rail"><i /><i /><i /><i /></span>
+        <span className="oa-style-profile-canvas">
+          <span className="oa-style-profile-toolbar"><i /><i /></span>
+          <svg className="oa-style-profile-chart" viewBox="0 0 150 32" preserveAspectRatio="none">
+            <path d="M8 25H142M8 16H142" fill="none" stroke="var(--border)" strokeWidth="0.6" />
+            <path d="M8 24L30 20L46 23L65 13L88 16L105 9L125 12L142 6" fill="none" stroke="var(--foreground)" strokeWidth="1.5" />
+          </svg>
+          <span className="grid grid-cols-3 gap-1"><i className="oa-style-profile-row" /><i className="oa-style-profile-row" /><i className="oa-style-profile-row" /></span>
         </span>
+        <span className="oa-style-profile-popup"><i /><i /><i /></span>
       </span>
-      <span className="mt-2 block text-[12px] font-semibold text-foreground">{label}</span>
-      <span className="mt-0.5 block text-[10.5px] leading-snug text-muted-foreground">{description}</span>
-    </button>
+      <span className="mt-2 flex items-center justify-between gap-2 text-sm font-semibold text-foreground">
+        {label}
+        <span className="size-4 shrink-0">{selected && <SelectionCheckIcon />}</span>
+      </span>
+    </label>
   )
 }
 
@@ -403,11 +427,11 @@ function PaletteSlotCard({
         palette: t(palette.labelKey),
       })}
       onClick={onSelect}
-      className="oa-palette-preview oa-pressable min-w-0 rounded-xl border p-2.5 text-left shadow-sm transition-[border-color,box-shadow,transform] sm:p-3"
+      className="oa-palette-preview oa-pressable min-w-0 rounded-lg border p-2.5 text-left shadow-sm transition-[border-color,box-shadow,transform] sm:p-3"
     >
       <span className="flex min-w-0 items-start justify-between gap-2 sm:gap-3">
         <span className="min-w-0">
-          <span className="flex items-center gap-1.5 text-[11px] font-medium">
+          <span className="flex items-center gap-1.5 text-[11px] leading-[15px] font-medium">
             <Icon className="h-3.5 w-3.5" />
             {t(`theme.mode.${slot}`)}
           </span>
@@ -418,12 +442,12 @@ function PaletteSlotCard({
         </span>
         <span className="flex shrink-0 flex-col items-end gap-1">
           {active && (
-            <span className="rounded-full bg-primary px-2 py-0.5 text-[9px] font-semibold text-primary-foreground">
+            <span className="rounded-full bg-primary px-2 py-0.5 text-[10px] leading-[14px] font-semibold text-primary-foreground">
               {t('settings.appearance.activeSlot')}
             </span>
           )}
           {editing && (
-            <span className="rounded-full border border-primary/35 bg-primary/10 px-2 py-0.5 text-[9px] font-semibold text-primary">
+            <span className="rounded-full border border-primary/35 bg-primary/10 px-2 py-0.5 text-[10px] leading-[14px] font-semibold text-primary">
               {t('settings.appearance.editingSlot')}
             </span>
           )}
@@ -538,307 +562,33 @@ export function LanguageSection() {
         aria-label={t('settings.language.title')}
       >
         {(['en', 'zh', 'ja', 'zh-Hant'] as const).map((l) => (
-          <button
+          <Button
             key={l}
             type="button"
             onClick={() => setLocale(l)}
             aria-pressed={locale === l}
-            className={`min-h-10 rounded border px-3 py-1.5 text-sm transition-colors sm:min-h-0 ${
-              locale === l
-                ? 'border-primary text-primary bg-primary/10'
-                : 'border-border text-muted-foreground hover:text-foreground'
-            }`}
+            variant={locale === l ? 'secondary' : 'outline'}
+            className={`min-h-10 sm:min-h-8 ${locale === l ? 'text-primary' : 'text-muted-foreground'}`}
           >
             {LOCALE_LABELS[l]}
-          </button>
+          </Button>
         ))}
       </div>
     </ConfigSection>
   )
 }
 
-// ==================== Data location ====================
+// ==================== Data location & Windows workspace shell ====================
 
-export function DataHomeSection() {
-  const { t } = useTranslation()
-  const bridge = window.openAlice?.dataHome
-  const [status, setStatus] = useState<OpenAliceDataHomeStatus | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [restarting, setRestarting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!bridge) return
-    bridge.getStatus()
-      .then(setStatus)
-      .catch(() => setError(t('settings.dataHome.loadError')))
-  }, [bridge, t])
-
-  if (!bridge) {
-    return (
-      <ConfigSection
-        title={t('settings.dataHome.title')}
-        description={t('settings.dataHome.description')}
-      >
-        <div className="rounded-lg border border-border/60 bg-secondary/50 px-3 py-3">
-          <p className="text-[13px] text-foreground">{t('settings.dataHome.browserOnly')}</p>
-          <p className="mt-2 break-all font-mono text-[12px] text-muted-foreground">
-            openalice start --home &lt;path&gt;
-          </p>
-          <p className="mt-1 break-all font-mono text-[12px] text-muted-foreground">
-            pnpm dev -- --home &lt;path&gt;
-          </p>
-        </div>
-      </ConfigSection>
-    )
-  }
-
-  const runAction = async (action: () => Promise<OpenAliceDataHomeActionResult>) => {
-    setBusy(true)
-    setError(null)
-    try {
-      const result = await action()
-      setStatus(result.status)
-      if (result.outcome === 'restarting') setRestarting(true)
-    } catch {
-      setError(t('settings.dataHome.actionError'))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const updateAskOnStartup = async (enabled: boolean) => {
-    setBusy(true)
-    setError(null)
-    try {
-      setStatus(await bridge.setAskOnStartup(enabled))
-    } catch {
-      setError(t('settings.dataHome.actionError'))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const lockDescription = status?.selectionLock === 'openalice-home-env'
-    ? t('settings.dataHome.lockedByHome')
-    : status?.selectionLock === 'workspace-root-env'
-      ? t('settings.dataHome.lockedByWorkspace')
-      : null
-  const recentHomes = status?.recentHomes.filter((path) => path !== status.currentHome) ?? []
-
-  return (
-    <ConfigSection
-      title={t('settings.dataHome.title')}
-      description={t('settings.dataHome.description')}
-    >
-      <div className="rounded-lg border border-border/60 bg-secondary/50 px-3 py-3">
-        <div className="flex items-center justify-between gap-3">
-          <p className="text-[11px] uppercase tracking-wide text-muted-foreground">
-            {t('settings.dataHome.current')}
-          </p>
-          {status && (
-            <span className="rounded-full border border-border px-2 py-0.5 text-[10px] text-muted-foreground">
-              {t(`settings.dataHome.source.${status.source}`)}
-            </span>
-          )}
-        </div>
-        <p data-testid="data-home-current" className="mt-1 break-all font-mono text-[12px] text-foreground">
-          {status?.currentHome ?? t('settings.dataHome.loading')}
-        </p>
-        <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-          {t('settings.dataHome.switchNote')}
-        </p>
-      </div>
-
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          className="btn-secondary-sm min-h-10 sm:min-h-0"
-          disabled={!status || busy}
-          onClick={() => void bridge.openCurrent()
-            .then((message) => { if (message) setError(t('settings.dataHome.openError')) })
-            .catch(() => setError(t('settings.dataHome.openError')))}
-        >
-          {t('settings.dataHome.open')}
-        </button>
-        <button
-          data-testid="data-home-choose"
-          type="button"
-          className="btn-primary-sm min-h-10 sm:min-h-0"
-          disabled={!status || busy || restarting || status.selectionLocked}
-          onClick={() => void runAction(() => bridge.chooseAndRestart())}
-        >
-          {restarting ? t('settings.dataHome.restarting') : t('settings.dataHome.chooseAndRestart')}
-        </button>
-      </div>
-
-      <div className="mt-4 flex items-center justify-between gap-4 rounded-lg border border-border/60 px-3 py-2.5">
-        <div className="flex-1">
-          <p className="text-[13px] font-medium text-foreground">{t('settings.dataHome.askOnStartup')}</p>
-          <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-            {t('settings.dataHome.askOnStartupDescription')}
-          </p>
-        </div>
-        <Toggle
-          checked={status?.askOnStartup ?? false}
-          disabled={!status || busy || status.selectionLocked}
-          ariaLabel={t('settings.dataHome.askOnStartup')}
-          onChange={(enabled) => void updateAskOnStartup(enabled)}
-        />
-      </div>
-
-      {recentHomes.length > 0 && (
-        <div className="mt-4">
-          <p className="mb-2 text-[11px] uppercase tracking-wide text-muted-foreground">
-            {t('settings.dataHome.recent')}
-          </p>
-          <div className="space-y-2">
-            {recentHomes.map((path) => (
-              <div key={path} className="flex items-center gap-2 rounded-lg border border-border/60 px-3 py-2">
-                <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-foreground" title={path}>
-                  {path}
-                </span>
-                <button
-                  type="button"
-                  className="btn-secondary-sm min-h-10 shrink-0 sm:min-h-0"
-                  disabled={busy || restarting || status?.selectionLocked}
-                  onClick={() => void runAction(() => bridge.useRecentAndRestart(path))}
-                >
-                  {t('settings.dataHome.useAndRestart')}
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {lockDescription && (
-        <p className="mt-3 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] leading-relaxed text-warning">
-          {lockDescription}
-        </p>
-      )}
-      {error && <p className="mt-3 text-[11px] text-destructive">{error}</p>}
-    </ConfigSection>
-  )
-}
-
-// ==================== Windows workspace shell ====================
-
-function WorkspaceShellSection() {
-  const { t } = useTranslation()
-  const [status, setStatus] = useState<WorkspaceShellStatus | null>(null)
-  const [mode, setMode] = useState<'auto' | 'custom'>('auto')
-  const [customPath, setCustomPath] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    preferencesApi.getWorkspaceShell()
-      .then((next) => {
-        setStatus(next)
-        if (next.supported) {
-          setMode(next.mode)
-          setCustomPath(next.customPath ?? '')
-        }
-      })
-      .catch(() => setStatus({ supported: false }))
-  }, [])
-
-  if (!status?.supported) return null
-
-  const save = async () => {
-    setSaving(true)
-    setError(null)
-    try {
-      const next = await preferencesApi.saveWorkspaceShell({
-        mode,
-        ...(mode === 'custom' ? { customPath } : { customPath: null }),
-      })
-      setStatus(next)
-      if (next.supported) {
-        setMode(next.mode)
-        setCustomPath(next.customPath ?? '')
-      }
-    } catch {
-      setError(t('settings.workspaceShell.saveError'))
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return (
-    <ConfigSection
-      title={t('settings.workspaceShell.title')}
-      description={t('settings.workspaceShell.description')}
-    >
-      <Field label={t('settings.workspaceShell.mode')}>
-        <select
-          className={inputClass}
-          value={mode}
-          onChange={(event) => setMode(event.target.value as 'auto' | 'custom')}
-        >
-          <option value="auto">{t('settings.workspaceShell.auto')}</option>
-          <option value="custom">{t('settings.workspaceShell.custom')}</option>
-        </select>
-      </Field>
-      {mode === 'custom' && (
-        <Field
-          label={t('settings.workspaceShell.path')}
-          description={t('settings.workspaceShell.pathDescription')}
-        >
-          <input
-            data-testid="workspace-shell-path"
-            className={`${inputClass} font-mono`}
-            value={customPath}
-            placeholder="C:\\Program Files\\Git\\bin\\bash.exe"
-            onChange={(event) => setCustomPath(event.target.value)}
-          />
-        </Field>
-      )}
-      <div className="rounded-lg border border-border/60 bg-secondary/50 px-3 py-2.5 mb-3">
-        <p className="text-[11px] uppercase tracking-wide text-muted-foreground">
-          {t('settings.workspaceShell.resolved')}
-        </p>
-        <p className="mt-1 break-all font-mono text-[12px] text-foreground">
-          {status.resolvedPath ?? t('settings.workspaceShell.notFound')}
-        </p>
-        <p className={`mt-1 text-[11px] ${status.valid ? 'text-success' : 'text-destructive'}`}>
-          {status.valid
-            ? t('settings.workspaceShell.source', { source: status.source })
-            : status.message ?? t('settings.workspaceShell.notFound')}
-        </p>
-      </div>
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          className="btn-primary-sm min-h-10 sm:min-h-0"
-          disabled={saving || (mode === 'custom' && customPath.trim().length === 0)}
-          onClick={() => void save()}
-        >
-          {saving ? t('settings.workspaceShell.saving') : t('settings.workspaceShell.save')}
-        </button>
-        {error && <span className="text-[11px] text-destructive">{error}</span>}
-      </div>
-    </ConfigSection>
-  )
-}
+export { DataHomeSection, WorkspaceShellSection }
 
 // ==================== Settings Section ====================
 
 function SettingsSection() {
   return (
-    <div className="mx-auto w-full max-w-[1100px]">
-      {/* Installation + current AliceProject identity */}
-      <AboutOpenAliceSection />
-
-      {/* Language */}
-      <LanguageSection />
-
-      {/* Complete OpenAlice home + runtime lock boundary */}
-      <DataHomeSection />
-
-      {/* Windows-only workspace shell */}
-      <WorkspaceShellSection />
+    <div className="mx-auto w-full max-w-[1100px] space-y-3.5">
+      <VersionOverviewSection />
+      <OverviewStatusCards />
     </div>
   )
 }
@@ -854,7 +604,6 @@ export function ToolsSection() {
   const { t } = useTranslation()
   const groupLabel = (key: string): string => {
     switch (key) {
-      case 'thinking': return t('settings.tools.group.thinking')
       case 'cron': return t('settings.tools.group.cron')
       case 'equity': return t('settings.tools.group.equity')
       case 'crypto-data': return t('settings.tools.group.cryptoData')
@@ -948,9 +697,9 @@ export function ToolsSection() {
         loadError ? (
           <div role="alert" className="flex flex-col items-center justify-center py-16 text-center">
             <p className="text-sm font-medium text-foreground">{t('settings.tools.loadError')}</p>
-            <button type="button" className="btn-secondary-sm mt-4 min-h-10 sm:min-h-0" onClick={() => void loadTools()}>
+            <Button type="button" variant="outline" size="sm" className="mt-4 min-h-10 sm:min-h-8" onClick={() => void loadTools()}>
               {t('common.retry')}
-            </button>
+            </Button>
           </div>
         ) : (
           <PageLoading />
@@ -1017,14 +766,14 @@ function ToolGroupCard({
         <button
           type="button"
           onClick={onToggleExpanded}
-          className="-my-2.5 flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-md py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-1 focus-visible:ring-offset-secondary"
+          className="-my-2.5 flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-md py-2.5 text-left focus-visible:outline-none focus-visible:[box-shadow:var(--oa-focus-shadow)]"
           aria-expanded={expanded}
           aria-controls={toolListId}
         >
           <svg
             width="14" height="14" viewBox="0 0 24 24"
             fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-            className={`shrink-0 transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
+            className={`shrink-0 transition-transform duration-[var(--motion-fast)] ${expanded ? 'rotate-90' : ''}`}
           >
             <polyline points="9 18 15 12 9 6" />
           </svg>
@@ -1046,9 +795,7 @@ function ToolGroupCard({
         id={toolListId}
         aria-hidden={!expanded}
         inert={!expanded ? true : undefined}
-        className={`transition-all duration-150 ${
-          expanded ? 'max-h-[2000px] opacity-100' : 'max-h-0 opacity-0'
-        } overflow-hidden`}
+        hidden={!expanded}
       >
         <div className="divide-y divide-border">
           {group.tools.map((t) => {
@@ -1056,12 +803,12 @@ function ToolGroupCard({
             return (
               <div
                 key={t.name}
-                className={`flex items-center gap-3 px-4 py-2 ${
+                className={`flex min-h-12 items-center gap-3 px-4 py-2 ${
                   enabled ? '' : 'opacity-50'
                 }`}
               >
                 <div className="flex-1 min-w-0">
-                  <span className="text-[13px] text-foreground font-mono">{t.name}</span>
+                  <span className="text-[13px] leading-[18px] text-foreground font-mono">{t.name}</span>
                   {t.description && (
                     <p className="text-[11px] text-muted-foreground mt-0.5 line-clamp-1">
                       {t.description}
@@ -1089,8 +836,22 @@ export function SettingsPage() {
   return (
     <div className="flex flex-col flex-1 min-h-0">
       <PageHeader title={t('settings.category.general')} />
-      <SettingsScrollArea className="px-4 py-6 md:px-8">
+      <SettingsScrollArea className="px-4 py-5 md:px-8">
         <SettingsSection />
+      </SettingsScrollArea>
+    </div>
+  )
+}
+
+export function LanguageSettingsPage() {
+  const { t } = useTranslation()
+  return (
+    <div className="flex flex-col flex-1 min-h-0">
+      <PageHeader title={t('settings.language.title')} />
+      <SettingsScrollArea className="px-4 py-5 md:px-8">
+        <div className="mx-auto w-full max-w-[1100px]">
+          <LanguageSection />
+        </div>
       </SettingsScrollArea>
     </div>
   )
@@ -1102,11 +863,8 @@ export function AppearanceSettingsPage() {
   return (
     <div className="flex flex-col flex-1 min-h-0">
       <PageHeader title={t('settings.appearance.title')} />
-      <SettingsScrollArea className="px-4 py-6 md:px-8">
+      <SettingsScrollArea className="px-4 py-5 md:px-8">
         <div className="mx-auto w-full max-w-[1100px]">
-          <p className="mb-4 max-w-2xl text-[13px] leading-relaxed text-muted-foreground">
-            {t('settings.appearance.description')}
-          </p>
           <AppearanceSection standalone />
         </div>
       </SettingsScrollArea>
@@ -1120,7 +878,7 @@ export function ToolsSettingsPage() {
   return (
     <div className="flex flex-col flex-1 min-h-0">
       <PageHeader title={t('settings.category.tools')} />
-      <SettingsScrollArea className="px-4 py-6 md:px-8">
+      <SettingsScrollArea className="px-4 py-5 md:px-8">
         <ToolsSection />
       </SettingsScrollArea>
     </div>

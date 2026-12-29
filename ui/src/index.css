@@ -4,6 +4,16 @@
 @import "./theme/palette.css";
 @import "./theme/style-profiles.css";
 
+@custom-variant dark (&:where([data-appearance="dark"], [data-appearance="dark"] *));
+
+@font-face {
+  font-family: "Instrument Sans Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400 700;
+  src: url("./assets/fonts/instrument-sans-latin-wght-normal.woff2") format("woff2-variations");
+}
+
 /* Tailwind aliases for the semantic color card. The core names intentionally
    mirror Orca/shadcn; this does not import or require the shadcn component
    library. `inline` keeps utilities connected to the active runtime palette. */
@@ -67,19 +77,42 @@
   --color-office-label: var(--office-label);
   --color-office-label-foreground: var(--office-label-foreground);
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+  /* OpenAlice is a dense workbench: Tailwind's default 14px `text-sm` makes
+     shared controls and overlays compete with page titles. Keep the familiar
+     20px reading rhythm while aligning the global body/control size to the
+     semantic `.text-body` token below. */
+  --text-sm: 13px;
+  --text-sm--line-height: 20px;
+}
+
+@theme {
+  --font-sans: "Instrument Sans Variable", "PingFang SC",
     "Microsoft YaHei", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
   --font-mono: "SF Mono", "Fira Code", "Cascadia Code", Menlo, Consolas,
     monospace;
+
+  /* Shared workbench geometry. Composer and drawer silhouettes keep their
+     dedicated larger radii at the component boundary. */
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-3xl: 20px;
 }
 
 /* Base resolution (no attribute / explicit light). */
 :root {
-  --motion-fast: 120ms;
-  --motion-standard: 180ms;
-  --motion-slow: 260ms;
+  --motion-fast: 110ms;
+  --motion-standard: 160ms;
+  --motion-slow: 250ms;
   --motion-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --motion-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --motion-ease-drawer: var(--motion-ease-out);
+  --oa-control-hover-border: color-mix(in srgb, var(--foreground) 18%, transparent);
+  --oa-control-focus-border: color-mix(in srgb, var(--foreground) 28%, transparent);
+  --oa-focus-ring: color-mix(in srgb, var(--foreground) 46%, transparent);
+  --oa-focus-shadow: 0 0 0 1px var(--oa-focus-ring);
 }
 
 /* Japanese gets a JP-first sans stack so shared Han characters render in
@@ -87,7 +120,7 @@
    would pick (Han unification). Scoped via <html lang="ja">, which the locale
    store keeps in sync. */
 :root:lang(ja) {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI",
+  --font-sans: "Instrument Sans Variable",
     "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", "YuGothic",
     "Meiryo", "Noto Sans JP", sans-serif;
 }
@@ -97,7 +130,7 @@
    the default stack would pick. Scoped via <html lang="zh-Hant"> — region-
    neutral (serves both Taiwan and Hong Kong Traditional readers). */
 :root:lang(zh-Hant) {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI",
+  --font-sans: "Instrument Sans Variable",
     "PingFang TC", "Microsoft JhengHei", "Noto Sans TC",
     "Noto Sans CJK TC", sans-serif;
 }
@@ -111,8 +144,14 @@ body,
 body {
   background: var(--app-background-wash), var(--background);
   color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
   overflow: hidden;
-  transition: background-color 0.4s ease, color 0.4s ease;
+  text-rendering: optimizeLegibility;
+  transition:
+    background-color var(--motion-slow) var(--motion-ease-out),
+    color var(--motion-slow) var(--motion-ease-out);
 }
 
 ::selection {
@@ -126,21 +165,102 @@ body {
    reserve ambient loops for real live/loading state. Pointer cursors are global
    because a clickable control should never make the user guess. */
 
+/* Unread is a quiet informational cue, not an alarm or selected state.
+   Shared by the global Inbox count and both Inbox list presentations. */
+.oa-inbox-unread-count {
+  color: color-mix(in srgb, var(--info) 60%, var(--sidebar-foreground));
+  background: color-mix(in srgb, var(--info) 12%, var(--sidebar));
+}
+.oa-inbox-unread-dot {
+  background: color-mix(in srgb, var(--info) 70%, var(--muted-foreground));
+}
+
+/* Expanded desktop navigation has one inset per hierarchy level. Keep these
+   density rules out of the compact rail and touch navigation. */
+@media (pointer: coarse) {
+  .oa-sidebar-child-row { min-height: 40px; }
+}
+@media (min-width: 768px) and (hover: hover) and (pointer: fine) {
+  #activity-bar:not([data-rail-layout="compact"]) .oa-nav-item {
+    min-height: 30px;
+    padding-inline: 8px;
+    gap: 8px;
+  }
+  #activity-bar .oa-harness-nav-header { min-height: 30px; }
+  #activity-bar .oa-harness-nav-actions > button { height: 28px; }
+  #activity-bar .oa-harness-nav-children { margin-left: 8px; padding-bottom: 4px; }
+  #activity-bar .oa-harness-nav-children .oa-sidebar-child-row {
+    margin-inline: 0;
+    min-height: 30px;
+    padding-block: 4px;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .oa-harness-studio-entry .oa-studio-arrow { opacity: 0; }
+  .oa-harness-studio-entry > button:hover .oa-studio-arrow,
+  .oa-harness-studio-entry > button:focus-visible .oa-studio-arrow { opacity: 1; }
+}
+
 :where(button, [role="button"], summary, a[href], select):not(:disabled):not([aria-disabled="true"]) {
   cursor: pointer;
+}
+
+:root:not([data-ui-style="win98"]) .oa-field-control {
+  transition:
+    border-color var(--motion-fast) var(--motion-ease-out),
+    background-color var(--motion-fast) var(--motion-ease-out),
+    box-shadow var(--motion-fast) var(--motion-ease-out);
+}
+
+:root:not([data-ui-style="win98"]) .oa-field-control:hover:not(:disabled):not([aria-invalid="true"]) {
+  border-color: var(--oa-control-hover-border);
+}
+
+:root:not([data-ui-style="win98"]) .oa-field-control:focus-visible {
+  border-color: var(--oa-control-focus-border);
+  box-shadow: var(--oa-focus-shadow);
+}
+
+:root:not([data-ui-style="win98"]) .oa-field-control[aria-invalid="true"]:focus-visible {
+  border-color: color-mix(in srgb, var(--destructive) 64%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--destructive) 42%, transparent);
+}
+
+:root:not([data-ui-style="win98"]) select.oa-field-control {
+  appearance: none;
+  padding-right: 2rem;
+  background-image:
+    linear-gradient(45deg, transparent 46%, var(--muted-foreground) 46% 54%, transparent 54%),
+    linear-gradient(-45deg, transparent 46%, var(--muted-foreground) 46% 54%, transparent 54%);
+  background-position:
+    calc(100% - 0.8125rem) 50%,
+    calc(100% - 0.5625rem) 50%;
+  background-repeat: no-repeat;
+  background-size: 0.375rem 0.375rem;
+}
+
+@media (forced-colors: active) {
+  :root:not([data-ui-style="win98"]) select.oa-field-control {
+    appearance: auto;
+    background-image: none;
+  }
 }
 
 :where(button:disabled, [role="button"][aria-disabled="true"]) {
   cursor: default;
 }
 
+[data-slot="resizable-handle"] {
+  cursor: col-resize;
+}
+
 .oa-pressable {
   transition:
-    transform var(--motion-fast) var(--motion-ease-standard),
-    border-color var(--motion-standard) var(--motion-ease-standard),
-    background-color var(--motion-standard) var(--motion-ease-standard),
-    color var(--motion-standard) var(--motion-ease-standard),
-    box-shadow var(--motion-standard) var(--motion-ease-standard);
+    transform var(--motion-fast) var(--motion-ease-out),
+    border-color var(--motion-fast) var(--motion-ease-out),
+    background-color var(--motion-fast) var(--motion-ease-out),
+    color var(--motion-fast) var(--motion-ease-out);
 }
 
 .oa-icon-action,
@@ -156,9 +276,60 @@ body {
 .oa-nav-item,
 .oa-nav-row {
   transition:
-    transform var(--motion-fast) var(--motion-ease-out),
-    color var(--motion-standard) var(--motion-ease-standard),
-    background-color var(--motion-standard) var(--motion-ease-standard);
+    color var(--motion-fast) var(--motion-ease-out),
+    background-color var(--motion-fast) var(--motion-ease-out),
+    box-shadow var(--motion-fast) var(--motion-ease-out);
+}
+
+:where(.oa-pressable, .oa-nav-item, .oa-nav-row):focus-visible {
+  outline: none;
+  box-shadow: var(--oa-focus-shadow);
+}
+
+@media (forced-colors: active) {
+  :where(.oa-pressable, .oa-nav-item, .oa-nav-row, .oa-field-control, .btn-primary, .btn-secondary, .btn-danger, .btn-primary-sm, .btn-secondary-sm):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
+.oa-data-surface {
+  border-color: color-mix(in srgb, var(--foreground) 9%, transparent);
+  background: color-mix(in srgb, var(--card) 94%, var(--background));
+}
+
+.oa-data-surface-header {
+  border-color: color-mix(in srgb, var(--foreground) 7%, transparent);
+  background: color-mix(in srgb, var(--secondary) 38%, transparent);
+}
+
+.oa-chart {
+  font-variant-numeric: tabular-nums;
+}
+
+.oa-chart .recharts-tooltip-wrapper {
+  outline: none;
+}
+
+.oa-chart .recharts-default-tooltip,
+.oa-chart-tooltip {
+  border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent) !important;
+  border-radius: var(--radius-lg) !important;
+  background: color-mix(in srgb, var(--popover) 96%, transparent) !important;
+  color: var(--popover-foreground) !important;
+  box-shadow:
+    0 1px 2px color-mix(in srgb, var(--shadow-color) 8%, transparent),
+    0 8px 24px color-mix(in srgb, var(--shadow-color) 12%, transparent);
+}
+
+.oa-chart .recharts-default-tooltip {
+  padding: 0.375rem 0.625rem !important;
+  font-size: 0.75rem !important;
+  line-height: 1rem !important;
+}
+
+.oa-chart .recharts-tooltip-cursor {
+  stroke: color-mix(in srgb, var(--foreground) 18%, transparent);
 }
 
 .oa-status-surface {
@@ -168,35 +339,181 @@ body {
     box-shadow var(--motion-slow) var(--motion-ease-standard);
 }
 
+.oa-composer-notice {
+  background: color-mix(in srgb, var(--card) 88%, var(--background));
+  border-color: color-mix(in srgb, var(--foreground) 9%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--shadow-color) 5%, transparent);
+}
+
+.oa-composer-notice[data-tone="warning"] .oa-composer-notice-icon {
+  color: var(--warning);
+}
+
+.oa-composer-notice[data-tone="error"] {
+  border-color: color-mix(in srgb, var(--destructive) 24%, transparent);
+}
+
+.oa-composer-notice[data-tone="error"] .oa-composer-notice-icon {
+  color: var(--destructive);
+}
+
+.oa-demo-banner {
+  background: color-mix(in srgb, var(--secondary) 78%, var(--background));
+  border-color: color-mix(in srgb, var(--foreground) 7%, transparent);
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--shadow-color) 4%, transparent);
+}
+
+.oa-demo-install {
+  background: color-mix(in srgb, var(--card) 72%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 7%, transparent);
+  transition:
+    background-color var(--motion-fast) var(--motion-ease-out),
+    box-shadow var(--motion-fast) var(--motion-ease-out);
+}
+
+.oa-demo-install:hover {
+  background: color-mix(in srgb, var(--card) 90%, var(--secondary));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 11%, transparent);
+}
+
+.oa-harness-context-tray {
+  background: color-mix(in srgb, var(--secondary) 86%, var(--card));
+  box-shadow:
+    inset 1px 0 0 color-mix(in srgb, var(--foreground) 5%, transparent),
+    inset -1px 0 0 color-mix(in srgb, var(--foreground) 5%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--foreground) 4%, transparent);
+  transition:
+    background-color var(--motion-standard) var(--motion-ease-standard),
+    box-shadow var(--motion-standard) var(--motion-ease-standard);
+}
+
+.oa-harness-composer-shell {
+  background: color-mix(in srgb, var(--card) 94%, transparent);
+  backdrop-filter: blur(16px);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--shadow-color) 4%, transparent),
+    0 2px 8px color-mix(in srgb, var(--shadow-color) 4%, transparent),
+    0 14px 52px color-mix(in srgb, var(--shadow-color) 8%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--foreground) 4%, transparent);
+  transition:
+    box-shadow var(--motion-fast) var(--motion-ease-out);
+}
+
+.oa-harness-composer-shell:focus-within {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--shadow-color) 5%, transparent),
+    0 2px 8px color-mix(in srgb, var(--shadow-color) 5%, transparent),
+    0 16px 58px color-mix(in srgb, var(--shadow-color) 10%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--foreground) 6%, transparent);
+}
+
+@supports (corner-shape: superellipse(1.5)) {
+  .oa-harness-context-tray,
+  .oa-harness-composer-shell {
+    corner-shape: superellipse(1.5);
+  }
+}
+
+.oa-chat-new-action {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 3.5%, transparent);
+}
+
+.oa-sidebar-child-row:has(.oa-sidebar-child-row-main:focus-visible) {
+  background: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .oa-pressable:hover:not(:disabled):not([aria-disabled="true"]) {
-    transform: translateY(-1px);
-    box-shadow: 0 5px 14px color-mix(in srgb, var(--foreground) 9%, transparent);
+  /* Keep actions keyboard-reachable; focus reveals them before activation. */
+  .oa-application-menu-more {
+    opacity: 0;
+    transition: opacity var(--motion-fast);
   }
 
+  .oa-application-menu:hover .oa-application-menu-more,
+  .oa-application-menu:focus-visible .oa-application-menu-more,
+  .oa-application-menu[aria-expanded="true"] .oa-application-menu-more {
+    opacity: 1;
+  }
+
+  .oa-harness-nav-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .oa-harness-nav-header:hover .oa-harness-nav-actions,
+  .oa-harness-nav-header:focus-within .oa-harness-nav-actions,
+  .oa-harness-nav-actions:has([aria-expanded="true"]) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .oa-session-overflow-action {
+    position: absolute;
+    inset-inline-end: 0.5rem;
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(0.96);
+    visibility: hidden;
+    transition:
+      opacity var(--motion-fast) var(--motion-ease-out),
+      transform var(--motion-fast) var(--motion-ease-out),
+      visibility 0s linear var(--motion-fast);
+  }
+
+  .oa-session-row:hover .oa-session-overflow-action,
+  .oa-session-row:focus-within .oa-session-overflow-action {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+    visibility: visible;
+    transition-delay: 0s;
+  }
+
+  .oa-session-state-action {
+    transition:
+      color var(--motion-fast) var(--motion-ease-standard),
+      background-color var(--motion-fast) var(--motion-ease-standard),
+      opacity var(--motion-fast) var(--motion-ease-out),
+      transform var(--motion-fast) var(--motion-ease-out),
+      visibility 0s linear 0s;
+  }
+
+  .oa-session-row:hover .oa-session-state-action,
+  .oa-session-row:focus-within .oa-session-state-action {
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(0.96);
+    visibility: hidden;
+    transition-delay: 0s, 0s, 0s, 0s, var(--motion-fast);
+  }
+}
+
+@media (max-height: 34rem) {
+  .oa-harness-scroll {
+    padding-block: 0.5rem;
+  }
+
+  .oa-harness-hero-mark {
+    display: none;
+  }
+
+  .oa-harness-title {
+    margin-top: 0;
+  }
+
+  .oa-harness-starters {
+    margin-top: 0.5rem;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
   .oa-pressable:active:not(:disabled):not([aria-disabled="true"]) {
-    transform: translateY(0) scale(0.98);
-    box-shadow: none;
-  }
-
-  .oa-icon-action:hover:not(:disabled):not([aria-disabled="true"]) {
-    transform: translateY(-1px);
-  }
-
-  .oa-icon-action:hover:not(:disabled):not([aria-disabled="true"]) > svg {
-    transform: scale(1.1);
+    transform: scale(0.98);
   }
 
   .oa-icon-action:active:not(:disabled):not([aria-disabled="true"]) {
-    transform: translateY(0) scale(0.92);
-  }
-
-  .oa-nav-item:hover .oa-nav-icon {
-    transform: translateX(1px) scale(1.04);
-  }
-
-  .oa-nav-row:hover {
-    transform: translateX(1px);
+    transform: scale(0.96);
   }
 }
 
@@ -242,17 +559,6 @@ body {
   from {
     opacity: 0;
     transform: translateY(3px) scale(0.985);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes oa-suggestion-enter {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -363,54 +669,13 @@ body {
   animation: oa-backdrop-enter var(--motion-standard) ease-out both;
 }
 
-/* Keep direct pointer resizing attached to the cursor, then soften only the
-   primitive's discrete 200px -> 44px collapse snap. Panel classes are applied
-   to react-resizable-panels' nested content element, so this rule deliberately
-   targets the direct flex item from the product-owned group seam. */
-.oa-page-sidebar-resizable[data-collapse-motion="armed"]
-  > [data-panel][data-collapse-state] {
-  transition: flex-grow var(--motion-standard) var(--motion-ease-out);
+dialog:modal {
+  overscroll-behavior: contain;
 }
 
-/* The expanded navigator keeps a hard 200px layout floor. Pointer travel past
-   that floor is represented as a damped, clipped overdrag: content retains its
-   layout width, the separator follows the resisted edge, and the working pane
-   shifts only for the duration of the gesture. Releasing before the commit
-   boundary uses a deliberately light spring; a committed gesture blends this
-   offset back into the primitive-owned 200px -> 44px collapse. */
-.oa-page-sidebar-resizable {
-  --oa-page-sidebar-overdrag: 0px;
-}
-
-.oa-page-sidebar-resizable > [data-page-sidebar-panel="navigator"] {
-  clip-path: inset(0 var(--oa-page-sidebar-overdrag) 0 0);
-}
-
-.oa-page-sidebar-resizable > [data-slot="resizable-handle"],
-.oa-page-sidebar-resizable > [data-page-sidebar-panel="content"] {
-  transform: translateX(calc(-1 * var(--oa-page-sidebar-overdrag)));
-}
-
-.oa-page-sidebar-resizable[data-overdrag-motion]
-  > [data-page-sidebar-panel="navigator"] {
-  transition: clip-path 240ms cubic-bezier(0.2, 1.3, 0.35, 1);
-}
-
-.oa-page-sidebar-resizable[data-overdrag-motion]
-  > [data-slot="resizable-handle"],
-.oa-page-sidebar-resizable[data-overdrag-motion]
-  > [data-page-sidebar-panel="content"] {
-  transition: transform 240ms cubic-bezier(0.2, 1.3, 0.35, 1);
-}
-
-.oa-page-sidebar-resizable[data-overdrag-state="resisting"]
-  > [data-slot="resizable-handle"] {
-  background-color: color-mix(in srgb, var(--primary) 48%, var(--border));
-}
-
-.oa-page-sidebar-resizable[data-overdrag-state="armed"]
-  > [data-slot="resizable-handle"] {
-  background-color: color-mix(in srgb, var(--primary) 78%, var(--border));
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 /* Page-owned navigators become touch surfaces inside the phone drawer.
@@ -431,6 +696,22 @@ body {
     min-width: 2.25rem;
     min-height: 2.25rem;
   }
+
+  .oa-workspace-context-item {
+    min-height: 2.5rem;
+  }
+
+  .oa-harness-context-tray :is(button, [role="button"]),
+  .oa-harness-composer :is(button, [role="button"]),
+  .oa-harness-starters .oa-icon-action {
+    min-height: 2.25rem;
+  }
+
+  .oa-harness-context-tray .oa-icon-action,
+  .oa-harness-composer .oa-icon-action,
+  .oa-harness-starters .oa-icon-action {
+    min-width: 2.25rem;
+  }
 }
 
 .oa-page-sidebar-dialog :is(
@@ -448,10 +729,6 @@ body {
 .oa-popover-enter {
   transform-origin: top;
   animation: oa-popover-enter var(--motion-standard) var(--motion-ease-out) both;
-}
-
-.oa-suggestion-enter {
-  animation: oa-suggestion-enter var(--motion-standard) var(--motion-ease-out) backwards;
 }
 
 .oa-sortable-placeholder {
@@ -486,42 +763,107 @@ body {
    - .text-micro    badges, timestamps, table metadata */
 
 .text-display {
-  @apply text-[28px] md:text-[36px] font-bold leading-tight tabular-nums;
+  @apply text-[28px] leading-[34px] font-bold tabular-nums md:text-[36px] md:leading-[42px];
 }
 .text-title {
-  @apply text-[16px] font-semibold leading-snug;
+  @apply text-[16px] leading-[22px] font-semibold;
 }
 .text-body {
-  @apply text-[13px] leading-relaxed;
+  @apply text-[13px] leading-5;
 }
 .text-caption {
-  @apply text-[12px] leading-relaxed;
+  @apply text-[12px] leading-[18px];
 }
 .text-micro {
-  @apply text-[11px] tracking-wide;
+  @apply text-[11px] leading-[15px];
 }
 
-/* Page headers normally keep compact actions inline. Dense operational
-   controls can opt into a content-pane-aware stack so their title and status
-   retain full width after app/local sidebars are accounted for. */
-@container (max-width: 34rem) {
-  .oa-page-header-stack-actions {
-    align-items: stretch;
-    flex-direction: column;
-    gap: 0.75rem;
+/* One chrome row for navigator and working view. Body descriptions are not
+   toolbar content. Layout owns the header slot; pages retain their actions. */
+.oa-topbar-host { container-type: inline-size; }
+/* Windows keeps native caption controls. Only header rows intersecting their
+   actual geometry reserve space; nested toolbars keep their normal density. */
+.oa-windows-chrome-fallback {
+  position: fixed;
+  z-index: 101;
+  -webkit-app-region: drag;
+}
+:root[data-window-chrome="windows"] [data-caption-row] {
+  min-height: max(44px, var(--desktop-caption-height, 44px));
+  height: auto;
+  flex-shrink: 0;
+  padding-left: max(12px, calc(var(--caption-left, 0px) + 8px));
+  padding-right: max(12px, calc(var(--caption-right, 0px) + 8px));
+  -webkit-app-region: drag;
+}
+:root[data-window-chrome="windows"] [data-caption-stacked] {
+  padding: calc(var(--desktop-caption-height, 44px) + 4px) 12px 4px;
+}
+:root[data-window-chrome="windows"] [data-caption-row] :is(button, a, input, textarea, select, [role="button"], [role="tab"], [role="tablist"], [role="separator"], [contenteditable="true"]),
+:root[data-window-chrome="windows"] [data-caption-row] :is(.oa-topbar-actions, .oa-topbar-leading) {
+  -webkit-app-region: no-drag;
+}
+/* Portaled edge drawers also stay below the native caption controls. */
+:root[data-window-chrome="windows"] [data-slot="sheet-content"]:is([data-side="left"], [data-side="right"], [data-side="top"]) {
+  padding-top: max(16px, var(--desktop-caption-height, 44px));
+}
+:root[data-window-chrome="windows"] [data-slot="sheet-content"] [data-slot="sheet-close"] {
+  top: calc(var(--desktop-caption-height, 44px) + 8px);
+}
+/* macOS owns the traffic lights; the existing navigation and page headers
+   share their row. Browser windows keep their original geometry. */
+.oa-desktop-mac [data-desktop-banner] {
+  min-height: 44px;
+  padding-left: 88px;
+  -webkit-app-region: drag;
+}
+.oa-desktop-mac .oa-topbar,
+.oa-desktop-mac .oa-activity-brand,
+.oa-desktop-mac [data-testid="mobile-context-bar"] {
+  -webkit-app-region: drag;
+}
+.oa-desktop-mac :is(button, a, input, textarea, select, [role="button"], [role="tab"], [role="separator"]),
+.oa-desktop-mac .oa-topbar-actions,
+.oa-desktop-mac .oa-topbar-leading {
+  -webkit-app-region: no-drag;
+}
+.oa-desktop-mac [data-testid="mobile-context-bar"] {
+  height: 44px;
+  flex-shrink: 0;
+  padding-left: 88px;
+  background: var(--sidebar);
+}
+@media (min-width: 768px) {
+  .oa-desktop-mac .oa-topbar { min-height: 44px; }
+  .oa-desktop-mac #activity-bar .oa-activity-brand {
+    height: 44px;
+    min-height: 44px;
+    padding-left: 88px;
+    justify-content: flex-end;
   }
-
-  .oa-page-header-stack-actions > :first-child {
-    width: 100%;
-  }
-
-  .oa-page-header-actions {
-    width: 100%;
-  }
-
-  .oa-uta-header-divider {
-    display: none;
-  }
+  .oa-desktop-mac #activity-bar .oa-activity-brand h1 { display: none; }
+  .oa-desktop-mac #activity-bar[data-rail-layout="compact"] { width: 88px; }
+}
+.oa-topbar {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 40px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--foreground);
+}
+.oa-topbar-leading { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
+.oa-topbar-leading:empty { display: none; }
+.oa-topbar-identity { display: flex; flex: 1 1 6rem; min-width: 0; align-items: center; gap: 8px; }
+.oa-topbar-actions { display: flex; flex: 0 1 auto; max-width: 100%; min-width: 0; flex-wrap: wrap; align-items: center; gap: 4px; }
+.oa-topbar-actions > div { max-width: 100%; flex-wrap: wrap; }
+.oa-topbar [data-slot="button"] { min-height: 28px; }
+@media (max-width: 767px), (pointer: coarse) {
+  .oa-topbar { min-height: 48px; }
+  .oa-topbar [data-slot="button"] { min-height: 40px; }
 }
 
 /* ==================== Live-data pulse ====================
@@ -529,6 +871,21 @@ body {
    surface is auto-refreshing". 2.4s cycle so it reads as ambient
    not anxious. Color is the success/green token to keep the
    association with "alive + healthy". */
+
+/* Indeterminate activity only; its position never represents task progress. */
+@keyframes session-running-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(460%); }
+}
+.oa-session-running-line::after {
+  content: '';
+  display: block;
+  width: 22%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--primary);
+  animation: session-running-sweep 2.8s ease-in-out infinite;
+}
 
 @keyframes live-pulse {
   0%, 100% {
@@ -755,6 +1112,9 @@ html[lang="ja"] .oa-onboarding-title {
   animation: skeleton-sweep 1.6s ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
+  html:focus-within {
+    scroll-behavior: auto;
+  }
   .oa-onboarding-slide-forward,
   .oa-onboarding-slide-back,
   .oa-onboarding-completion-ring,
@@ -767,6 +1127,7 @@ html[lang="ja"] .oa-onboarding-title {
     background-image: none;
     opacity: 0.7;
   }
+  .oa-session-running-line::after,
   .live-pulse,
   .live-pulse::after,
   .thinking-dot,
@@ -776,8 +1137,7 @@ html[lang="ja"] .oa-onboarding-title {
   .oa-dialog-surface,
   .oa-dialog-backdrop,
   .oa-disclosure-enter,
-  .oa-popover-enter,
-  .oa-suggestion-enter {
+  .oa-popover-enter {
     animation: none;
   }
   .oa-sortable-overlay {
@@ -817,52 +1177,86 @@ html[lang="ja"] .oa-onboarding-title {
 /* ==================== Button utility classes ==================== */
 
 .btn-primary {
-  @apply px-4 py-2 text-[13px] font-medium rounded-lg
+  @apply px-4 py-2 text-[13px] leading-[18px] font-medium rounded-md
     bg-primary border border-primary text-primary-foreground
-    hover:bg-primary/90 transition-all active:scale-[0.98]
+    hover:bg-primary/90 transition-[color,background-color,border-color,box-shadow,transform] duration-[var(--motion-fast)] active:scale-[0.98]
     disabled:opacity-40 disabled:cursor-default cursor-pointer
     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-2 focus-visible:ring-offset-background;
 }
 
 .btn-secondary {
-  @apply px-4 py-2 text-[13px] font-medium rounded-lg border border-border text-muted-foreground
-    hover:bg-muted hover:text-foreground transition-all active:scale-[0.98]
+  @apply px-4 py-2 text-[13px] leading-[18px] font-medium rounded-md border border-border text-muted-foreground
+    hover:bg-muted hover:text-foreground transition-[color,background-color,border-color,box-shadow,transform] duration-[var(--motion-fast)] active:scale-[0.98]
     disabled:opacity-40 disabled:cursor-default cursor-pointer
     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-2 focus-visible:ring-offset-background;
 }
 
 .btn-danger {
-  @apply px-4 py-2 text-[13px] font-medium rounded-lg border border-destructive/30 text-destructive
-    hover:bg-destructive/10 transition-all active:scale-[0.98]
+  @apply px-4 py-2 text-[13px] leading-[18px] font-medium rounded-md border border-destructive/30 text-destructive
+    hover:bg-destructive/10 transition-[color,background-color,border-color,box-shadow,transform] duration-[var(--motion-fast)] active:scale-[0.98]
     disabled:opacity-40 disabled:cursor-default cursor-pointer
     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive/40 focus-visible:ring-offset-2 focus-visible:ring-offset-background;
 }
 
 .btn-primary-sm {
-  @apply px-3 py-1.5 text-xs font-medium rounded-md
+  @apply px-3 py-1.5 text-xs leading-4 font-medium rounded-md
     bg-primary border border-primary text-primary-foreground
-    hover:bg-primary/90 transition-all active:scale-[0.98]
+    hover:bg-primary/90 transition-[color,background-color,border-color,box-shadow,transform] duration-[var(--motion-fast)] active:scale-[0.98]
     disabled:opacity-40 disabled:cursor-default cursor-pointer
     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-1 focus-visible:ring-offset-background;
 }
 
 .btn-secondary-sm {
-  @apply px-3 py-1.5 text-xs font-medium rounded-md border border-border text-muted-foreground
-    hover:bg-muted hover:text-foreground transition-all active:scale-[0.98]
+  @apply px-3 py-1.5 text-xs leading-4 font-medium rounded-md border border-border text-muted-foreground
+    hover:bg-muted hover:text-foreground transition-[color,background-color,border-color,box-shadow,transform] duration-[var(--motion-fast)] active:scale-[0.98]
     disabled:opacity-40 disabled:cursor-default cursor-pointer
     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-1 focus-visible:ring-offset-background;
 }
 
-/* Scrollbar styling */
-::-webkit-scrollbar {
-  width: 6px;
+/* Native scrollbars stay subtle and gain contrast under the pointer. */
+* {
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground) 22%, transparent) transparent;
+  scrollbar-width: thin;
 }
-::-webkit-scrollbar-track {
-  background: transparent;
+
+@media (prefers-contrast: more) {
+  * {
+    scrollbar-color: color-mix(in srgb, var(--foreground) 55%, transparent) transparent;
+  }
 }
-::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 3px;
+
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--muted-foreground) 22%, transparent);
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--muted-foreground) 34%, transparent);
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-button {
+    display: none;
+  }
+
+  @media (prefers-contrast: more) {
+    ::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--foreground) 55%, transparent);
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: color-mix(in srgb, var(--foreground) 72%, transparent);
+      background-clip: padding-box;
+    }
+  }
 }
 
 /* Hide scrollbar utility — content still scrolls (programmatically or via
@@ -1003,17 +1397,18 @@ html[lang="ja"] .oa-onboarding-title {
 
 /* Obsidian-style [[name]] wikilinks → clickable entity references. */
 .markdown-content a.wikilink {
-  display: inline-block;
-  max-width: 100%;
   color: var(--primary);
   cursor: pointer;
-  text-decoration: none;
-  vertical-align: baseline;
+  text-decoration-line: underline;
+  text-decoration-style: dashed;
+  text-decoration-color: color-mix(in srgb, var(--primary) 45%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
   overflow-wrap: anywhere;
-  border-bottom: 1px dashed color-mix(in srgb, var(--primary) 45%, transparent);
 }
 .markdown-content a.wikilink:hover {
-  border-bottom-style: solid;
+  text-decoration-style: solid;
+  text-decoration-color: var(--primary);
 }
 
 .markdown-content a.session-signature {
@@ -1435,57 +1830,154 @@ html[lang="ja"] .oa-onboarding-title {
   border-top-right-radius: 0 !important;
 }
 
-/* Workspace Manager lives beside both the activity rail and the Ask Alice
-   sidebar, so viewport breakpoints overestimate the width it can actually use.
-   Size the layout against the page container and keep every grid track
-   shrinkable so long conversation titles cannot force horizontal overflow. */
-.workspace-manager-layout {
-  container: workspace-manager-layout / inline-size;
+/* Commander adapts to both full-width views and narrow split panes using
+   container queries so header metadata and starter cards never overflow. */
+.commander-page {
+  container: commander-page / inline-size;
 }
 
-.workspace-manager-suggestions {
+.commander-layout {
+  container: commander-layout / inline-size;
+}
+
+.commander-starters-section {
+  container: commander-starters / inline-size;
+}
+
+.commander-starters {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.workspace-manager-suggestions-section {
-  container: workspace-manager-suggestions / inline-size;
+.commander-topbar-meta {
+  display: none;
 }
 
-@container workspace-manager-layout (min-width: 34rem) {
-  .workspace-manager-composer-actions {
+@container commander-page (min-width: 34rem) {
+  .commander-topbar-meta {
+    display: inline-flex;
+  }
+}
+
+@container commander-layout (min-width: 34rem) {
+  .commander-composer-actions {
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
   }
 }
 
-@container workspace-manager-layout (min-width: 48rem) {
-  .workspace-manager-hero {
-    flex-direction: row;
-    align-items: flex-end;
-    justify-content: space-between;
-  }
-
-  .workspace-manager-stats {
-    width: 18rem;
+@container commander-starters (min-width: 40rem) {
+  .commander-starters {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
-@container workspace-manager-suggestions (min-width: 34rem) {
-  .workspace-manager-suggestions {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+/* Base UI owns measurement and mount lifetime; hidden panels leave the tab order. */
+.oa-collapsible-panel {
+  height: var(--collapsible-panel-height);
+  overflow: hidden;
+  opacity: 1;
+  transition: height 180ms var(--motion-ease-out), opacity 180ms var(--motion-ease-out);
 }
-
-/* Final cascade-level safety net. Several domain animations are declared
-   below the first reduced-motion block, so this lives at EOF on purpose. */
+.oa-collapsible-panel[data-starting-style],
+.oa-collapsible-panel[data-ending-style] {
+  height: 0;
+  opacity: 0;
+}
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    scroll-behavior: auto !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  .thinking-dot,
+  .message-enter,
+  .page-fade-in {
+    animation: none;
   }
+  .oa-collapsible-panel { transition: none; }
+}
+
+/* Resolved Workspace files retain their position in the Markdown body. */
+.markdown-content a.markdown-file-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--muted);
+  color: var(--foreground);
+  text-decoration: none;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.markdown-file-type {
+  flex: none;
+  color: var(--muted-foreground);
+  font-size: 10px;
+  font-weight: 600;
+}
+.markdown-file-label { display: grid; min-width: 0; }
+.markdown-file-label > span { color: var(--muted-foreground); font-size: 12px; }
+.markdown-content a.markdown-file-image { display: block; width: fit-content; max-width: 100%; }
+.markdown-content a.markdown-file-image img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(256px, 100%);
+  max-height: 512px;
+  object-fit: contain;
+  margin: 12px 0;
+}
+.markdown-content a.markdown-file-card:hover { border-color: var(--muted-foreground); }
+.markdown-content a[data-file-path]:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+
+.markdown-content a.markdown-file-image.is-sticker img { border: 0; border-radius: 0; background: transparent; }
+
+/* Issue detail shares a flush reading column with its title and Activity. */
+.issue-detail-document .what-editor-content .ProseMirror {
+  padding: 0;
+}
+.issue-detail-document .what-editor-shell {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* Compact notification content. Sonner remains the positioning/motion owner. */
+[data-sonner-toaster] { font-family: var(--font-sans); }
+[data-sonner-toast] { width: var(--width); }
+.oa-notification {
+  position: relative;
+  width: 100%;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  font-family: var(--font-sans);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--foreground) 9%, transparent);
+}
+.oa-notification-header { display: flex; align-items: center; gap: 7px; padding-right: 24px; font-size: 12px; line-height: 20px; }
+.oa-notification-title { min-width: 0; font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.oa-notification-icon { width: 16px; height: 16px; flex-shrink: 0; color: var(--info); }
+.oa-notification[data-status="success"] .oa-notification-icon { color: var(--success); }
+.oa-notification[data-status="warning"] .oa-notification-icon { color: var(--warning); }
+.oa-notification[data-status="error"] .oa-notification-icon { color: var(--destructive); }
+.oa-notification[data-status="neutral"] .oa-notification-icon { color: var(--muted-foreground); }
+.oa-notification-count { color: var(--muted-foreground); font-size: 11px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.oa-notification-close { position: absolute; right: 6px; top: 6px; display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted-foreground); cursor: pointer; }
+.oa-notification-close:hover { background: var(--accent); color: var(--foreground); }
+.oa-notification-body { display: flex; align-items: flex-start; gap: 10px; }
+.oa-notification:has(.oa-notification-description, .oa-notification-action, .oa-notification-image) .oa-notification-body { margin-top: 8px; }
+.oa-notification-copy { min-width: 0; flex: 1; }
+.oa-notification-description { margin: 0; font-size: 13px; font-weight: 500; line-height: 20px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.oa-notification-image { flex-shrink: 0; width: 64px; height: 48px; border-radius: 6px; object-fit: cover; border: 1px solid var(--border); }
+.oa-notification-action { display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--primary); font-family: inherit; font-size: 12px; font-weight: 500; line-height: 20px; margin-top: 8px; padding: 0; min-height: 24px; cursor: pointer; }
+.oa-notification-action:hover { text-decoration: underline; }
+.oa-notification-close:focus-visible, .oa-notification-action:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+/* Demo/update chrome sits above the normal workbench header. Office has its
+   own explicit offsets in office.css and remains authoritative there. */
+body:has([data-desktop-banner]):not(:has(.oa-office-main)) [data-sonner-toaster] { --offset-top: 88px !important; }
+@media (max-width: 767px) {
+  [data-sonner-toaster] { --mobile-offset-top: 96px !important; }
 }

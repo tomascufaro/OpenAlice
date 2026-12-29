@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { ArrowRight, CheckCircle2, ChevronRight, CircleAlert, Database, LoaderCircle, MinusCircle } from 'lucide-react'
 import { api, type AppConfig } from '../api'
 import { SaveIndicator } from '../components/SaveIndicator'
 import { ConfigSection, SettingsScrollArea, inputClass } from '../components/form'
@@ -6,43 +7,18 @@ import { Toggle } from '../components/Toggle'
 import { useConfigPage } from '../hooks/useConfigPage'
 import { PageHeader } from '../components/PageHeader'
 import { CenteredLoading } from '../components/StateViews'
+import { Button } from '@/components/ui/button'
+import { useTradingConfig } from '../hooks/useTradingConfig'
+import { useDatafeedCatalog } from '../live/datafeed-catalog'
+import { useWorkspace } from '../tabs/store'
+import { UTADataSourceRow } from '../components/uta/UTADataSourceRow'
+import { displayNameForUTA } from '../lib/uta-account-filter'
+import type { UTAConfig } from '../api/types'
+import type { UnifiedDatafeedCatalogItem } from '../api/datafeed'
 
 type MarketDataConfig = Record<string, unknown>
 
 // ==================== Constants ====================
-
-// Chart vendors — live K-line / quote sources. These are the high-frequency,
-// can't-be-mediated data the Data Hub deliberately doesn't carry, so each is a
-// direct vendor you switch on. There is NO per-asset-class configuration: a
-// vendor that's on joins the searchBars candidate pool, and what it can serve
-// is discovered by searching (heuristic), never declared here. yfinance is the
-// always-on global default; the rest are user-opted regional vendors
-// (marketData.extraVendors). TWSE / Vietnam slot in here as new rows.
-interface ChartVendor {
-  id: string
-  name: string
-  desc: string
-  alwaysOn?: boolean
-}
-
-const CHART_VENDORS: ChartVendor[] = [
-  {
-    id: 'yfinance',
-    name: 'yfinance',
-    desc: 'Global default — charts & quotes for every market Yahoo lists (US, CN, HK, TW, VN, EU, JP, KR…). Free, no key.',
-    alwaysOn: true,
-  },
-  {
-    id: 'eastmoney',
-    name: 'Eastmoney 东方财富',
-    desc: 'CN A-shares — 中文搜索 (茅台 → 600519) and 前复权 K-lines yfinance can’t give. Public endpoints, no key. Served from China, so slower than yfinance for users abroad.',
-  },
-  {
-    id: 'twse',
-    name: 'TWSE + TPEx 臺灣證交所',
-    desc: 'Taiwan listed + OTC (上市/上櫃) — 中文/英文 search over the official company roster, plus official P/E·殖利率·股價淨值比 and company profiles yfinance lacks. No key. K-lines come from Yahoo (2330.TW / 6488.TWO).',
-  },
-]
 
 // Data-provider keys — LOW-frequency data (boards, economy, fundamentals). The
 // Data Hub already mediates all of this, so a key here is just a compatibility
@@ -101,15 +77,21 @@ function deriveSourceRows(
   ping: HubPing,
   keys: Record<string, string>,
   extraVendors: string[],
+  utas: UTAConfig[],
+  catalogSources: UnifiedDatafeedCatalogItem[],
 ): SourceRow[] {
   const hubLive = hubOn && ping !== 'down' // optimistic while checking
   const hub = { source: 'Hub', state: 'ok' as const }
-  const chartVendors = ['yfinance', ...extraVendors].join(' · ')
+  const utaCount = utas.filter((uta) => uta.enabled && uta.asVendor !== false).length
+  const activeScriptIds = catalogSources.filter((s) => s.origin !== 'uta' && s.active).map((s) => s.id)
+  const chartVendors = activeScriptIds.length > 0
+    ? [...activeScriptIds, ...(utaCount ? [`${utaCount} UTA${utaCount === 1 ? '' : 's'}`] : [])].join(', ')
+    : ['yfinance', ...extraVendors, ...(utaCount ? [`${utaCount} UTA${utaCount === 1 ? '' : 's'}`] : [])].join(', ')
 
   return [
     {
       name: 'Market boards',
-      detail: 'valuation · macro · futures · risk · rotation',
+      detail: 'Valuation, macro, futures, risk, rotation',
       ...(hubLive
         ? hub
         : keys.fmp || keys.fred
@@ -118,7 +100,7 @@ function deriveSourceRows(
     },
     {
       name: 'Economy series',
-      detail: 'FRED · EIA · BLS',
+      detail: 'FRED, EIA, BLS',
       ...(hubLive
         ? hub
         : keys.fred || keys.eia || keys.bls
@@ -127,7 +109,7 @@ function deriveSourceRows(
     },
     {
       name: 'Calendars',
-      detail: 'earnings · IPO · dividends',
+      detail: 'Earnings, IPOs, dividends',
       ...(hubLive
         ? hub
         : keys.fmp
@@ -146,7 +128,7 @@ function deriveSourceRows(
     },
     {
       name: 'Equity fundamentals',
-      detail: 'profile · financials · ratios · discovery',
+      detail: 'Profile, financials, ratios, discovery',
       ...(keys.fmp
         ? { source: 'FMP', state: 'ok' as const }
         : { source: 'Needs FMP key', state: 'off' as const, cta: true }),
@@ -157,6 +139,9 @@ function deriveSourceRows(
 // ==================== Page ====================
 
 export function MarketDataPage() {
+  const trading = useTradingConfig()
+  const datafeeds = useDatafeedCatalog()
+  const openOrFocus = useWorkspace((state) => state.openOrFocus)
   const { config, status, loadError, updateConfig, updateConfigImmediate, retry } = useConfigPage<MarketDataConfig>({
     section: 'marketData',
     extract: (full: AppConfig) => (full as Record<string, unknown>).marketData as MarketDataConfig,
@@ -165,6 +150,9 @@ export function MarketDataPage() {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [highlightFmp, setHighlightFmp] = useState(false)
   const [ping, setPing] = useState<HubPing>('checking')
+  const [savingSourceId, setSavingSourceId] = useState<string | null>(null)
+  const [savedSourceId, setSavedSourceId] = useState<string | null>(null)
+  const [sourceError, setSourceError] = useState<string | null>(null)
   const fmpRef = useRef<HTMLDivElement>(null)
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
@@ -207,12 +195,7 @@ export function MarketDataPage() {
 
   const providerKeys = (config.providerKeys ?? {}) as Record<string, string>
   const extraVendors = (config.extraVendors ?? []) as string[]
-  const sourceRows = deriveSourceRows(hub.enabled, ping, providerKeys, extraVendors)
-
-  const handleExtraVendorToggle = (id: string, on: boolean) => {
-    const next = on ? [...new Set([...extraVendors, id])] : extraVendors.filter((v) => v !== id)
-    updateConfigImmediate({ extraVendors: next })
-  }
+  const sourceRows = deriveSourceRows(hub.enabled, ping, providerKeys, extraVendors, trading.utas, datafeeds.sources)
 
   const handleKeyChange = (keyName: string, value: string) => {
     const all = (config.providerKeys ?? {}) as Record<string, string>
@@ -222,6 +205,21 @@ export function MarketDataPage() {
       if (v) cleaned[k] = v
     }
     updateConfig({ providerKeys: cleaned })
+  }
+
+  const updateUTASource = async (uta: UTAConfig, asVendor: boolean) => {
+    setSavingSourceId(uta.id)
+    setSavedSourceId(null)
+    setSourceError(null)
+    try {
+      await trading.saveUTA({ ...uta, asVendor })
+      setSavedSourceId(uta.id)
+      window.setTimeout(() => setSavedSourceId((current) => current === uta.id ? null : current), 1800)
+    } catch (error) {
+      setSourceError(error instanceof Error ? error.message : 'Could not update this UTA source.')
+    } finally {
+      setSavingSourceId(null)
+    }
   }
 
   const jumpToFmp = () => {
@@ -263,8 +261,22 @@ export function MarketDataPage() {
 
           <SourcesCard rows={sourceRows} onAddFmp={jumpToFmp} />
 
-          <ChartVendorsSection extraVendors={extraVendors} onToggle={handleExtraVendorToggle} />
-
+          <DatafeedsSummaryCard
+            sources={datafeeds.sources}
+            bindingCount={datafeeds.bindings.length}
+            onOpenCenter={() => openOrFocus({ kind: 'market-datafeeds', params: {} })}
+          />
+        </div>
+        <BrokerKlineSourcesSection
+          utas={trading.utas}
+          loading={trading.loading}
+          error={trading.error ?? sourceError}
+          savingId={savingSourceId}
+          savedId={savedSourceId}
+          onToggle={(uta, checked) => { void updateUTASource(uta, checked) }}
+          onManage={() => openOrFocus({ kind: 'settings', params: { category: 'trading' } })}
+        />
+        <div className={`mx-auto max-w-[880px] ${!enabled ? 'pointer-events-none opacity-40' : ''}`}>
           <AdvancedSection
             open={advancedOpen}
             onToggle={() => setAdvancedOpen((o) => !o)}
@@ -282,6 +294,40 @@ export function MarketDataPage() {
   )
 }
 
+function BrokerKlineSourcesSection({ utas, loading, error, savingId, savedId, onToggle, onManage }: {
+  utas: UTAConfig[]
+  loading: boolean
+  error: string | null
+  savingId: string | null
+  savedId: string | null
+  onToggle: (uta: UTAConfig, checked: boolean) => void
+  onManage: () => void
+}) {
+  return <section className="mx-auto mb-6 max-w-[880px]">
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      <h2 className="text-[13px] font-semibold text-foreground">Broker K-line sources</h2>
+      <Button type="button" variant="ghost" size="sm" onClick={onManage}>Manage UTAs in Broker</Button>
+    </div>
+    <p className="mb-2.5 max-w-[640px] text-[12px] leading-5 text-muted-foreground">
+      Choose which configured UTAs join default K-line and contract discovery. This is the same setting as “Use as data source” in each UTA’s Broker settings; explicit source selection remains available.
+    </p>
+    {loading ? <p role="status" className="text-xs text-muted-foreground">Loading broker sources…</p> : utas.length === 0 && !error ? (
+      <p className="rounded-lg border border-dashed border-border px-4 py-3 text-xs text-muted-foreground">No UTAs configured. Add one in Broker to use its K-line data.</p>
+    ) : <div className="space-y-2.5">
+      {utas.map((uta) => <UTADataSourceRow
+        key={uta.id}
+        name={displayNameForUTA(uta)}
+        description={`${uta.presetId} · ${uta.enabled ? 'Available when connected' : 'UTA disabled; enable it in Broker to serve data'}`}
+        checked={uta.asVendor !== false}
+        disabled={savingId !== null}
+        onChange={(checked) => onToggle(uta, checked)}
+        status={savingId === uta.id ? <SaveIndicator status="saving" /> : savedId === uta.id ? <SaveIndicator status="saved" /> : null}
+      />)}
+    </div>}
+    {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
+  </section>
+}
+
 // ==================== Data Hub card ====================
 
 function HubCard({
@@ -296,25 +342,25 @@ function HubCard({
   const host = hub.baseUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '')
 
   return (
-    <section className="mb-6 border border-border/60 rounded-xl bg-secondary/50 p-5">
+    <section className="mb-6 rounded-lg border border-border/70 bg-card p-4">
       <div className="flex items-center justify-between mb-1.5">
-        <h2 className="text-[14px] font-semibold">Data Hub</h2>
+        <h2 className="text-[14px] leading-[19px] font-semibold">Data Hub</h2>
         <Toggle ariaLabel="Data Hub" size="sm" checked={hub.enabled} onChange={onToggle} />
       </div>
       {hub.enabled ? (
         <div className="flex items-center gap-2 mb-1.5">
-          {ping === 'checking' && <span className="w-2 h-2 rounded-full bg-muted-foreground/40 animate-pulse shrink-0" />}
-          {ping === 'ok' && <span className="w-2 h-2 rounded-full bg-success shrink-0" />}
-          {ping === 'down' && <span className="w-2 h-2 rounded-full bg-destructive shrink-0" />}
+          {ping === 'checking' && <LoaderCircle aria-hidden className="size-3.5 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none" />}
+          {ping === 'ok' && <CheckCircle2 aria-hidden className="size-3.5 shrink-0 text-success" />}
+          {ping === 'down' && <CircleAlert aria-hidden className="size-3.5 shrink-0 text-destructive" />}
           <span className="text-[13px] text-foreground">
             {ping === 'checking' && 'Checking…'}
-            {ping === 'ok' && <>Connected · <span className="font-mono text-[12px]">{host}</span></>}
+            {ping === 'ok' && <>Connected <span className="ml-1 font-mono text-[12px] leading-[18px] text-muted-foreground">{host}</span></>}
             {ping === 'down' && 'Unreachable — using local sources'}
           </span>
         </div>
       ) : (
         <div className="flex items-center gap-2 mb-1.5">
-          <span className="w-2 h-2 rounded-full border border-muted-foreground/40 shrink-0" />
+          <MinusCircle aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="text-[13px] text-muted-foreground">Off — boards and series use your own keys and vendors.</span>
         </div>
       )}
@@ -331,13 +377,13 @@ function HubCard({
 function SourcesCard({ rows, onAddFmp }: { rows: SourceRow[]; onAddFmp: () => void }) {
   return (
     <section className="mb-6">
-      <h2 className="text-[13px] font-semibold text-muted-foreground uppercase tracking-wider mb-2">Data Sources</h2>
-      <div className="border border-border/60 rounded-xl bg-secondary/50 divide-y divide-border/40">
+      <h2 className="mb-2 text-[13px] leading-[18px] font-semibold text-foreground">Data sources</h2>
+      <div className="divide-y divide-border/40 overflow-hidden rounded-lg border border-border/70 bg-card">
         {rows.map((row) => (
           <div key={row.name} className="flex items-center gap-3 px-4 py-3">
-            <span
-              className={`w-2 h-2 rounded-full shrink-0 ${row.state === 'ok' ? 'bg-success' : 'border border-muted-foreground/50'}`}
-            />
+            {row.state === 'ok'
+              ? <CheckCircle2 aria-hidden className="size-3.5 shrink-0 text-success" />
+              : <MinusCircle aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />}
             <div className="flex-1 min-w-0">
               <span className="text-[13px] text-foreground font-medium">{row.name}</span>
               {row.detail && <span className="text-[12px] text-muted-foreground/60 ml-2">{row.detail}</span>}
@@ -346,12 +392,15 @@ function SourcesCard({ rows, onAddFmp }: { rows: SourceRow[]; onAddFmp: () => vo
               {row.source}
             </span>
             {row.cta && (
-              <button
+              <Button
+                type="button"
                 onClick={onAddFmp}
-                className="shrink-0 border border-primary/40 text-primary rounded-md px-2.5 py-1 text-[12px] font-medium cursor-pointer hover:bg-primary/10 transition-colors"
+                className="shrink-0 text-[12px]"
+                size="sm"
+                variant="outline"
               >
                 Add key
-              </button>
+              </Button>
             )}
           </div>
         ))}
@@ -360,43 +409,53 @@ function SourcesCard({ rows, onAddFmp }: { rows: SourceRow[]; onAddFmp: () => vo
   )
 }
 
-// ==================== Chart Vendors (live K-line sources) ====================
+// ==================== Unified K-Line Datafeeds Link Card ====================
 
-function ChartVendorsSection({
-  extraVendors,
-  onToggle,
+function DatafeedsSummaryCard({
+  sources,
+  bindingCount,
+  onOpenCenter,
 }: {
-  extraVendors: string[]
-  onToggle: (id: string, on: boolean) => void
+  sources: UnifiedDatafeedCatalogItem[]
+  bindingCount: number
+  onOpenCenter: () => void
 }) {
+  const officialActive = sources.filter((s) => s.origin === 'builtin' && s.active).length
+  const customActive = sources.filter((s) => s.origin === 'workspace' && s.active).length
+  const brokenCount = sources.filter((s) => s.enabled && s.health.status === 'broken').length
+
   return (
-    <section className="mb-6">
-      <h2 className="text-[13px] font-semibold text-muted-foreground uppercase tracking-wider mb-2">Chart Vendors</h2>
-      <p className="text-[12px] text-muted-foreground/70 mb-2.5 max-w-[640px]">
-        Live K-line &amp; quote sources — queried per symbol, never via the hub. Switch one on and it
-        joins the search pool; what it covers is found by searching, not configured here. yfinance is
-        the always-on global default.
-      </p>
-      <div className="space-y-2.5">
-        {CHART_VENDORS.map((v) => {
-          const on = v.alwaysOn || extraVendors.includes(v.id)
-          return (
-            <div key={v.id} className="border border-border/60 rounded-xl bg-secondary/50 px-4 py-3.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className={`w-2 h-2 rounded-full shrink-0 ${on ? 'bg-success' : 'border border-muted-foreground/50'}`} />
-                  <span className="text-[13px] font-semibold text-foreground truncate">{v.name}</span>
-                </div>
-                {v.alwaysOn ? (
-                  <span className="text-[11px] text-muted-foreground/60 uppercase tracking-wider shrink-0">always on</span>
-                ) : (
-                  <Toggle ariaLabel={v.name} size="sm" checked={on} onChange={(val) => onToggle(v.id, val)} />
-                )}
-              </div>
-              <p className="text-[12px] text-muted-foreground/70 mt-1.5 leading-relaxed">{v.desc}</p>
-            </div>
-          )
-        })}
+    <section className="mb-6 rounded-lg border border-border/70 bg-card p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <Database aria-hidden className="size-4 shrink-0 text-primary" />
+            <h2 className="text-[14px] leading-[19px] font-semibold text-foreground">K-line datafeeds</h2>
+          </div>
+          <p className="mt-1.5 max-w-[640px] text-[12px] leading-5 text-muted-foreground">
+            Official K-line scripts (yfinance, Eastmoney, TWSE, FMP), custom Workspace hot scrapers, fork/override controls, and bound assets are managed in the Market Datafeeds Center.
+          </p>
+          <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+            <span className="rounded-md bg-muted px-2 py-0.5 font-medium text-foreground/85">
+              {officialActive} official active
+            </span>
+            <span className="rounded-md bg-muted px-2 py-0.5 font-medium text-foreground/85">
+              {customActive} custom scrapers
+            </span>
+            <span className="rounded-md bg-muted px-2 py-0.5 font-medium text-foreground/85">
+              {bindingCount} bound assets
+            </span>
+            {brokenCount > 0 && (
+              <span className="rounded-md bg-destructive/15 px-2 py-0.5 font-medium text-destructive">
+                {brokenCount} broken
+              </span>
+            )}
+          </div>
+        </div>
+        <Button type="button" variant="outline" size="sm" onClick={onOpenCenter} className="shrink-0">
+          Open Datafeeds Center
+          <ArrowRight aria-hidden className="size-3.5" />
+        </Button>
       </div>
     </section>
   )
@@ -425,16 +484,20 @@ function AdvancedSection({
 }) {
   return (
     <section className="mb-8">
-      <button
+      <Button
+        type="button"
         onClick={onToggle}
-        className="flex items-center gap-1.5 text-[13px] font-semibold text-muted-foreground hover:text-foreground cursor-pointer transition-colors py-1"
+        className="px-1 text-[13px]"
+        variant="ghost"
+        size="sm"
+        aria-expanded={open}
       >
-        <span className={`inline-block transition-transform text-[10px] ${open ? 'rotate-90' : ''}`}>▶</span>
+        <ChevronRight aria-hidden className={`size-3.5 ${open ? 'rotate-90' : ''}`} />
         Advanced
-      </button>
+      </Button>
 
       {open && (
-        <div className="mt-2 border border-border/60 rounded-xl bg-secondary/30 px-5">
+        <div className="mt-2 rounded-lg border border-border/70 bg-card px-5">
           <KeyProvidersSection
             providerKeys={providerKeys}
             onKeyChange={onKeyChange}
@@ -451,7 +514,7 @@ function AdvancedSection({
               value={hub.baseUrl}
               onChange={(e) => onHubChange({ ...hub, baseUrl: e.target.value })}
               placeholder="https://traderhub.openalice.ai"
-              className="w-full max-w-[420px] px-2.5 py-1.5 bg-background text-foreground border border-border rounded-md text-[12px] font-mono outline-none focus:border-primary"
+              className={`${inputClass} max-w-[420px] font-mono text-[12px]`}
             />
           </ConfigSection>
         </div>
@@ -489,21 +552,26 @@ function TestButton({
   onClick: () => void
 }) {
   return (
-    <button
+    <Button
       type="button"
       onClick={onClick}
       disabled={disabled}
       aria-label={providerTestStatusLabel(providerName, status)}
-      className={`shrink-0 border rounded-md px-3 py-2 text-[13px] font-medium cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-default ${
+      variant="outline"
+      size="default"
+      className={`shrink-0 text-[13px] ${
         status === 'ok'
-          ? 'border-success text-success'
+          ? 'border-success/50 text-success'
           : status === 'error'
-            ? 'border-destructive text-destructive'
-            : 'border-border text-muted-foreground hover:bg-muted hover:text-foreground'
+            ? 'border-destructive/50 text-destructive'
+            : 'text-muted-foreground'
       }`}
     >
-      {status === 'testing' ? '...' : status === 'ok' ? 'OK' : status === 'error' ? 'Fail' : 'Test'}
-    </button>
+      {status === 'testing' && <LoaderCircle aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" />}
+      {status === 'ok' && <CheckCircle2 aria-hidden className="size-3.5" />}
+      {status === 'error' && <CircleAlert aria-hidden className="size-3.5" />}
+      {status === 'testing' ? 'Testing' : status === 'ok' ? 'Passed' : status === 'error' ? 'Failed' : 'Test'}
+    </Button>
   )
 }
 
@@ -554,7 +622,7 @@ function KeyProvidersSection({
         {KEY_GROUPS.map((group, gi) => (
           <div key={gi}>
             {group.label && (
-              <p className="text-[11px] text-muted-foreground/60 uppercase tracking-wider border-t border-border/40 pt-3 mb-3">
+              <p className="mb-3 border-t border-border/40 pt-3 text-[11px] font-medium text-muted-foreground">
                 {group.label}
               </p>
             )}

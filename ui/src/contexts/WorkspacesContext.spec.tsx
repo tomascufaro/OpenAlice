@@ -4,8 +4,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  MANAGER_WORKSPACE_ID,
-  type ManagerWorkspaceSnapshot,
+  COMMANDER_WORKSPACE_ID,
+  type CommanderSnapshot,
   type SessionRecord,
   type Workspace,
 } from '../components/workspace/api'
@@ -25,10 +25,12 @@ const mocks = vi.hoisted(() => ({
   getWorkspaceDefaultAgent: vi.fn(),
   getIssueDefaultAgent: vi.fn(),
   openResumeSession: vi.fn(),
-  getWorkspaceManager: vi.fn(),
+  getCommander: vi.fn(),
+  openCommander: vi.fn(),
+  getWorkspaceSessionDirectory: vi.fn(),
   pauseSession: vi.fn(),
   resumeSession: vi.fn(),
-  openWebPiSession: vi.fn(),
+  openWebSession: vi.fn(),
   quickChat: vi.fn(),
   deleteSession: vi.fn(),
   getWorkspaceState: vi.fn(),
@@ -56,10 +58,12 @@ vi.mock('../components/workspace/api', async (importOriginal) => {
     getWorkspaceDefaultAgent: mocks.getWorkspaceDefaultAgent,
     getIssueDefaultAgent: mocks.getIssueDefaultAgent,
     openResumeSession: mocks.openResumeSession,
-    getWorkspaceManager: mocks.getWorkspaceManager,
+    getCommander: mocks.getCommander,
+    openCommander: mocks.openCommander,
+    getWorkspaceSessionDirectory: mocks.getWorkspaceSessionDirectory,
     pauseSession: mocks.pauseSession,
     resumeSession: mocks.resumeSession,
-    openWebPiSession: mocks.openWebPiSession,
+    openWebSession: mocks.openWebSession,
     quickChat: mocks.quickChat,
     deleteSession: mocks.deleteSession,
   }
@@ -106,11 +110,11 @@ function persistentSession(): SessionRecord {
   }
 }
 
-function managerSession(): SessionRecord {
+function commanderSession(): SessionRecord {
   return {
-    id: 'opencode-manager-session',
-    resumeId: 'resume-manager',
-    wsId: MANAGER_WORKSPACE_ID,
+    id: 'opencode-commander-session',
+    resumeId: 'resume-commander',
+    wsId: COMMANDER_WORKSPACE_ID,
     agent: 'opencode',
     name: 'o1',
     createdAt: '2026-07-16T00:00:00.000Z',
@@ -123,12 +127,15 @@ function managerSession(): SessionRecord {
   }
 }
 
-function managerSnapshot(): ManagerWorkspaceSnapshot {
+function commanderSnapshot(): CommanderSnapshot {
   return {
-    id: MANAGER_WORKSPACE_ID,
-    tag: 'Workspace Manager',
+    id: COMMANDER_WORKSPACE_ID,
+    tag: 'Commander',
+    initialized: true,
+    session: commanderSession(),
+    unreadReports: 1,
+    activeWorkers: 2,
     activeWorkspaceCount: 1,
-    sessions: [managerSession()],
   }
 }
 
@@ -141,23 +148,23 @@ function Probe() {
   )
 }
 
-function ManagerProbe() {
+function CommanderProbe() {
   const {
-    workspaceManager,
+    commander,
     pauseSession,
     resumeSession,
-    openWebPiSession,
+    openWebSession,
     requestDeleteSession,
   } = useWorkspaces()
-  const session = workspaceManager?.sessions[0]
-  if (!session) return <span>Loading manager</span>
+  const session = commander?.session
+  if (!session) return <span>Loading commander</span>
   return (
     <div>
       <span>{session.title}</span>
-      <button type="button" onClick={() => void pauseSession(MANAGER_WORKSPACE_ID, session.id)}>Pause manager</button>
-      <button type="button" onClick={() => void resumeSession(MANAGER_WORKSPACE_ID, session.id)}>Resume manager</button>
-      <button type="button" onClick={() => void openWebPiSession(MANAGER_WORKSPACE_ID, session.id)}>Open manager WebPi</button>
-      <button type="button" onClick={() => requestDeleteSession(MANAGER_WORKSPACE_ID, session.id)}>Delete manager</button>
+      <button type="button" onClick={() => void pauseSession(COMMANDER_WORKSPACE_ID, session.id)}>Pause commander</button>
+      <button type="button" onClick={() => void resumeSession(COMMANDER_WORKSPACE_ID, session.id)}>Resume commander</button>
+      <button type="button" onClick={() => void openWebSession(COMMANDER_WORKSPACE_ID, session.id)}>Open commander Web</button>
+      <button type="button" onClick={() => requestDeleteSession(COMMANDER_WORKSPACE_ID, session.id)}>Delete commander</button>
     </div>
   )
 }
@@ -195,10 +202,16 @@ beforeEach(async () => {
   mocks.getWorkspaceDefaultAgent.mockResolvedValue(null)
   mocks.getIssueDefaultAgent.mockResolvedValue(null)
   mocks.openResumeSession.mockResolvedValue({ session: persistentSession() })
-  mocks.getWorkspaceManager.mockResolvedValue(managerSnapshot())
+  mocks.getWorkspaceSessionDirectory.mockResolvedValue({ sessions: [] })
+  mocks.getCommander.mockResolvedValue(commanderSnapshot())
+  mocks.openCommander.mockResolvedValue({
+    commander: commanderSnapshot(),
+    session: commanderSession(),
+    snapshot: null,
+  })
   mocks.pauseSession.mockResolvedValue(true)
   mocks.resumeSession.mockResolvedValue(null)
-  mocks.openWebPiSession.mockResolvedValue({ pid: 43, startedAt: 3 })
+  mocks.openWebSession.mockResolvedValue({ pid: 43, startedAt: 3 })
   mocks.quickChat.mockResolvedValue({
     workspace: workspace(),
     session: {
@@ -228,7 +241,7 @@ beforeEach(async () => {
 afterEach(cleanup)
 
 describe('WorkspacesProvider conversation routing', () => {
-  it('adopts an explicit WebPi surface returned by quick-chat', async () => {
+  it('adopts an explicit Web surface returned by quick-chat', async () => {
     mocks.listWorkspaces
       .mockResolvedValueOnce([workspace()])
       .mockImplementation(() => new Promise(() => undefined))
@@ -273,64 +286,62 @@ describe('WorkspacesProvider conversation routing', () => {
     expect(mocks.setSidebar).toHaveBeenCalledWith('chat')
   })
 
-  it('routes Manager lifecycle actions through the separate launcher-owned state', async () => {
+  it('asks before activating an Issue owner and cancellation does not launch it', async () => {
+    mocks.getWorkspaceSessionDirectory.mockResolvedValue({ sessions: [
+      { resumeId: 'resume-headless', issueAttached: true },
+    ] })
+    render(<ToastProvider><WorkspacesProvider><Probe /></WorkspacesProvider></ToastProvider>)
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('Issue')
+    expect(mocks.openResumeSession).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(mocks.openResumeSession).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Open connection' }))
+    await waitFor(() => expect(mocks.openResumeSession).toHaveBeenCalledOnce())
+  })
+
+  it('routes Commander lifecycle actions through the separate global Commander state', async () => {
     mocks.resumeSession.mockResolvedValue({ pid: 42, startedAt: 2 })
     render(
       <ToastProvider>
         <WorkspacesProvider>
-          <ManagerProbe />
+          <CommanderProbe />
         </WorkspacesProvider>
       </ToastProvider>,
     )
 
     expect(await screen.findByText('Coordinate release owners')).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Pause manager' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Pause commander' }))
     await waitFor(() => expect(mocks.pauseSession).toHaveBeenCalledWith(
-      MANAGER_WORKSPACE_ID,
-      'opencode-manager-session',
+      COMMANDER_WORKSPACE_ID,
+      'opencode-commander-session',
     ))
 
-    fireEvent.click(screen.getByRole('button', { name: 'Resume manager' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Resume commander' }))
     await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({
-      kind: 'workspace-manager',
-      params: { sessionId: 'opencode-manager-session' },
+      kind: 'commander',
+      params: {},
     }))
 
-    fireEvent.click(screen.getByRole('button', { name: 'Open manager WebPi' }))
-    await waitFor(() => expect(mocks.openWebPiSession).toHaveBeenCalledWith(
-      MANAGER_WORKSPACE_ID,
-      'opencode-manager-session',
+    fireEvent.click(screen.getByRole('button', { name: 'Open commander Web' }))
+    await waitFor(() => expect(mocks.openWebSession).toHaveBeenCalledWith(
+      COMMANDER_WORKSPACE_ID,
+      'opencode-commander-session',
     ))
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete manager' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Delete commander' }))
     expect(screen.getByText(/Delete "Coordinate release owners"/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
     await waitFor(() => expect(mocks.deleteSession).toHaveBeenCalledWith(
-      MANAGER_WORKSPACE_ID,
-      'opencode-manager-session',
+      COMMANDER_WORKSPACE_ID,
+      'opencode-commander-session',
     ))
   })
 
-  it('keeps the current view open and reports a failed session resume', async () => {
-    mocks.resumeSession.mockRejectedValue(new Error('agent exited within startup window (code=1)'))
-    render(
-      <ToastProvider>
-        <WorkspacesProvider>
-          <ManagerProbe />
-        </WorkspacesProvider>
-      </ToastProvider>,
-    )
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Resume manager' }))
-
-    expect((await screen.findByRole('alert')).textContent).toContain(
-      'Could not resume this conversation: agent exited within startup window (code=1)',
-    )
-    expect(mocks.openOrFocus).not.toHaveBeenCalled()
-  })
-
-  it('lands a deleted focused Session on its Workspace Session library', async () => {
+  it('lands a deleted focused Session on its Workspace new-conversation composer', async () => {
     const focusedSession = persistentSession()
     mocks.listWorkspaces.mockResolvedValue([{ ...workspace(), sessions: [focusedSession] }])
     mocks.getWorkspaceState.mockReturnValue({

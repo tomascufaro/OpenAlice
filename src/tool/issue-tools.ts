@@ -5,7 +5,7 @@
  * entity_upsert): the agent sees a schema WITHOUT any `wsId`, and the workspace
  * identity is closed over by the factory from the gateway URL (`/cli/:wsId` or
  * `/mcp/:wsId`). Registering each factory once makes it reachable via BOTH the
- * `alice-workspace issue …` CLI (the primary agent surface) AND MCP (one
+ * `alice issue …` CLI (the primary agent surface) AND MCP (one
  * adapter) for free — the gateway builds and dispatches both through the same
  * WorkspaceToolCenter.
  *
@@ -22,6 +22,7 @@
  */
 
 import { join } from 'node:path'
+import { awaitConversationTask, taskProjection } from './conversation.js'
 
 import { tool } from 'ai'
 import { z } from 'zod'
@@ -57,7 +58,7 @@ import {
   type IssueComment,
 } from '../workspaces/issues/comments.js'
 import { dispatchIssueCommentReply } from '../workspaces/issues/comment-delivery.js'
-import { projectDeskComment } from '../workspaces/issues/telegram-desk-project.js'
+import { deskProgressScope, projectDeskComment } from '../workspaces/issues/telegram-desk-project.js'
 import { issueMutation, issueMutationFingerprint } from '../workspaces/issues/change-tracker.js'
 import {
   NEW_THEN_RESUME_ASSIGNEE,
@@ -300,7 +301,7 @@ function summarizeIssueRows(
       ...(row.error ? { error: row.error } : {}),
     })),
     hint:
-      'Summary shows local issues plus active urgent/high/medium rows. Use `alice-workspace issue list --mode detailed` for the full board, then `alice-workspace issue show --id <id>` before acting.',
+      'Summary shows local issues plus active urgent/high/medium rows. Use `alice issue list --mode detailed` for the full board, then `alice issue show --id <id>` before acting.',
   }
 }
 
@@ -324,6 +325,9 @@ export const issueUpdateFactory: WorkspaceToolFactory = {
         'scheduled-run watchdog (`15m`/`30m`/`45m`/`60m`); omit or null means no limit. Other',
         'schedule timing (`when`) is preserved — edit it by writing the file directly',
         '(`.alice/issues/<id>.md`).',
+        'AI fields only seed new Sessions. For an exact @resumeId, edit ai.model / ai.reasoningEffort',
+        "in .alice/sessions/<resumeId>.json in the Session's Workspace for its next launch; preserve",
+        'other fields. Only its Agent runtime is fixed. Session Settings while idle also works.',
         '',
         'Marking an issue `done` or `canceled` is how a self-scheduled issue is',
         'turned off — there is no separate enabled flag.',
@@ -338,8 +342,8 @@ export const issueUpdateFactory: WorkspaceToolFactory = {
         agent: z.string().min(1).nullable().optional().describe('Runtime id for @new-each-run/@new-then-resume; null inherits the Workspace default.'),
         credential: z.string().min(1).nullable().optional().describe('OpenAlice vault slug for the fresh Session; null inherits Workspace/native auth.'),
         credentialSource: z.literal('native').nullable().optional().describe('Use the Agent runtime login explicitly; null inherits the Workspace headless preference.'),
-        model: z.string().min(1).nullable().optional().describe('Native one-run model id; null inherits the Workspace/runtime default.'),
-        effort: z.enum(MODEL_REASONING_EFFORTS).nullable().optional().describe('One-run reasoning effort; null inherits the Workspace/runtime default.'),
+        model: z.string().min(1).nullable().optional().describe('Model id for a fresh Session only; null inherits the Workspace/runtime default.'),
+        effort: z.enum(MODEL_REASONING_EFFORTS).nullable().optional().describe('Reasoning effort for a fresh Session only; null inherits the Workspace/runtime default.'),
         timeout: z.enum(ISSUE_TIMEOUTS).nullable().optional().describe('Optional scheduled-run watchdog; null removes the limit so the agent may run until it exits.'),
         what: z.string().min(1).optional().describe('Canonical markdown work definition; exact scheduled prompt.'),
         commentPrompt: z.string().nullable().optional().describe('Comment-reply Input Prompt template. Must include {comment}. Null restores the default wrapper.'),
@@ -433,7 +437,16 @@ export const issueCommentFactory: WorkspaceToolFactory = {
             ...(origin ? { authorResumeId: origin.resumeId } : {}),
             source: origin ?? { kind: 'workspace', workspaceId: ctx.workspaceId },
           })
-          await projectDeskComment(res.issue, res.comment).catch(() => undefined)
+          const run = ctx.callerRun
+          const scope = run ? deskProgressScope(run) : null
+          await projectDeskComment(res.issue, res.comment, undefined, {
+            workspaceId: ctx.workspaceId,
+            ...(scope?.workspaceId === ctx.workspaceId && scope.issueId === id
+              ? { progressScopeId: scope.scopeId, delivery: run?.communication?.delivery } : {}),
+            automated: scope ? run?.communication?.delivery?.source === 'automation' : false,
+            ...(run?.status === 'running' && scope?.workspaceId === ctx.workspaceId && scope.issueId === id
+              ? { phase: 'progress' as const } : {}),
+          }).catch(() => undefined)
           if (dispatched.status !== 'not_requested') {
             const updated = await updateIssueCommentDelivery(
               dir.dir,
@@ -496,7 +509,7 @@ export const issueCreateFactory: WorkspaceToolFactory = {
         'unscheduled board item defaults to `@unassigned`. An attributable',
         'resumable caller still owns the Issue as `@me`.',
         'A scheduled run is unattended: if its result is meant for the human,',
-        'What must explicitly tell it to use `alice-workspace inbox push`.',
+        'What must explicitly tell it to use `alice inbox push`.',
       ].join('\n'),
       inputSchema: z.object({
         title: z.string().min(1).describe('Short human title (required).'),
@@ -587,7 +600,7 @@ export const issueListFactory: WorkspaceToolFactory = {
       }),
       execute: async ({ mode, limit }) => {
         // GLOBAL board when the service-backed reader is wired (the
-        // `alice-workspace` surface). Reads EVERY workspace's issues.
+        // `alice` surface). Reads EVERY workspace's issues.
         if (ctx.board) {
           const snapshot = await ctx.board.snapshot()
           const { rows, invalid } = flattenBoardRows(snapshot)
@@ -693,13 +706,8 @@ export const issueShowFactory: WorkspaceToolFactory = {
                   workspaceId: entry.workspaceId,
                   workspaceLabel: entry.workspaceLabel,
                   ts: entry.ts,
-                  ...(entry.docs ? {
-                    docs: entry.docs.map((doc) => ({
-                      path: doc.path,
-                      ...(doc.revision ? { revision: doc.revision } : {}),
-                    })),
-                  } : {}),
-                  ...(entry.comments ? { comments: entry.comments } : {}),
+                  body: entry.body,
+                  fileRevisions: entry.fileRevisions,
                   ...(entry.origin ? { origin: entry.origin } : {}),
                 })),
                 provenance: detail.provenance,
@@ -739,6 +747,179 @@ async function readSelfIssue(
   return { ok: true, issue: parsed.issue, comments: comments.comments }
 }
 
+function normalizeIssueLookupId(raw: string): string {
+  const trimmed = raw.trim()
+  const stripped = trimmed.replace(/\.md$/i, '')
+  return stripped || trimmed
+}
+
+function workspaceMatchesFilter(ws: { id: string; tag: string }, filter: string): boolean {
+  return ws.id === filter || ws.tag.toLowerCase() === filter.toLowerCase()
+}
+
+/**
+ * When `issue_run` / `issue_retry` finds no valid board match, probe live
+ * workspace declarations so a broken frontmatter or legacy `.alice/issue.json`
+ * surfaces its real parse/validation error instead of a generic "Issue not found".
+ */
+async function probeInvalidIssue(
+  ctx: WorkspaceToolContext,
+  issueId: string,
+  wsFilter?: string,
+): Promise<{ code: 'invalid'; error: string } | null> {
+  try {
+    const targets = new Map<string, { id: string; tag: string; dir: string }>()
+    const addTarget = (meta: { id: string; tag: string; dir: string } | null | undefined) => {
+      if (!meta) return
+      if (wsFilter && !workspaceMatchesFilter(meta, wsFilter)) return
+      targets.set(meta.id, meta)
+    }
+
+    if (wsFilter) addTarget(ctx.resolveWorkspace?.(wsFilter))
+    addTarget(ctx.resolveWorkspace?.(ctx.workspaceId))
+
+    const fallbackInvalidWorkspaces: Array<{ wsId: string; wsTag: string; error: string }> = []
+    if (!wsFilter || targets.size === 0) {
+      const inventory = ctx.workspaceInventory
+        ? await Promise.resolve().then(() => ctx.workspaceInventory!()).catch(() => undefined)
+        : undefined
+      if (Array.isArray(inventory)) {
+        for (const ws of inventory) {
+          if (wsFilter && !workspaceMatchesFilter(ws, wsFilter)) continue
+          addTarget(ctx.resolveWorkspace?.(ws.id))
+        }
+      }
+      const snapshot = ctx.board
+        ? await Promise.resolve().then(() => ctx.board!.snapshot()).catch(() => undefined)
+        : undefined
+      if (snapshot && Array.isArray(snapshot.workspaces)) {
+        for (const ws of snapshot.workspaces) {
+          if (wsFilter && !workspaceMatchesFilter({ id: ws.wsId, tag: ws.tag }, wsFilter)) continue
+          const resolved = ctx.resolveWorkspace?.(ws.wsId)
+          if (resolved) {
+            addTarget(resolved)
+          } else if (ws.status === 'invalid' && ws.error) {
+            fallbackInvalidWorkspaces.push({ wsId: ws.wsId, wsTag: ws.tag, error: ws.error })
+          }
+        }
+      }
+    }
+
+    const needle = issueId.toLowerCase()
+    const fileHits: Array<{ wsId: string; wsTag: string; id: string; error: string }> = []
+    const dirErrors: Array<{ wsId: string; wsTag: string; error: string }> = []
+
+    for (const ws of targets.values()) {
+      const res = await readWorkspaceIssues(ws.dir)
+      if (!res.ok) {
+        if (res.reason === 'invalid') {
+          dirErrors.push({ wsId: ws.id, wsTag: ws.tag, error: res.error })
+        }
+        continue
+      }
+      const invalid = res.invalid.find((entry) => entry.id.toLowerCase() === needle)
+      if (invalid) {
+        fileHits.push({ wsId: ws.id, wsTag: ws.tag, id: invalid.id, error: invalid.error })
+      }
+    }
+
+    if (fileHits.length === 1) {
+      const hit = fileHits[0]!
+      return {
+        code: 'invalid',
+        error: `Issue "${hit.id}" in workspace ${hit.wsTag} (${hit.wsId}) is invalid: ${hit.error}`,
+      }
+    }
+    if (fileHits.length > 1) {
+      const detail = fileHits.map((hit) => `${hit.wsTag} (${hit.wsId}): ${hit.error}`).join('; ')
+      return {
+        code: 'invalid',
+        error: `Issue "${issueId}" is invalid in multiple workspaces: ${detail}`,
+      }
+    }
+
+    const allDirErrors = [...dirErrors, ...fallbackInvalidWorkspaces]
+    if (allDirErrors.length > 0) {
+      const preferred = allDirErrors.find((entry) => entry.wsId === ctx.workspaceId) ?? allDirErrors[0]!
+      return {
+        code: 'invalid',
+        error: `Issue declaration in workspace ${preferred.wsTag} (${preferred.wsId}) is invalid: ${preferred.error}`,
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/** Dispatch through the same service as the Issue page, never through ask. */
+function issueRunFactory(retry: boolean): WorkspaceToolFactory {
+  return {
+    name: retry ? 'issue_retry' : 'issue_run',
+    build(ctx) {
+      return tool({
+        description: retry
+          ? 'Retry the latest failed or interrupted Issue run using its current canonical What and owner. Preserves schedule cadence and records retry lineage.'
+          : 'Run a live scheduled Issue now using its canonical What and configured owner/runtime. Preserves schedule cadence; rejects overlapping runs.',
+        inputSchema: z.object({
+          id: z.string().min(1).describe('Issue id or title on the global board (a trailing .md suffix is stripped automatically).'),
+          wsId: z.string().min(1).optional().describe('Workspace id or tag (case-insensitive) to disambiguate matching Issues.'),
+          ...(retry ? { runId: z.string().min(1).describe('Exact latest failed or interrupted taskId to retry.') } : {}),
+          await: z.boolean().optional().default(false).describe('Wait for completion; otherwise return taskId immediately.'),
+        }),
+        execute: async (input) => {
+          if (!ctx.board || !ctx.issueRuns) return { ok: false, error: 'Issue execution is unavailable' }
+          if (input.await && !ctx.conversation) return { ok: false, error: 'Conversation wait is unavailable' }
+          try {
+            const normalizedId = normalizeIssueLookupId(input.id)
+            const wsFilter = input.wsId?.trim() || undefined
+            const allRefs = await ctx.board.resolveByName(normalizedId)
+            const refs = wsFilter
+              ? allRefs.filter((ref) => workspaceMatchesFilter({ id: ref.wsId, tag: ref.wsTag }, wsFilter))
+              : allRefs
+            if (refs.length > 1) {
+              return {
+                ok: false,
+                error: 'Issue name is ambiguous; specify --ws-id',
+                candidates: refs.map(({ wsId, wsTag, id, title }) => ({ wsId, wsTag, id, title })),
+              }
+            }
+            if (refs.length === 0) {
+              const invalid = await probeInvalidIssue(ctx, normalizedId, wsFilter)
+              if (invalid) return { ok: false, ...invalid }
+              if (wsFilter && allRefs.length > 0) {
+                const candidates = allRefs.map(({ wsId, wsTag, id, title }) => ({ wsId, wsTag, id, title }))
+                const locations = candidates.map((ref) => `${ref.wsTag} (${ref.wsId})`).join(', ')
+                return {
+                  ok: false,
+                  error: `Issue "${normalizedId}" was not found in workspace "${wsFilter}"; matched in: ${locations}`,
+                  candidates,
+                }
+              }
+              return { ok: false, error: 'Issue not found' }
+            }
+            const ref = refs[0]!
+            const result = await ctx.issueRuns.start(ref.wsId, ref.id, retry && typeof input.runId === 'string' ? input.runId : undefined)
+            const subject = { workspaceId: ref.wsId, issueId: ref.id }
+            if (input.await && ctx.conversation) {
+              const task = await awaitConversationTask(ctx.conversation, result.taskId)
+              if (!task) return { ok: false, ...result, error: 'Dispatched run is unavailable' }
+              return { ok: true, ...subject, ...taskProjection(task, 'summary'), awaited: task.status !== 'running' }
+            }
+            return { ok: true, ...subject, ...result, next: `alice conversation read --task-id ${result.taskId}` }
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err),
+              ...((err && typeof err === 'object' && 'code' in err) ? { code: err.code } : {}) }
+          }
+        },
+      })
+    },
+  }
+}
+
+export const issueRunNowFactory = issueRunFactory(false)
+export const issueRetryFactory = issueRunFactory(true)
+
 /** All issue tool factories, in registration order. */
 export const issueToolFactories: WorkspaceToolFactory[] = [
   issueUpdateFactory,
@@ -746,4 +927,6 @@ export const issueToolFactories: WorkspaceToolFactory[] = [
   issueCreateFactory,
   issueListFactory,
   issueShowFactory,
+  issueRunNowFactory,
+  issueRetryFactory,
 ]

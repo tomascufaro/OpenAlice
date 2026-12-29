@@ -7,7 +7,7 @@ import type { WorkspacesContextValue } from '../contexts/workspaces-context'
 import { i18n } from '../i18n'
 import type { AgentInfo, Workspace } from '../components/workspace/api'
 import { resetAgentRuntimesStore } from '../hooks/useAgentRuntimes'
-import { AutoPredictionLandingPage, AutoQuantLandingPage, ChatLandingPage } from './ChatLandingPage'
+import { AutoPredictionLandingPage, AutoQuantLandingPage, ChatLandingPage, HarnessLandingPage } from './ChatLandingPage'
 
 const mocks = vi.hoisted(() => ({
   useWorkspaces: vi.fn(),
@@ -28,6 +28,9 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../contexts/workspaces-context', () => ({
   useWorkspaces: () => mocks.useWorkspaces(),
+}))
+vi.mock('../hooks/useProjectWorkspaceSetup', () => ({
+  useProjectWorkspaceSetup: () => ({ setup: { pending: [], errors: {}, phase: 'complete' }, error: null, busy: false, retry: vi.fn() }),
 }))
 
 vi.mock('../tabs/store', () => ({
@@ -141,9 +144,9 @@ function context(
     defaultAgent: 'pi',
     issueDefaultAgent: null,
     listError: null,
-    workspaceManager: null,
-    workspaceManagerLoaded: true,
-    workspaceManagerError: null,
+    commander: null,
+    commanderLoaded: true,
+    commanderError: null,
     hasLoaded: true,
     templatesLoaded: true,
     templatesError: null,
@@ -157,8 +160,8 @@ function context(
     refreshTemplates: vi.fn(async () => undefined),
     refreshAutoQuantPreference: vi.fn(async () => undefined),
     refreshAutoPredictionPreference: vi.fn(async () => undefined),
-    refreshWorkspaceManager: vi.fn(async () => undefined),
-    quickStartWorkspaceManager: vi.fn(async () => { throw new Error('not used') }),
+    refreshCommander: vi.fn(async () => undefined),
+    openCommander: vi.fn(async () => { throw new Error('not used') }),
     spawn: vi.fn(async () => undefined),
     openHeadlessRun: vi.fn(async () => undefined),
     setDefaultAgent: vi.fn(async () => undefined),
@@ -171,7 +174,7 @@ function context(
     quickChat: mocks.quickChat,
     pauseSession: vi.fn(async () => undefined),
     resumeSession: vi.fn(async () => undefined),
-    openWebPiSession: vi.fn(async () => undefined),
+    openWebSession: vi.fn(async () => undefined),
     requestDeleteSession: vi.fn(),
     setSessionPresence: vi.fn(async () => undefined),
     setSessionDisplayName: vi.fn(async () => undefined),
@@ -183,19 +186,24 @@ function context(
 }
 
 async function findInferenceTrigger(model: string): Promise<HTMLButtonElement> {
-  const trigger = await screen.findByRole('button', { name: 'Model and reasoning' }) as HTMLButtonElement
+  const trigger = await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' }) as HTMLButtonElement
   await waitFor(() => {
     expect(trigger.textContent).toContain(model)
   })
   return trigger
 }
 
-function expectDefaultEffort(label: string): void {
-  expect(screen.getByRole('button', { name: 'Model and reasoning' }).textContent).toContain(label)
+async function expectDefaultEffort(label: string): Promise<void> {
+  const trigger = screen.getByRole('button', { name: 'AI Provider, Model and reasoning' })
+  trigger.focus()
+  fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+  const effort = await screen.findByRole('menuitem', { name: /Effort/ })
+  expect(effort.textContent).toContain(label)
+  fireEvent.keyDown(effort, { key: 'Escape' })
 }
 
 async function openInferenceSubmenu(label: 'Model' | 'Effort'): Promise<void> {
-  const trigger = await screen.findByRole('button', { name: 'Model and reasoning' })
+  const trigger = await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' })
   trigger.focus()
   fireEvent.keyDown(trigger, { key: 'ArrowDown' })
   fireEvent.click(await screen.findByRole('menuitem', { name: new RegExp(label) }))
@@ -277,13 +285,13 @@ beforeEach(async () => {
   mocks.rememberQuickChatLaunch.mockResolvedValue(undefined)
 })
 
-afterEach(cleanup)
+afterEach(() => { cleanup(); vi.unstubAllEnvs() })
 
 describe('ChatLandingPage polling stability', () => {
   it('does not inspect deprecated native config when a poll replaces the Workspace object with the same id', async () => {
     const view = render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    expect(await screen.findByRole('button', { name: 'AI access' })).toBeTruthy()
+    expect(await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' })).toBeTruthy()
     expect(mocks.detectWorkspaceCredential).not.toHaveBeenCalled()
 
     await act(async () => {
@@ -303,13 +311,20 @@ describe('ChatLandingPage compact-height layout', () => {
     const scrollArea = screen.getByTestId('harness-landing-scroll')
     const stack = screen.getByTestId('harness-landing-stack')
     const controls = screen.getByTestId('harness-landing-controls')
-    const composer = screen.getByPlaceholderText('Ask Alice…')
+    const composer = screen.getByPlaceholderText('Describe the task, question, or decision…')
+    const composerShell = screen.getByTestId('harness-composer-shell')
+    const contextTray = screen.getByTestId('harness-landing-context')
 
     expect(scrollArea.className).toContain('justify-start')
     expect(scrollArea.className).toContain('overflow-x-hidden')
     expect(scrollArea.className).toContain('overflow-y-auto')
     expect(stack.className).toContain('my-auto')
-    expect(composer.className).toContain('min-h-[72px]')
+    expect(composer.className).toContain('conversation-input')
+    expect(composer.className).toContain('field-sizing-content')
+    expect(composerShell.parentElement?.contains(contextTray)).toBe(true)
+    expect(composerShell.contains(contextTray)).toBe(false)
+    expect(composerShell.className).not.toContain('border')
+    expect(composerShell.contains(composer)).toBe(true)
     expect(controls.className).toContain('items-end')
     expect(controls.className).not.toContain('flex-col')
     expect(controls.lastElementChild?.className).toContain('shrink-0')
@@ -330,7 +345,7 @@ describe('ChatLandingPage compact-height layout', () => {
     expect(screen.getByTestId('harness-landing-scroll').className).toContain('justify-start')
     expect(screen.getByTestId('harness-landing-stack').className).toContain('my-auto')
     expect(screen.getByPlaceholderText('Describe the strategy, market, hypothesis, or iteration goal…').className)
-      .toContain('min-h-[72px]')
+      .toContain('conversation-input')
   })
 
   it('shares the compact-height contract with the Auto Prediction landing', () => {
@@ -348,7 +363,7 @@ describe('ChatLandingPage compact-height layout', () => {
     expect(screen.getByTestId('harness-landing-scroll').className).toContain('justify-start')
     expect(screen.getByTestId('harness-landing-stack').className).toContain('my-auto')
     expect(screen.getByPlaceholderText('Describe the market relationship, settlement question, or evidence gap…').className)
-      .toContain('min-h-[72px]')
+      .toContain('conversation-input')
   })
 
   it('prefills an Auto Prediction Quick Start without launching it', () => {
@@ -387,7 +402,7 @@ describe('ChatLandingPage Workspace inventory states', () => {
     render(<ChatLandingPage spec={{ params: {} }} />)
 
     expect(screen.getByRole('heading', { name: 'Workspace data is unavailable' })).toBeTruthy()
-    expect(screen.queryByPlaceholderText('Ask Alice…')).toBeNull()
+    expect(screen.queryByPlaceholderText('Describe the task, question, or decision…')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(failed.refresh).toHaveBeenCalledOnce()
   })
@@ -399,7 +414,7 @@ describe('ChatLandingPage Workspace inventory states', () => {
 
     expect(screen.getByRole('heading', { name: 'Initialize Ask Alice' })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Initialize Ask Alice' })).toBeTruthy()
-    expect(screen.queryByPlaceholderText('Ask Alice…')).toBeNull()
+    expect(screen.queryByPlaceholderText('Describe the task, question, or decision…')).toBeNull()
     expect(screen.queryByText('Pinned Harness version')).toBeNull()
   })
 
@@ -412,7 +427,7 @@ describe('ChatLandingPage Workspace inventory states', () => {
     render(<ChatLandingPage spec={{ params: {} }} />)
 
     expect(screen.getByText('Live refresh failed. Showing the last known Workspace data.')).toBeTruthy()
-    expect(screen.getByPlaceholderText('Ask Alice…')).toBeTruthy()
+    expect(screen.getByPlaceholderText('Describe the task, question, or decision…')).toBeTruthy()
   })
 })
 
@@ -426,51 +441,127 @@ describe('ChatLandingPage adapter inventory', () => {
     expect(screen.getByRole('menuitem', { name: /opencode/ })).toBeTruthy()
   })
 
-  it('separates Session context from the AI inference controls', async () => {
-    render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
+  it('keeps Session context and AI inference in distinct groups on one surface', async () => {
+    render(<ChatLandingPage spec={{ params: {} }} />)
 
     const contextRow = screen.getByTestId('harness-landing-context')
     const inferenceRow = screen.getByTestId('harness-landing-controls')
-    expect(contextRow.contains(await screen.findByRole('button', { name: 'Choose Chat workspace' }))).toBe(true)
+    expect(screen.queryByRole('button', { name: /Start in:/ })).toBeNull()
     expect(contextRow.contains(screen.getByRole('button', { name: 'Select agent' }))).toBe(true)
-    expect(inferenceRow.contains(await screen.findByRole('button', { name: 'AI access' }))).toBe(true)
-    expect(inferenceRow.contains(screen.getByRole('button', { name: 'Model and reasoning' }))).toBe(true)
-    expect(inferenceRow.querySelectorAll('button').length).toBe(4)
+    expect(inferenceRow.contains(await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' }))).toBe(true)
+    expect(inferenceRow.contains(screen.getByRole('button', { name: 'AI Provider, Model and reasoning' }))).toBe(true)
+    expect(inferenceRow.querySelectorAll('button').length).toBe(2)
+    expect(screen.queryByRole('button', { name: 'Attach' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: 'AI model' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: 'Reasoning effort' })).toBeNull()
   })
+
+  it('uses the sidebar workspace target without another workspace picker', async () => {
+    const target = { ...chatWorkspace(), id: 'chat-2', tag: 'research-desk', displayName: 'Research Desk' }
+    workspaces = [chatWorkspace(), target]
+    render(<ChatLandingPage spec={{ params: { targetWsId: target.id } }} />)
+    expect(screen.queryByRole('button', { name: /Start in:/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Clear.*target/ })).toBeNull()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello' } })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send' }).hasAttribute('disabled')).toBe(false))
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(mocks.quickChat).toHaveBeenCalled())
+    expect(mocks.quickChat.mock.calls[0]?.[3]).toBe(target.id)
+  })
 })
 
-describe('ChatLandingPage suggestion strip', () => {
-  it('separates the label from the staggered prompt actions and fills the composer', () => {
+describe('ChatLandingPage workflow starters', () => {
+  it('keeps starter rows flat, rotates the workflow set, and fills the composer', () => {
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
     const strip = screen.getByTestId('harness-landing-suggestions')
-    expect(strip.textContent).toContain('Try asking')
-    const suggestions = strip.querySelectorAll<HTMLButtonElement>('button.oa-suggestion-enter')
+    expect(strip.textContent).toContain('Suggested workflows')
+    const starterGroup = strip.querySelector<HTMLElement>('[role="group"]')!
+    const suggestions = starterGroup.querySelectorAll<HTMLButtonElement>('button')
     expect(suggestions).toHaveLength(3)
-    expect(suggestions[0]?.className).toContain('oa-suggestion-enter')
-    expect(suggestions[1]?.style.animationDelay).toBe('55ms')
+    expect(suggestions[0]?.className).not.toContain('oa-suggestion-enter')
+    expect(suggestions[0]?.className).toContain('border-b')
     expect(suggestions[0]?.textContent).toContain("Read today's cross-asset signals")
 
-    fireEvent.click(suggestions[0]!)
-    expect((screen.getByPlaceholderText('Ask Alice…') as HTMLTextAreaElement).value)
-      .toContain("Read today's macro backdrop")
-
-    fireEvent.click(screen.getByRole('button', { name: 'More ideas' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Show more workflows' }))
     expect(strip.textContent).toContain('Find what actually needs follow-up')
     expect(strip.textContent).toContain('Turn research into a scheduled Issue')
     expect(strip.textContent).toContain('Delegate a reproducible study')
     expect(strip.textContent).not.toContain("Read today's cross-asset signals")
+
+    fireEvent.click(screen.getByRole('button', { name: 'Find what actually needs follow-up' }))
+    expect((screen.getByPlaceholderText('Describe the task, question, or decision…') as HTMLTextAreaElement).value)
+      .toContain("Read this Workspace's files")
+    expect(strip.dataset.state).toBe('hidden')
+    expect(strip.getAttribute('aria-hidden')).toBe('true')
+
+    fireEvent.change(screen.getByPlaceholderText('Describe the task, question, or decision…'), { target: { value: '' } })
+    expect(strip.dataset.state).toBe('visible')
+    expect(strip.getAttribute('aria-hidden')).toBe('false')
+
+    const firstSetButton = screen.getByRole('button', { name: 'Show more workflows' })
+    fireEvent.click(firstSetButton)
+    const refreshedStarter = screen.getByRole('button', { name: "Read today's cross-asset signals" })
+    fireEvent.click(refreshedStarter)
+    expect((screen.getByPlaceholderText('Describe the task, question, or decision…') as HTMLTextAreaElement).value)
+      .toContain("Read today's macro backdrop")
   })
 })
 
 describe('ChatLandingPage keyboard submission', () => {
+  it('defaults the demo to GUI and sends a selected starter through quick chat', async () => {
+    vi.stubEnv('VITE_DEMO_MODE', 'true')
+    mocks.useWorkspaces.mockImplementation(() => ({
+      ...context([chatWorkspace()]),
+      agents: [{ ...piAgent, capabilities: { ...piAgent.capabilities, web: { wire: 'pi-rpc', freshSession: true } } }],
+    }))
+    render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
+    await screen.findByRole('button', { name: 'UI mode: GUI' })
+    fireEvent.click(screen.getByRole('button', { name: "Read today's cross-asset signals" }))
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(mocks.quickChat).toHaveBeenCalled())
+    expect(mocks.quickChat.mock.calls[0]?.[8]).toBe('webpi')
+    expect(mocks.quickChat.mock.calls[0]?.join(' ')).toContain("Read today's macro backdrop")
+  })
+
+  it('shows the submitted message during startup and restores the draft after failure', async () => {
+    let reject!: (error: Error) => void
+    mocks.quickChat.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+    render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
+    await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' })
+    const composer = screen.getByPlaceholderText('Describe the task, question, or decision…') as HTMLTextAreaElement
+    fireEvent.change(composer, { target: { value: 'Keep this draft' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await screen.findByText('Starting session…')
+    expect(screen.getByText('Keep this draft')).toBeTruthy()
+    expect(composer.value).toBe('')
+    expect(composer.disabled).toBe(true)
+    await act(async () => reject(new Error('launch failed')))
+    expect(composer.value).toBe('Keep this draft')
+    expect(screen.queryByText('Starting session…')).toBeNull()
+  })
+
+  it('offers GUI for a capable runtime and passes the selected surface', async () => {
+    mocks.useWorkspaces.mockImplementation(() => ({
+      ...context([chatWorkspace()]),
+      agents: [{ ...piAgent, capabilities: { ...piAgent.capabilities, web: { wire: 'pi-rpc', freshSession: true } } }],
+    }))
+    render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
+    await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' })
+    fireEvent.click(screen.getByRole('button', { name: 'UI mode: TUI' }))
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: 'GUI' }))
+    const composer = screen.getByPlaceholderText('Describe the task, question, or decision…')
+    fireEvent.change(composer, { target: { value: 'GUI hello' } })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    await waitFor(() => expect(mocks.quickChat).toHaveBeenCalled())
+    expect(mocks.quickChat.mock.calls[0]?.[8]).toBe('webpi')
+  })
+
   it('does not submit when Enter confirms an IME composition candidate', async () => {
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    await screen.findByRole('button', { name: 'Model and reasoning' })
-    const composer = screen.getByPlaceholderText('Ask Alice…')
+    await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' })
+    const composer = screen.getByPlaceholderText('Describe the task, question, or decision…')
     fireEvent.change(composer, { target: { value: '你好' } })
 
     fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter', isComposing: true })
@@ -486,6 +577,7 @@ describe('ChatLandingPage keyboard submission', () => {
       undefined,
       undefined,
       'native',
+      'terminal',
     ))
   })
 
@@ -553,7 +645,7 @@ describe('ChatLandingPage keyboard submission', () => {
 
     expect((await screen.findByRole('button', { name: 'Select agent' })).textContent).toContain('Pi')
     expect(screen.queryByText('Model, reasoning, and context are managed by Pi')).toBeNull()
-    fireEvent.change(screen.getByPlaceholderText('Ask Alice…'), { target: { value: 'hello' } })
+    fireEvent.change(screen.getByPlaceholderText('Describe the task, question, or decision…'), { target: { value: 'hello' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
 
     await waitFor(() => expect(mocks.quickChat).toHaveBeenCalledWith(
@@ -565,6 +657,7 @@ describe('ChatLandingPage keyboard submission', () => {
       undefined,
       undefined,
       'native',
+      'terminal',
     ))
     expect(mocks.probeAgentRuntimeReadiness).not.toHaveBeenCalled()
     expect(screen.queryByText('The runtime reported an error: 429: balance exhausted')).toBeNull()
@@ -612,16 +705,17 @@ describe('ChatLandingPage keyboard submission', () => {
 
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    expect((await screen.findByRole('button', { name: 'Model and reasoning' })).textContent)
-      .toContain('Model managed by runtime')
-    fireEvent.click(screen.getByRole('button', { name: 'AI access' }))
+    expect((await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' })).textContent)
+      .toContain('Default model')
+    fireEvent.click(screen.getByRole('button', { name: 'AI Provider, Model and reasoning' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^AI Provider/ }))
     fireEvent.click(screen.getByRole('menuitem', { name: /deepseek-1/ }))
-    expect(await findInferenceTrigger('deepseek-v4-flash')).toBeTruthy()
+    expect(await findInferenceTrigger('DeepSeek V4 Flash')).toBeTruthy()
     expect(screen.queryByText('New Session only')).toBeNull()
     expect(screen.queryByText(/instead of Workspace/)).toBeNull()
     expect(screen.queryByText('Workspace settings stay unchanged')).toBeNull()
 
-    fireEvent.change(screen.getByPlaceholderText('Ask Alice…'), { target: { value: 'Use DeepSeek.' } })
+    fireEvent.change(screen.getByPlaceholderText('Describe the task, question, or decision…'), { target: { value: 'Use DeepSeek.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
 
     await waitFor(() => expect(mocks.quickChat).toHaveBeenCalledWith(
@@ -633,6 +727,7 @@ describe('ChatLandingPage keyboard submission', () => {
       undefined,
       undefined,
       undefined,
+      'terminal',
     ))
   })
 
@@ -641,7 +736,7 @@ describe('ChatLandingPage keyboard submission', () => {
 
     await openInferenceSubmenu('Model')
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Custom model…' }))
-    const customModel = await screen.findByRole('textbox', { name: 'Model ID' })
+    const customModel = await screen.findByRole('combobox', { name: 'Model ID' })
     fireEvent.change(customModel, { target: { value: 'gemini-3.1-pro-preview' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
@@ -649,7 +744,7 @@ describe('ChatLandingPage keyboard submission', () => {
     fireEvent.click(await screen.findByRole('menuitemradio', { name: 'high reasoning' }))
 
     expect(mocks.rememberQuickChatLaunch).not.toHaveBeenCalled()
-    fireEvent.change(screen.getByPlaceholderText('Ask Alice…'), { target: { value: 'Go deeper.' } })
+    fireEvent.change(screen.getByPlaceholderText('Describe the task, question, or decision…'), { target: { value: 'Go deeper.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
 
     await waitFor(() => expect(mocks.quickChat).toHaveBeenCalledWith(
@@ -661,6 +756,7 @@ describe('ChatLandingPage keyboard submission', () => {
       'gemini-3.1-pro-preview',
       'high',
       'native',
+      'terminal',
     ))
   })
 })
@@ -698,13 +794,14 @@ describe('ChatLandingPage AI source disclosure', () => {
 
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'AI access' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: /Managed by Pi/ }))
+    fireEvent.click(await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^AI Provider/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Pi account/ }))
     expect(mocks.rememberQuickChatLaunch).not.toHaveBeenCalled()
-    expect(screen.getByRole('button', { name: 'Model and reasoning' }).textContent)
-      .toContain('Model managed by runtime')
+    expect(screen.getByRole('button', { name: 'AI Provider, Model and reasoning' }).textContent)
+      .toContain('Default model')
 
-    fireEvent.change(screen.getByPlaceholderText('Ask Alice…'), { target: { value: 'Use my account.' } })
+    fireEvent.change(screen.getByPlaceholderText('Describe the task, question, or decision…'), { target: { value: 'Use my account.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     await waitFor(() => expect(mocks.quickChat).toHaveBeenCalledWith(
       'Use my account.',
@@ -715,6 +812,7 @@ describe('ChatLandingPage AI source disclosure', () => {
       undefined,
       undefined,
       'native',
+      'terminal',
     ))
   })
 
@@ -757,13 +855,12 @@ describe('ChatLandingPage AI source disclosure', () => {
 
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    expect((await screen.findByRole('button', { name: 'AI access' })).textContent).toContain('DeepSeek')
+    expect((await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' })).getAttribute('title')).toContain('DeepSeek')
     await waitFor(() => {
-      const summary = screen.getByRole('button', { name: 'Model and reasoning' }).textContent
-      expect(summary).toContain('deepseek-v4-flash')
-      expect(summary).toContain('high reasoning')
+      const summary = screen.getByRole('button', { name: 'AI Provider, Model and reasoning' }).textContent
+      expect(summary).toContain('DeepSeek V4 Flash')
     })
-    fireEvent.change(screen.getByPlaceholderText('Ask Alice…'), { target: { value: 'Continue.' } })
+    fireEvent.change(screen.getByPlaceholderText('Describe the task, question, or decision…'), { target: { value: 'Continue.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
 
     await waitFor(() => expect(mocks.quickChat).toHaveBeenCalledWith(
@@ -775,6 +872,7 @@ describe('ChatLandingPage AI source disclosure', () => {
       'deepseek-v4-flash',
       'high',
       undefined,
+      'terminal',
     ))
   })
 
@@ -836,8 +934,9 @@ describe('ChatLandingPage AI source disclosure', () => {
 
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    expect((await findInferenceTrigger('gpt-5.6-sol')).textContent).toContain('Effort not specified')
-    fireEvent.change(screen.getByPlaceholderText('Ask Alice…'), { target: { value: 'Use model defaults.' } })
+    await findInferenceTrigger('GPT 5.6 Sol')
+    await expectDefaultEffort('Default effort')
+    fireEvent.change(screen.getByPlaceholderText('Describe the task, question, or decision…'), { target: { value: 'Use model defaults.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
 
     await waitFor(() => expect(mocks.quickChat).toHaveBeenCalledWith(
@@ -849,6 +948,7 @@ describe('ChatLandingPage AI source disclosure', () => {
       'gpt-5.6-sol',
       undefined,
       'native',
+      'terminal',
     ))
   })
 
@@ -862,7 +962,7 @@ describe('ChatLandingPage AI source disclosure', () => {
     })]
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    expect(await findInferenceTrigger('gemini-3.1-flash-lite')).toBeTruthy()
+    expect(await findInferenceTrigger('Gemini 3.1 Flash Lite')).toBeTruthy()
     expect(screen.queryByText('Saved in this workspace')).toBeNull()
     expect(screen.queryByText(/Sending will configure this workspace/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Adjust workspace AI' })).toBeNull()
@@ -872,13 +972,14 @@ describe('ChatLandingPage AI source disclosure', () => {
   it('shows an explicitly selected vault credential without native-config injection copy', async () => {
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'AI access' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^AI Provider/ }))
     fireEvent.click(screen.getByRole('menuitem', { name: /google-1/ }))
     expect(screen.queryByText('New Session only')).toBeNull()
     expect(screen.queryByText('Workspace settings stay unchanged')).toBeNull()
-    expect(await findInferenceTrigger('gemini-3.1-flash-lite')).toBeTruthy()
+    expect(await findInferenceTrigger('Gemini 3.1 Flash Lite')).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Configure workspace AI' })).toBeNull()
-    expectDefaultEffort('Effort not specified')
+    await expectDefaultEffort('Default effort')
   })
 
   it('keeps effort unspecified when a required reasoning model exposes no effort tiers', async () => {
@@ -900,8 +1001,8 @@ describe('ChatLandingPage AI source disclosure', () => {
 
     render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    await findInferenceTrigger('kimi-k2.7-code')
-    expectDefaultEffort('Effort not specified')
+    await findInferenceTrigger('Kimi K2.7 Code')
+    await expectDefaultEffort('Default effort')
   })
 
   it('keeps an in-progress provider choice when polling replaces equivalent Workspace settings', async () => {
@@ -930,10 +1031,11 @@ describe('ChatLandingPage AI source disclosure', () => {
     })]
     const view = render(<ChatLandingPage spec={{ params: { targetWsId: 'chat-1' } }} />)
 
-    expect(await findInferenceTrigger('gemini-3.1-flash-lite')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'AI access' }))
+    expect(await findInferenceTrigger('Gemini 3.1 Flash Lite')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'AI Provider, Model and reasoning' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^AI Provider/ }))
     fireEvent.click(screen.getByRole('menuitem', { name: /deepseek-1/ }))
-    expect(await findInferenceTrigger('deepseek-v3.2')).toBeTruthy()
+    expect(await findInferenceTrigger('DeepSeek V3.2')).toBeTruthy()
 
     workspaces = structuredClone(workspaces)
     await act(async () => {
@@ -941,7 +1043,26 @@ describe('ChatLandingPage AI source disclosure', () => {
     })
 
     expect(mocks.detectWorkspaceCredential).not.toHaveBeenCalled()
-    expect(await findInferenceTrigger('deepseek-v3.2')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Model and reasoning' }).textContent).not.toContain('gemini-3.1-pro-preview')
+    expect(await findInferenceTrigger('DeepSeek V3.2')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'AI Provider, Model and reasoning' }).textContent).not.toContain('gemini-3.1-pro-preview')
+  })
+})
+
+
+describe('Workspace embedded composer', () => {
+  it('submits into the explicit Quant Workspace even when another is the default', async () => {
+    const target: Workspace = { ...chatWorkspace(), id: 'quant-target', template: 'auto-quant-v2' }
+    const other: Workspace = { ...target, id: 'quant-default' }
+    workspaces = [target, other]
+    mocks.useWorkspaces.mockImplementation(() => context(workspaces, other.id))
+    render(<HarnessLandingPage mode="auto-quant" spec={{ params: { targetWsId: target.id } }} showHeader={false} />)
+    await screen.findByRole('button', { name: 'AI Provider, Model and reasoning' })
+    const input = screen.getByPlaceholderText('Describe the strategy, market, hypothesis, or iteration goal…')
+    fireEvent.change(input, { target: { value: 'Inspect existing research' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+    await waitFor(() => expect(mocks.quickChat).toHaveBeenCalledWith(
+      'Inspect existing research', 'pi', undefined, target.id, 'auto-quant-v2', undefined, undefined, undefined,
+      'terminal',
+    ))
   })
 })

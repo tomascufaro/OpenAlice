@@ -12,6 +12,48 @@ import {
   MAX_INBOUND_OWNER_MESSAGES,
 } from './delivery-manager.js'
 import { createConnectorIOEvent, type ConnectorIOEvent, type ConnectorIORecorder } from './io-events.js'
+import type { ConnectorWorkKind, ConnectorWorkQueueStore } from './work-queue.js'
+
+class MemoryWorkQueue implements ConnectorWorkQueueStore {
+  private entries: Array<{ id: string; kind: ConnectorWorkKind; payload: unknown; claimId?: string }> = []
+  async enqueue<T>(kind: ConnectorWorkKind, id: string, payload: T): Promise<void> {
+    const limit = kind === 'inbound' ? 100 : 20
+    if (this.entries.filter((entry) => entry.kind === kind).length >= limit) throw new Error(`Connector ${kind} queue is full. Try again.`)
+    this.entries.push({ id, kind, payload })
+  }
+  async claim<T>(kind: ConnectorWorkKind, limit: number) {
+    const claimId = `claim-${kind}`
+    const selected = this.entries.filter((entry) => entry.kind === kind && !entry.claimId).slice(0, limit)
+    selected.forEach((entry) => { entry.claimId = claimId })
+    return { claimId, items: selected.map((entry) => ({ id: entry.id, payload: entry.payload as T })) }
+  }
+  async ack(claimId: string, itemIds: readonly string[]): Promise<void> {
+    this.entries = this.entries.filter((entry) => entry.claimId !== claimId || !itemIds.includes(entry.id))
+  }
+  async release(claimId: string, itemIds: readonly string[]): Promise<void> {
+    this.entries.forEach((entry) => {
+      if (entry.claimId === claimId && itemIds.includes(entry.id)) delete entry.claimId
+    })
+  }
+}
+
+async function drainInbound(manager: DeliveryManager) {
+  const claim = await manager.claimInbound()
+  await manager.ackInbound(claim.claimId, claim.items.map((item) => item.id))
+  return claim.items.map((item) => item.payload)
+}
+
+async function drainActions(manager: DeliveryManager) {
+  const claim = await manager.claimActions()
+  await manager.ackActions(claim.claimId, claim.items.map((item) => item.id))
+  return claim.items.map((item) => item.payload)
+}
+
+async function drainUtaActions(manager: DeliveryManager) {
+  const claim = await manager.claimUtaActions()
+  await manager.ackActions(claim.claimId, claim.items.map((item) => item.id))
+  return claim.items.map((item) => item.payload)
+}
 
 class MemoryRecorder implements ConnectorIORecorder {
   readonly events: ConnectorIOEvent[] = []
@@ -37,7 +79,7 @@ class FakeThirdPartyAdapter implements ConnectorAdapter {
     this.delivered.push(notification)
   }
 
-  async sendOwnerText(): Promise<void> {}
+  async sendOwnerText(_text: string): Promise<void> {}
 
   health(): ConnectorAdapterHealth {
     return { id: this.id, enabled: true, status: this.status }
@@ -62,6 +104,7 @@ describe('DeliveryManager connector registry', () => {
       registry,
       config: { version: 1, adapters: { 'carrier-pigeon': { enabled: true, settings: {} } } },
       updateAdapterSettings: vi.fn(),
+      workQueue: new MemoryWorkQueue(),
     })
 
     await manager.start()
@@ -75,20 +118,22 @@ describe('DeliveryManager connector registry', () => {
 
     expect(adapter.delivered).toHaveLength(1)
     expect(manager.health()).toMatchObject({ status: 'healthy' })
-    manager.acceptInbound({ connectorId: 'carrier-pigeon', userId: '1', text: 'hello' })
-    expect(manager.drainInbound()).toEqual([
+    await manager.acceptInbound({ connectorId: 'carrier-pigeon', userId: '1', text: 'hello' })
+    expect(await drainInbound(manager)).toEqual([
       { connectorId: 'carrier-pigeon', userId: '1', text: 'hello' },
     ])
-    expect(manager.drainInbound()).toEqual([])
-    manager.acceptInbound({ connectorId: 'carrier-pigeon', userId: '1', text: '' })
-    expect(manager.drainInbound()).toEqual([])
-    for (let i = 0; i < MAX_INBOUND_OWNER_MESSAGES + 1; i += 1) {
-      manager.acceptInbound({ connectorId: 'carrier-pigeon', userId: '1', text: `m${i}` })
+    expect(await drainInbound(manager)).toEqual([])
+    await manager.acceptInbound({ connectorId: 'carrier-pigeon', userId: '1', text: '' })
+    expect(await drainInbound(manager)).toEqual([])
+    for (let i = 0; i < MAX_INBOUND_OWNER_MESSAGES; i += 1) {
+      await manager.acceptInbound({ connectorId: 'carrier-pigeon', userId: '1', text: `m${i}` })
     }
-    const kept = manager.drainInbound(MAX_INBOUND_OWNER_MESSAGES)
+    await expect(manager.acceptInbound({ connectorId: 'carrier-pigeon', userId: '1', text: 'overflow' }))
+      .rejects.toThrow('queue is full')
+    const kept = await drainInbound(manager)
     expect(kept).toHaveLength(MAX_INBOUND_OWNER_MESSAGES)
-    expect(kept[0]?.text).toBe('m1')
-    expect(kept.at(-1)?.text).toBe(`m${MAX_INBOUND_OWNER_MESSAGES}`)
+    expect(kept[0]?.text).toBe('m0')
+    expect(kept.at(-1)?.text).toBe(`m${MAX_INBOUND_OWNER_MESSAGES - 1}`)
     await manager.stop()
   })
 
@@ -121,6 +166,61 @@ describe('DeliveryManager connector registry', () => {
     expect(created).toHaveLength(2)
     expect(created[0]?.health().status).toBe('stopped')
     expect(health.status).toBe('healthy')
+    await manager.stop()
+  })
+
+  it('reconciles one adapter without stopping or recreating its peers', async () => {
+    const calls = new Map<string, { starts: ReturnType<typeof vi.fn>; stops: ReturnType<typeof vi.fn>; created: number }>()
+    const registry = new ConnectorRegistry()
+    for (const id of ['alpha', 'beta']) {
+      const state = { starts: vi.fn(), stops: vi.fn(), created: 0 }
+      calls.set(id, state)
+      registry.register({
+        definition: { id, label: id, description: `${id} adapter`, fields: [], commands: [] },
+        create: () => {
+          state.created += 1
+          let status: ConnectorAdapterHealth['status'] = 'stopped'
+          return {
+            id,
+            start: async () => { state.starts(); status = 'healthy' },
+            stop: async () => { state.stops(); status = 'stopped' },
+            deliver: async () => undefined,
+            sendOwnerText: async () => undefined,
+            health: () => ({ id, enabled: true, status }),
+          }
+        },
+      })
+    }
+    const manager = new DeliveryManager({
+      registry,
+      config: {
+        version: 1,
+        adapters: {
+          alpha: { enabled: true, settings: { inboxPush: true } },
+          beta: { enabled: true, settings: { inboxPush: true } },
+        },
+      },
+      updateAdapterSettings: vi.fn(),
+    })
+
+    await manager.start()
+    expect(calls.get('alpha')).toMatchObject({ created: 1 })
+    expect(calls.get('beta')).toMatchObject({ created: 1 })
+
+    expect(await manager.reconcile('alpha', { enabled: false, settings: {} })).toEqual({
+      id: 'alpha',
+      enabled: false,
+      status: 'disabled',
+    })
+    expect(calls.get('alpha')?.stops).toHaveBeenCalledOnce()
+    expect(calls.get('beta')?.stops).not.toHaveBeenCalled()
+    expect(calls.get('beta')).toMatchObject({ created: 1 })
+
+    await manager.reconcile('alpha', { enabled: true, settings: { inboxPush: false } })
+    expect(calls.get('alpha')).toMatchObject({ created: 2 })
+    expect(calls.get('alpha')?.starts).toHaveBeenCalledTimes(2)
+    expect(calls.get('beta')?.starts).toHaveBeenCalledOnce()
+    expect(calls.get('beta')?.stops).not.toHaveBeenCalled()
     await manager.stop()
   })
 
@@ -437,6 +537,7 @@ describe('DeliveryManager connector registry', () => {
       recorder,
       config: { version: 1, adapters: { [adapter.id]: { enabled: true, settings: {} } } },
       updateAdapterSettings: vi.fn(),
+      workQueue: new MemoryWorkQueue(),
     })
     await manager.start()
     const content = Buffer.from('# Report\n')
@@ -519,44 +620,45 @@ describe('DeliveryManager connector registry', () => {
       registry,
       config: { version: 1, adapters: { [adapter.id]: { enabled: true, settings: {} } } },
       updateAdapterSettings: vi.fn(),
+      workQueue: new MemoryWorkQueue(),
     })
     try {
       await manager.start()
 
-      const requestId = manager.enqueueArtifactRequest(adapter.id, { entryId: 'entry-1', docIndex: 0 })
+      const requestId = await manager.enqueueArtifactRequest(adapter.id, { entryId: 'entry-1', docIndex: 0 })
       expect(requestId.startsWith('art-')).toBe(true)
-      manager.acceptInbound({ connectorId: adapter.id, userId: '1', text: 'desk' })
-      expect(manager.drainInbound()).toEqual([
+      await manager.acceptInbound({ connectorId: adapter.id, userId: '1', text: 'desk' })
+      expect(await drainInbound(manager)).toEqual([
         { connectorId: adapter.id, userId: '1', text: 'desk' },
       ])
-      expect(manager.drainActions()).toEqual([expect.objectContaining({
+      expect(await drainActions(manager)).toEqual([expect.objectContaining({
         requestId,
         connectorId: adapter.id,
         entryId: 'entry-1',
         docIndex: 0,
       })])
-      expect(manager.drainActions()).toEqual([])
+      expect(await drainActions(manager)).toEqual([])
 
-      manager.enqueueArtifactRequest(adapter.id, { entryId: 'stale', docIndex: 1 })
+      await manager.enqueueArtifactRequest(adapter.id, { entryId: 'stale', docIndex: 1 })
       vi.setSystemTime(now + 60_001)
-      expect(manager.drainActions()).toEqual([expect.objectContaining({
+      expect(await drainActions(manager)).toEqual([expect.objectContaining({
         connectorId: adapter.id,
         entryId: 'stale',
         docIndex: 1,
       })])
 
       for (let index = 0; index < 20; index += 1) {
-        manager.enqueueArtifactRequest(adapter.id, { entryId: `entry-${index}`, docIndex: 0 })
+        await manager.enqueueArtifactRequest(adapter.id, { entryId: `entry-${index}`, docIndex: 0 })
       }
-      expect(() => manager.enqueueArtifactRequest(adapter.id, { entryId: 'overflow', docIndex: 0 }))
-        .toThrow('Too many pending file requests')
+      await expect(manager.enqueueArtifactRequest(adapter.id, { entryId: 'overflow', docIndex: 0 }))
+        .rejects.toThrow('queue is full')
     } finally {
       vi.useRealTimers()
       await manager.stop()
     }
   })
 
-  it('notifies the originating connector when a queued file request expires', async () => {
+  it('leaves request expiry to Alice after a durable claim', async () => {
     const now = Date.parse('2026-08-14T15:02:00.000Z')
     vi.useFakeTimers()
     vi.setSystemTime(now)
@@ -577,16 +679,18 @@ describe('DeliveryManager connector registry', () => {
       registry,
       config: { version: 1, adapters: { telegram: { enabled: true, settings: {} } } },
       updateAdapterSettings: vi.fn(),
+      workQueue: new MemoryWorkQueue(),
     })
     try {
       await manager.start()
-      manager.enqueueArtifactRequest('telegram', { entryId: 'stale', docIndex: 0 })
+      await manager.enqueueArtifactRequest('telegram', { entryId: 'stale', docIndex: 0 })
       vi.setSystemTime(now + 60_001)
-      manager.enqueueArtifactRequest('telegram', { entryId: 'fresh', docIndex: 0 })
-      await Promise.resolve()
-      await Promise.resolve()
-      expect(notices).toEqual(['That file request expired. Ask for the file again.'])
-      expect(manager.drainActions()).toEqual([expect.objectContaining({ entryId: 'fresh' })])
+      await manager.enqueueArtifactRequest('telegram', { entryId: 'fresh', docIndex: 0 })
+      expect(notices).toEqual([])
+      expect(await drainActions(manager)).toEqual([
+        expect.objectContaining({ entryId: 'stale' }),
+        expect.objectContaining({ entryId: 'fresh' }),
+      ])
     } finally {
       vi.useRealTimers()
       await manager.stop()
@@ -612,12 +716,13 @@ describe('DeliveryManager connector registry', () => {
       registry,
       config: { version: 1, adapters: { telegram: { enabled: true, settings: {} } } },
       updateAdapterSettings: vi.fn(),
+      workQueue: new MemoryWorkQueue(),
     })
     await manager.start()
-    const requestId = manager.enqueueUtaRequest('telegram', { action: 'review' })
+    const requestId = await manager.enqueueUtaRequest('telegram', { action: 'review' })
     expect(requestId.startsWith('uta-')).toBe(true)
-    expect(manager.drainActions()).toEqual([])
-    expect(manager.drainUtaActions()).toEqual([expect.objectContaining({
+    expect(await drainActions(manager)).toEqual([])
+    expect(await drainUtaActions(manager)).toEqual([expect.objectContaining({
       requestId,
       connectorId: 'telegram',
       action: 'review',
@@ -743,4 +848,112 @@ describe('DeliveryManager connector registry', () => {
     expect(artifacts).toHaveLength(1)
     await manager.stop()
   })
+})
+
+it('owns reply syntax, sends final files once, and preserves ordinary syntax discussions', async () => {
+  const adapter = new FakeThirdPartyAdapter() as FakeThirdPartyAdapter & {
+    sendOwnerChat: ReturnType<typeof vi.fn>; sendOwnerFile: ReturnType<typeof vi.fn>
+  }
+  adapter.sendOwnerChat = vi.fn(async () => undefined)
+  adapter.sendOwnerFile = vi.fn(async () => undefined)
+  const warning = vi.spyOn(adapter, 'sendOwnerText')
+  const registry = new ConnectorRegistry()
+  registry.register({ definition: { id: adapter.id, label: 'Test', description: '', fields: [], commands: [] }, create: () => adapter })
+  const read = vi.fn(async () => ({ filename: 'a.pdf', mediaType: 'application/pdf', sizeBytes: 0, contentBase64: '', contentSha256: createHash('sha256').update('').digest('hex') }))
+  const manager = new DeliveryManager({ registry, config: { version: 1, adapters: { [adapter.id]: { enabled: true, settings: {} } } }, updateAdapterSettings: vi.fn(), readWorkspaceFile: read })
+  await manager.start()
+  const base = { adapterId: adapter.id, conversationId: 'turn', workspaceId: 'ws' }
+  await manager.sendOwnerChat({ ...base, id: 'progress', phase: 'progress', text: 'Preparing [[a.pdf]]' })
+  expect(read).not.toHaveBeenCalled()
+  await manager.sendOwnerChat({ ...base, id: 'progress', phase: 'final', text: 'Final text' })
+  expect(adapter.sendOwnerChat).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'final', text: 'Final text' }))
+  const final = { ...base, conversationId: 'files-turn', id: 'final', phase: 'final' as const, text: 'Done [[a.pdf]] [[a.pdf]]' }
+  await Promise.all([manager.sendOwnerChat(final), manager.sendOwnerChat(final)])
+  expect(read).toHaveBeenCalledExactlyOnceWith('ws', 'a.pdf')
+  expect(adapter.sendOwnerFile).toHaveBeenCalledOnce()
+  await manager.sendOwnerChat({ ...base, conversationId: 'silent-turn', id: 'silent', phase: 'final', source: 'automation', text: '[[no-reply]] [[b.pdf]]' })
+  expect(adapter.sendOwnerChat).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'final', text: undefined }))
+  expect(read).toHaveBeenCalledOnce()
+  await manager.sendOwnerChat({ ...base, conversationId: 'literal-turn', id: 'literal', phase: 'final', source: 'conversation', text: 'We discussed [[no-reply]]' })
+  expect(adapter.sendOwnerChat).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'We discussed [[no-reply]]' }))
+  read.mockRejectedValueOnce(new Error('missing'))
+  await manager.sendOwnerChat({ ...base, conversationId: 'missing-turn', id: 'missing', phase: 'final', text: '[[missing.pdf]]' })
+  expect(adapter.sendOwnerChat).toHaveBeenLastCalledWith(expect.objectContaining({ text: '[[missing.pdf]]' }))
+  expect(warning).not.toHaveBeenCalled()
+  adapter.sendOwnerFile.mockRejectedValueOnce(new Error('upload failed'))
+  await manager.sendOwnerChat({ ...base, conversationId: 'upload-failed-turn', id: 'upload-failed', phase: 'final', text: '[[a.pdf]]' })
+  expect(warning).toHaveBeenCalledWith(expect.stringContaining('Upload failed'))
+  read.mockClear()
+  await manager.sendOwnerChat({ ...base, conversationId: 'limit-turn', id: 'limit', phase: 'final', text: Array.from({ length: 6 }, (_, i) => `[[${i}.pdf]]`).join(' ') })
+  expect(read).toHaveBeenCalledTimes(5)
+  expect(warning).toHaveBeenLastCalledWith('[[5.pdf]]')
+  await manager.sendOwnerChat({ ...base, conversationId: 'sticker-turn', id: 'sticker', phase: 'final', text: '[[sticker/hello.png]]' })
+  expect(adapter.sendOwnerFile).toHaveBeenLastCalledWith(expect.any(Object), 'sticker')
+  const order: string[] = []
+  adapter.sendOwnerChat.mockImplementation(async message => { order.push(message.text ?? 'finish') })
+  adapter.sendOwnerFile.mockImplementation(async () => { order.push('sticker') })
+  warning.mockImplementation(async text => { order.push(text) })
+  await manager.sendOwnerChat({ ...base, conversationId: 'interleaved-turn', id: 'interleaved', phase: 'final', text: 'Before [[sticker/hello.png]] After' })
+  expect(order).toEqual(['Before', 'sticker', 'After'])
+  await manager.stop()
+})
+
+it('renders market snapshots in prose order without Workspace files, and retains failures', async () => {
+  const adapter = new FakeThirdPartyAdapter() as FakeThirdPartyAdapter & {
+    sendOwnerChat: ReturnType<typeof vi.fn>; sendOwnerFile: ReturnType<typeof vi.fn>
+  }
+  const order: string[] = []
+  adapter.sendOwnerChat = vi.fn(async message => { order.push(message.text ?? '') })
+  adapter.sendOwnerFile = vi.fn(async (_file, media) => { order.push(media) })
+  vi.spyOn(adapter, 'sendOwnerText').mockImplementation(async text => { order.push(text) })
+  const registry = new ConnectorRegistry()
+  registry.register({ definition: { id: adapter.id, label: 'Test', description: '', fields: [], commands: [] }, create: () => adapter })
+  const read = vi.fn()
+  const renderMarket = vi.fn(async () => ({ filename: 'chart.png', mediaType: 'image/png', sizeBytes: 0, contentBase64: '', contentSha256: createHash('sha256').update('').digest('hex') }))
+  const manager = new DeliveryManager({ registry, config: { version: 1, adapters: { [adapter.id]: { enabled: true, settings: {} } } }, updateAdapterSettings: vi.fn(), readWorkspaceFile: read, renderMarket })
+  await manager.start()
+  try {
+    const base = { adapterId: adapter.id, conversationId: 'market', phase: 'final' as const }
+    const reference = 'market/alpaca|BTC/USD/1h'
+    await manager.sendOwnerChat({ ...base, id: 'ok', text: `Before [[${reference}]] After` })
+    expect(order).toEqual(['Before', 'image', 'After'])
+    expect(read).not.toHaveBeenCalled()
+    expect(renderMarket).toHaveBeenCalledExactlyOnceWith(reference)
+    renderMarket.mockRejectedValueOnce(new Error('no bars'))
+    order.length = 0
+    await manager.sendOwnerChat({ ...base, conversationId: 'bad-turn', id: 'bad', text: `[[${reference}]]` })
+    expect(order.join(' ')).toContain(`[[${reference}]]`)
+    expect(order.join(' ')).toContain('Chart unavailable')
+    await manager.sendOwnerChat({ ...base, conversationId: 'silent-turn', id: 'silent', source: 'automation', text: `[[no-reply]] [[${reference}]]` })
+    expect(renderMarket).toHaveBeenCalledTimes(2)
+  } finally { await manager.stop() }
+})
+
+it('shares terminal ordering and renewable activity leases across adapters', async () => {
+  vi.useFakeTimers()
+  const adapter = Object.assign(new FakeThirdPartyAdapter(), { sendOwnerChat: vi.fn(async () => {}), stopOwnerActivity: vi.fn(async () => {}) })
+  const registry = new ConnectorRegistry()
+  registry.register({ definition: { id: adapter.id, label: 'Test', description: 'Test', fields: [], commands: [] }, create: () => adapter })
+  const manager = new DeliveryManager({ registry, config: { version: 1, adapters: { [adapter.id]: { enabled: true, settings: {} } } }, updateAdapterSettings: vi.fn(), recorder: new MemoryRecorder() })
+  try {
+    await manager.start()
+    const base = { adapterId: adapter.id, conversationId: 'run', activityLeaseMs: 1000 }
+    await manager.sendOwnerChat({ ...base, id: 'start', phase: 'accepted' })
+    await vi.advanceTimersByTimeAsync(900)
+    await manager.sendOwnerChat({ ...base, id: 'heartbeat', phase: 'accepted' })
+    await vi.advanceTimersByTimeAsync(900)
+    expect(adapter.stopOwnerActivity).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(101)
+    expect(adapter.stopOwnerActivity).toHaveBeenCalledExactlyOnceWith('run')
+    // Lease expiry is not execution completion: recovered Alice can renew activity.
+    await manager.sendOwnerChat({ ...base, id: 'recovered', phase: 'accepted' })
+    await manager.sendOwnerChat({ ...base, id: 'end', phase: 'final' })
+    const calls = adapter.sendOwnerChat.mock.calls.length
+    await manager.sendOwnerChat({ ...base, id: 'late', phase: 'progress', text: 'old' })
+    await manager.sendOwnerChat({ ...base, id: 'late-start', phase: 'accepted' })
+    await manager.sendOwnerChat({ ...base, id: 'duplicate-final', phase: 'final', text: 'duplicate' })
+    expect(adapter.sendOwnerChat).toHaveBeenCalledTimes(calls)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(adapter.stopOwnerActivity).toHaveBeenCalledTimes(2)
+  } finally { await manager.stop(); vi.useRealTimers() }
 })

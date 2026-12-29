@@ -1,16 +1,31 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { inboxFiles } from '@traderalice/connector-protocol'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Clock, Layers, Search, X } from 'lucide-react'
+import { CheckCheck, Clock, Layers, LoaderCircle, Search, X } from 'lucide-react'
 import { useWorkspaces } from '../contexts/workspaces-context'
 import { formatRelativeTime } from '../lib/intl'
-import { inboxLive } from '../live/inbox'
-import { useInboxRead } from '../live/inbox-read'
+import { inboxLive, loadOlderInbox } from '../live/inbox'
+import { warmInboxEntry } from '../live/inbox-cache'
+import { useInboxRead, useUnreadInboxCount } from '../live/inbox-read'
 import { useInboxSelection } from '../live/inbox-selection'
 import { useInboxViewMode } from '../live/inbox-view-mode'
 import { presentInboxEntry } from '../lib/inbox-presentation'
 import { groupThreads } from '../live/inbox-threads'
+import {
+  isActiveOfficeInboxDutyReviewTarget,
+  readOfficeInboxDutyExcursion,
+} from '../office/inbox-duty-excursion'
 import { workspaceDisplayName } from './workspace/display'
 import { Skeleton } from './StateViews'
+import { useToast } from './Toast'
+import { Button } from './ui/button'
+import { inputClass } from './form'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from './ui/tooltip'
+import { SelectionIndicator } from './SelectionIndicator'
 import type { InboxEntry } from '../api/inbox'
 
 /**
@@ -23,19 +38,28 @@ import type { InboxEntry } from '../api/inbox'
  *
  * Selection + detail stay per-push in BOTH modes — a workspace's pushes
  * are usually unrelated topics (no Issue layer to make them one thread),
- * so clustering is a sidebar affordance, not a merge. Selecting a row
- * marks just that push read; j/k walks the currently-displayed order.
+ * so clustering is a sidebar affordance, not a merge. Ordinary selection
+ * marks just that push read; an active Office review target remains pending
+ * for its dossier disposition. j/k walks the currently-displayed order.
  */
 export function InboxSidebar({ onNavigate }: { onNavigate?: () => void } = {}) {
   const { t } = useTranslation()
+  const toast = useToast()
   const entries = inboxLive.useStore((s) => s.entries)
   const loading = inboxLive.useStore((s) => s.loading)
+  const hasMore = inboxLive.useStore((s) => Boolean(s.hasMore))
+  const loadingMore = inboxLive.useStore((s) => Boolean(s.loadingMore))
   const selectedId = useInboxSelection((s) => s.selectedEntryId)
   const select = useInboxSelection((s) => s.select)
   const markRead = useInboxRead((s) => s.markRead)
+  const unreadCount = useUnreadInboxCount()
+  const markAllRead = useInboxRead((s) => s.markAllRead)
+  const markingAllRead = useInboxRead((s) => s.markingAllRead)
+  const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null)
   const mode = useInboxViewMode((s) => s.mode)
   const { workspaces } = useWorkspaces()
   const [query, setQuery] = useState('')
+  const officeReviewTargetId = readOfficeInboxDutyExcursion()?.duty.destination.inboxEntryId ?? null
 
   const workspaceLabels = useMemo(
     () => new Map(workspaces.map((workspace) => [workspace.id, workspaceDisplayName(workspace)])),
@@ -68,10 +92,31 @@ export function InboxSidebar({ onNavigate }: { onNavigate?: () => void } = {}) {
     [mode, threads, filteredEntries],
   )
 
-  /** select + mark read in one. Used by every selection mutation site. */
+  // Debounced hover/focus warming so rapid scrolling never spams background
+  // requests, while hovering an entry primes its files & replies before click.
+  const hoverTimerRef = useRef<number | null>(null)
+  const scheduleWarmEntry = useCallback((entry: InboxEntry) => {
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current)
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null
+      warmInboxEntry(entry, 'low')
+    }, 120)
+  }, [])
+  useEffect(() => () => {
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current)
+  }, [])
+
+  /** Select one row and apply ordinary Inbox read semantics. Office review
+   *  targets stay unread until their dossier records a disposition. */
   const selectAndRead = (id: string) => {
     select(id)
-    markRead(id)
+    const entry = entries.find((candidate) => candidate.id === id)
+    if (!entry || !isActiveOfficeInboxDutyReviewTarget({
+      workspaceId: entry.workspaceId,
+      inboxEntryId: entry.id,
+    })) {
+      markRead(id)
+    }
     onNavigate?.()
   }
 
@@ -79,11 +124,16 @@ export function InboxSidebar({ onNavigate }: { onNavigate?: () => void } = {}) {
   const everSelectedRef = useRef(false)
   useEffect(() => {
     if (everSelectedRef.current) return
+    if (!selectedId && officeReviewTargetId) {
+      select(officeReviewTargetId)
+      everSelectedRef.current = true
+      return
+    }
     if (ordered.length === 0) return
     if (!selectedId) selectAndRead(ordered[0]!.id)
     everSelectedRef.current = true
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ordered, selectedId])
+  }, [officeReviewTargetId, ordered, selectedId])
 
   // Keyboard nav — j/k move within the currently-displayed order.
   useEffect(() => {
@@ -114,16 +164,6 @@ export function InboxSidebar({ onNavigate }: { onNavigate?: () => void } = {}) {
     )
   }
 
-  if (entries.length === 0) {
-    return (
-      <div className="px-3 py-4 text-[12px] text-muted-foreground/70 leading-relaxed">
-        {t('inbox.noMessages')}
-        <div className="mt-1 text-muted-foreground/50">
-          {t('inbox.emptyHint')}
-        </div>
-      </div>
-    )
-  }
 
   return (
     <div className="flex h-full min-h-0 flex-col py-1">
@@ -142,23 +182,64 @@ export function InboxSidebar({ onNavigate }: { onNavigate?: () => void } = {}) {
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t('inbox.searchPlaceholder')}
             aria-label={t('inbox.searchPlaceholder')}
-            className="h-8 w-full rounded-md border border-border/70 bg-background/65 pl-7.5 pr-7 text-[11px] text-foreground outline-none transition-colors placeholder:text-muted-foreground/45 focus:border-primary/50 focus:ring-2 focus:ring-primary/10"
+            className={`${inputClass} bg-background/65 pl-7.5 pr-7 text-[11px]`}
           />
           {query && (
-            <button
+            <Button
               type="button"
               onClick={() => setQuery('')}
               aria-label={t('inbox.clearSearch')}
-              className="oa-icon-action absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center text-muted-foreground/55 hover:text-foreground"
+              variant="ghost"
+              size="icon-xs"
+              className="absolute right-1 top-1/2 -translate-y-1/2 text-muted-foreground/55"
             >
               <X size={12} strokeWidth={1.8} aria-hidden />
-            </button>
+            </Button>
           )}
         </div>
+        <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-1 pt-1.5">
+          <span className="px-1 text-[11px] tabular-nums text-muted-foreground" aria-live="polite">
+            {t('inbox.unreadCount', { count: unreadCount })}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="text-[11px] text-muted-foreground"
+            disabled={loading || unreadCount === 0 || markingAllRead}
+            aria-busy={markingAllRead}
+            onClick={async () => {
+              setFeedback(null)
+              try {
+                const count = await markAllRead()
+                if (count !== undefined) {
+                  const text = [
+                    t('inbox.markAllReadSuccess', { count }),
+                    officeReviewTargetId ? t('inbox.markAllReadProtected') : '',
+                  ].filter(Boolean).join(' ')
+                  setFeedback({ error: false, text })
+                  toast.success(text)
+                }
+              } catch {
+                const text = t('inbox.markAllReadError')
+                setFeedback({ error: true, text })
+                toast.error(text, 'inbox-mark-all-read')
+              }
+            }}
+          >
+            <CheckCheck aria-hidden />
+            {t('inbox.markAllRead')}
+          </Button>
+        </div>
+        {feedback && (
+          <div role={feedback.error ? 'alert' : 'status'} className="sr-only">
+            {feedback.text}
+          </div>
+        )}
         {normalizedQuery && (
           <div
             aria-live="polite"
-            className="px-1 pt-1 text-[10px] tabular-nums text-muted-foreground/55"
+            className="px-1 pt-1 text-[10px] leading-[14px] tabular-nums text-muted-foreground/55"
           >
             {t('inbox.searchResults', { count: filteredEntries.length, total: entries.length })}
           </div>
@@ -166,7 +247,9 @@ export function InboxSidebar({ onNavigate }: { onNavigate?: () => void } = {}) {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {normalizedQuery && filteredEntries.length === 0 ? (
+        {entries.length === 0 ? (
+          <div className="px-3 py-4 text-[12px] text-muted-foreground/70 leading-relaxed">{t('inbox.noMessages')}</div>
+        ) : normalizedQuery && filteredEntries.length === 0 ? (
           <div className="px-3 py-5 text-center text-[11px] leading-relaxed text-muted-foreground/65">
             {t('inbox.noSearchResults', { query: query.trim() })}
           </div>
@@ -177,6 +260,7 @@ export function InboxSidebar({ onNavigate }: { onNavigate?: () => void } = {}) {
             readIds={readIds}
             workspaceLabels={workspaceLabels}
             onSelect={selectAndRead}
+            onWarm={scheduleWarmEntry}
           />
         ) : (
           <TimeView
@@ -185,7 +269,23 @@ export function InboxSidebar({ onNavigate }: { onNavigate?: () => void } = {}) {
             readIds={readIds}
             workspaceLabels={workspaceLabels}
             onSelect={selectAndRead}
+            onWarm={scheduleWarmEntry}
           />
+        )}
+        {hasMore && !loading && (
+          <div className="px-3 py-2.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={loadingMore}
+              onClick={() => { void loadOlderInbox() }}
+              className="w-full justify-center text-[11px] text-muted-foreground hover:text-foreground"
+            >
+              {loadingMore && <LoaderCircle size={12} className="animate-spin" aria-hidden />}
+              {loadingMore ? t('inbox.loadingOlder') : t('inbox.loadOlder')}
+            </Button>
+          </div>
         )}
       </div>
     </div>
@@ -206,13 +306,13 @@ function inboxSearchText(
     workspaceTags.get(entry.workspaceId),
     entry.workspaceLabel,
     entry.workspaceId,
-    entry.comments,
+    entry.body,
     entry.origin?.agent,
     entry.origin?.resumeId,
     entry.origin?.issueId,
     entry.origin?.runId,
     entry.origin?.sessionId,
-    ...(entry.docs ?? []).map((doc) => doc.path),
+    ...inboxFiles(entry).map((doc) => doc.path),
   ].filter(Boolean).join(' '))
 }
 
@@ -224,7 +324,7 @@ export function InboxViewToggle() {
   const setMode = useInboxViewMode((s) => s.setMode)
 
   return (
-    <div className="flex items-center rounded-md border border-border/70 overflow-hidden">
+    <div className="flex items-center overflow-hidden rounded-md border border-border/70 bg-background p-px">
       <ToggleBtn
         active={mode === 'time'}
         onClick={() => setMode('time')}
@@ -252,31 +352,38 @@ function ToggleBtn({
   children: React.ReactNode
 }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      title={title}
-      aria-label={title}
-      aria-pressed={active}
-      className={`flex items-center justify-center w-8 h-8 transition-colors ${
-        active ? 'bg-muted text-foreground' : 'text-muted-foreground/60 hover:text-foreground hover:bg-muted/50'
-      }`}
-    >
-      {children}
-    </button>
+    <Tooltip>
+      <TooltipTrigger
+        render={(
+          <Button
+            type="button"
+            onClick={onClick}
+            aria-label={title}
+            aria-pressed={active}
+            variant="ghost"
+            size="icon-sm"
+            className={active ? 'bg-muted text-foreground' : 'text-muted-foreground/60'}
+          />
+        )}
+      >
+        {children}
+      </TooltipTrigger>
+      <TooltipContent>{title}</TooltipContent>
+    </Tooltip>
   )
 }
 
 // ==================== Workspace (clustered) view ====================
 
 function WorkspaceView({
-  threads, selectedId, readIds, workspaceLabels, onSelect,
+  threads, selectedId, readIds, workspaceLabels, onSelect, onWarm,
 }: {
   threads: ReturnType<typeof groupThreads>
   selectedId: string | null
   readIds: Record<string, true>
   workspaceLabels: ReadonlyMap<string, string>
   onSelect: (id: string) => void
+  onWarm: (entry: InboxEntry) => void
 }) {
   return (
     <>
@@ -292,7 +399,7 @@ function WorkspaceView({
                 {workspaceLabel}
               </span>
               {unread > 0 && (
-                <span className="shrink-0 min-w-[15px] h-[15px] px-1 rounded-full bg-primary text-primary-foreground text-[9px] font-semibold tabular-nums flex items-center justify-center">
+                <span className="shrink-0 min-w-[15px] text-center text-muted-foreground text-[11px] leading-[15px] font-medium tabular-nums">
                   {unread}
                 </span>
               )}
@@ -311,6 +418,7 @@ function WorkspaceView({
                   unread={!readIds[entry.id]}
                   source={workspaceLabel}
                   onClick={() => onSelect(entry.id)}
+                  onWarm={() => onWarm(entry)}
                 />
               ))}
             </div>
@@ -324,13 +432,14 @@ function WorkspaceView({
 /** Row inside a workspace cluster — the workspace label lives in the
  *  header, so the row leads with the scan subject. */
 function ClusterRow({
-  entry, active, unread, source, onClick,
+  entry, active, unread, source, onClick, onWarm,
 }: {
   entry: InboxEntry
   active: boolean
   unread: boolean
   source: string
   onClick: () => void
+  onWarm: () => void
 }) {
   const { t } = useTranslation()
   const time = formatRelativeTime(entry.ts)
@@ -343,28 +452,21 @@ function ClusterRow({
     moreAttachments: (count) => t('inbox.moreAttachments', { count }),
   })
   return (
-    <div
-      role="button"
-      tabIndex={0}
+    <button
+      type="button"
       aria-label={rowLabel}
       aria-current={active || undefined}
       onClick={onClick}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          onClick()
-        }
-      }}
-      className={`group relative grid min-h-11 grid-cols-[auto_minmax(0,1fr)] gap-x-1.5 gap-y-0.5 pl-3 pr-3 py-1.5 cursor-pointer transition-colors outline-none focus-visible:bg-muted/70 ${
+      onPointerEnter={onWarm}
+      onFocus={onWarm}
+      className={`group relative grid min-h-11 w-full grid-cols-[auto_minmax(0,1fr)] gap-x-1.5 gap-y-0.5 pl-3 pr-3 py-1.5 text-left cursor-pointer transition-colors outline-none focus-visible:bg-muted/70 ${
         active ? 'bg-muted' : 'hover:bg-muted/50'
       }`}
     >
-      {active && (
-        <span aria-hidden className="absolute left-0 top-0 bottom-0 w-[2px] bg-primary" />
-      )}
+      {active && <SelectionIndicator />}
       <span
         aria-hidden
-        className={`mt-[7px] shrink-0 w-1.5 h-1.5 rounded-full ${unread ? 'bg-primary' : 'bg-transparent'}`}
+        className={`mt-[7px] shrink-0 w-1.5 h-1.5 rounded-full ${unread ? 'oa-inbox-unread-dot' : 'bg-transparent'}`}
       />
       <span className="min-w-0">
         <span
@@ -375,7 +477,7 @@ function ClusterRow({
           {subject}
         </span>
         {excerpt && (
-          <span className="mt-0.5 hidden truncate text-[11px] leading-4 text-muted-foreground/65 sm:block">
+          <span className="mt-0.5 hidden truncate text-[11px] leading-4 text-muted-foreground/65 @[15rem]/sidebar:block">
             {excerpt}
           </span>
         )}
@@ -383,20 +485,21 @@ function ClusterRow({
       <span className="col-start-2 text-[10px] text-muted-foreground/50 tabular-nums">
         {time}
       </span>
-    </div>
+    </button>
   )
 }
 
 // ==================== Time (flat chronological) view ====================
 
 function TimeView({
-  entries, selectedId, readIds, workspaceLabels, onSelect,
+  entries, selectedId, readIds, workspaceLabels, onSelect, onWarm,
 }: {
   entries: readonly InboxEntry[]
   selectedId: string | null
   readIds: Record<string, true>
   workspaceLabels: ReadonlyMap<string, string>
   onSelect: (id: string) => void
+  onWarm: (entry: InboxEntry) => void
 }) {
   const { t } = useTranslation()
   const groups = useMemo(() => groupByBucket(entries), [entries])
@@ -405,7 +508,7 @@ function TimeView({
     <>
       {groups.map(([bucket, items]) => (
         <div key={bucket} className="mb-1">
-          <div className="px-3 mt-2 mb-1 text-[10px] font-medium text-muted-foreground/60 uppercase tracking-wider">
+          <div className="mb-1 mt-2 px-3 text-[11px] font-medium text-muted-foreground/65">
             {t(BUCKET_KEYS[bucket])}
           </div>
           <div className="flex flex-col">
@@ -417,6 +520,7 @@ function TimeView({
                 unread={!readIds[entry.id]}
                 workspaceLabel={workspaceLabels.get(entry.workspaceId)}
                 onClick={() => onSelect(entry.id)}
+                onWarm={() => onWarm(entry)}
               />
             ))}
           </div>
@@ -429,13 +533,14 @@ function TimeView({
 /** Row in the flat time feed — carries the workspace label (no cluster
  *  header to provide it). */
 function TimeRow({
-  entry, active, unread, workspaceLabel, onClick,
+  entry, active, unread, workspaceLabel, onClick, onWarm,
 }: {
   entry: InboxEntry
   active: boolean
   unread: boolean
   workspaceLabel?: string
   onClick: () => void
+  onWarm: () => void
 }) {
   const { t } = useTranslation()
   const source = workspaceLabel ?? entry.workspaceLabel ?? entry.workspaceId
@@ -449,30 +554,23 @@ function TimeRow({
     moreAttachments: (count) => t('inbox.moreAttachments', { count }),
   })
   return (
-    <div
-      role="button"
-      tabIndex={0}
+    <button
+      type="button"
       aria-label={rowLabel}
       aria-current={active || undefined}
       onClick={onClick}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          onClick()
-        }
-      }}
-      className={`group relative flex min-h-14 flex-col justify-center gap-1 px-3 py-2 cursor-pointer transition-colors outline-none focus-visible:bg-muted/70 ${
+      onPointerEnter={onWarm}
+      onFocus={onWarm}
+      className={`group relative flex min-h-14 w-full flex-col justify-center gap-1 px-3 py-2 text-left cursor-pointer transition-colors outline-none focus-visible:bg-muted/70 ${
         active ? 'bg-muted' : 'hover:bg-muted/50'
       }`}
     >
-      {active && (
-        <span aria-hidden className="absolute left-0 top-0 bottom-0 w-[2px] bg-primary" />
-      )}
+      {active && <SelectionIndicator />}
 
-      <div className="flex min-w-0 items-start gap-1.5">
+      <span className="flex w-full min-w-0 items-start gap-1.5">
         <span
           aria-hidden
-          className={`mt-1.5 shrink-0 w-1.5 h-1.5 rounded-full ${unread ? 'bg-primary' : 'bg-transparent'}`}
+          className={`mt-1.5 shrink-0 w-1.5 h-1.5 rounded-full ${unread ? 'oa-inbox-unread-dot' : 'bg-transparent'}`}
         />
         <span className="min-w-0 flex-1">
           <span
@@ -483,22 +581,22 @@ function TimeRow({
             {subject}
           </span>
           {excerpt && (
-            <span className="mt-0.5 hidden truncate text-[11px] leading-4 text-muted-foreground/65 sm:block">
+            <span className="mt-0.5 hidden truncate text-[11px] leading-4 text-muted-foreground/65 @[15rem]/sidebar:block">
               {excerpt}
             </span>
           )}
         </span>
-      </div>
+      </span>
 
-      <div className="flex min-w-0 items-center gap-2 pl-3">
+      <span className="flex w-full min-w-0 items-center gap-2 pl-3">
         <span className="min-w-0 flex-1 truncate text-[10px] text-muted-foreground/60">
           {source}
         </span>
         <span className="shrink-0 text-[10px] text-muted-foreground/60 tabular-nums">
           {time}
         </span>
-      </div>
-    </div>
+      </span>
+    </button>
   )
 }
 
@@ -513,13 +611,19 @@ const BUCKET_KEYS = {
   Older: 'inbox.dateOlder',
 } as const satisfies Record<Bucket, string>
 
-function groupByBucket(entries: readonly InboxEntry[]): Array<[Bucket, InboxEntry[]]> {
-  const now = Date.now()
+export function groupByBucket(
+  entries: readonly InboxEntry[],
+  now = Date.now(),
+): Array<[Bucket, InboxEntry[]]> {
   const startOfDay = new Date(now)
   startOfDay.setHours(0, 0, 0, 0)
   const today = startOfDay.getTime()
-  const yesterday = today - 86_400_000
-  const weekStart = today - 6 * 86_400_000
+  const yesterdayDate = new Date(startOfDay)
+  yesterdayDate.setDate(yesterdayDate.getDate() - 1)
+  const yesterday = yesterdayDate.getTime()
+  const weekStartDate = new Date(startOfDay)
+  weekStartDate.setDate(weekStartDate.getDate() - 6)
+  const weekStart = weekStartDate.getTime()
 
   const buckets: Record<Bucket, InboxEntry[]> = {
     Today: [],

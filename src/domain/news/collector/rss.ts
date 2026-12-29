@@ -8,18 +8,14 @@
 import { fetchAndParseFeed } from './rss-parser.js'
 import { computeDedupKey, type NewsCollectorStore } from '../store.js'
 import type { RSSFeedConfig } from '../types.js'
+import type { NewsRecord } from '../types.js'
 
 export interface CollectorOpts {
   store: NewsCollectorStore
   feeds: RSSFeedConfig[]
   intervalMs: number
-}
-
-export interface FeedRefreshResult {
-  source: string
-  fetched?: number
-  ingested?: number
-  error?: string
+  /** Optional product activity sink installed by the composition root. */
+  onIngested?: (record: NewsRecord) => void | Promise<void>
 }
 
 export class NewsCollector {
@@ -27,6 +23,7 @@ export class NewsCollector {
   private store: NewsCollectorStore
   private feeds: RSSFeedConfig[]
   private intervalMs: number
+  private onIngested?: (record: NewsRecord) => void | Promise<void>
   /**
    * In-flight guard: if a fetchAll is already running when the next interval
    * tick fires, share the existing promise instead of starting a second pass.
@@ -38,6 +35,7 @@ export class NewsCollector {
     this.store = opts.store
     this.feeds = opts.feeds
     this.intervalMs = opts.intervalMs
+    this.onIngested = opts.onIngested
   }
 
   /** Start periodic collection. Fetches immediately, then at interval. */
@@ -76,26 +74,11 @@ export class NewsCollector {
     }
   }
 
-  /** Fetch selected feeds even when they are disabled from periodic collection. */
-  async fetchSources(sources: readonly string[]): Promise<FeedRefreshResult[]> {
-    const selected = this.feeds.filter((feed) => sources.includes(feed.source))
-    return Promise.all(selected.map(async (feed) => {
-      try {
-        const { fetched, ingested } = await this.fetchFeed(feed)
-        return { source: feed.source, fetched, ingested }
-      } catch (error) {
-        return { source: feed.source, error: error instanceof Error ? error.message : String(error) }
-      }
-    }))
-  }
-
   private async _fetchAllImpl(): Promise<{ total: number; new: number }> {
     let totalItems = 0
     let totalNew = 0
 
-    // Reddit discovery is deliberately request-only: `fetchSources()` is its
-    // sole entry point, even if a legacy config still marks a feed enabled.
-    const activeFeeds = this.feeds.filter((f) => f.enabled !== false && !f.source.startsWith('reddit-'))
+    const activeFeeds = this.feeds.filter((f) => f.enabled !== false)
 
     for (const feed of activeFeeds) {
       try {
@@ -131,7 +114,7 @@ export class NewsCollector {
         content: item.content,
       })
 
-      const isNew = await this.store.ingest({
+      const record = await this.store.ingestRecord({
         title: item.title,
         content: item.content,
         pubTime: item.pubDate ?? new Date(),
@@ -143,10 +126,14 @@ export class NewsCollector {
           ingestSource: 'rss',
           dedupKey,
           ...(feed.categories ? { categories: feed.categories.join(',') } : {}),
+          ...(item.image ? { image: item.image } : {}),
         },
       })
 
-      if (isNew) ingested++
+      if (record) {
+        ingested++
+        await this.onIngested?.(record)
+      }
     }
 
     return { fetched: items.length, ingested }

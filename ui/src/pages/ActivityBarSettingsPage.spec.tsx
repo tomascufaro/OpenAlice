@@ -12,13 +12,13 @@ const mocks = vi.hoisted(() => ({
   layout: {
     version: 1 as const,
     groups: [] as UiLayout['groups'],
-    hidden: ['dev'] as UiLayout['hidden'],
+    hidden: [] as UiLayout['hidden'],
   },
   save: vi.fn(async (layout: UiLayout) => { mocks.layout = layout }),
   reset: vi.fn(async () => { mocks.layout = {
     version: 1 as const,
     groups: [],
-    hidden: ['dev'],
+    hidden: [],
   } }),
 }))
 
@@ -60,12 +60,21 @@ describe('ActivityBarSettingsPage', () => {
   it('persists the first visibility edit instead of treating it as hydration', async () => {
     render(<ActivityBarSettingsPage />)
 
-    const toggle = screen.getByRole('switch', { name: 'Show Dev Panel' })
-    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(screen.queryByRole('switch', { name: /Workspaces/ })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /Automation/ })).toBeNull()
+    const toggle = screen.getByRole('switch', { name: 'Hide Inbox' })
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
     fireEvent.click(toggle)
-    expect(screen.getByRole('switch', { name: 'Hide Dev Panel' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole('switch', { name: 'Show Inbox' }).getAttribute('aria-checked')).toBe('false')
     await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce(), { timeout: 1_500 })
-    expect(mocks.save.mock.calls[0]?.[0].hidden).not.toContain('dev')
+    expect(mocks.save.mock.calls[0]?.[0].hidden).toContain('inbox')
+  })
+
+  it('renders item-specific pinned copy for Quick Start instead of claiming Settings stays visible', async () => {
+    render(<ActivityBarSettingsPage />)
+
+    expect(screen.getByText('Quick Start stays visible.')).toBeTruthy()
+    expect(screen.queryByText('Settings stays visible.')).toBeNull()
   })
 
   it('creates a custom group and can reset to the default document', () => {
@@ -96,7 +105,7 @@ describe('ActivityBarSettingsPage', () => {
     }
     try {
       render(<ActivityBarSettingsPage />)
-      fireEvent.pointerDown(screen.getByRole('button', { name: 'Reorder Ask Alice' }), {
+      fireEvent.pointerDown(screen.getByRole('button', { name: 'Reorder Canvas' }), {
         pointerId: 1,
         button: 0,
         clientX: 20,
@@ -106,10 +115,10 @@ describe('ActivityBarSettingsPage', () => {
 
       const pages = [...document.querySelectorAll('[data-nav-group-card="primary"] [data-nav-item]')]
         .map((node) => node.getAttribute('data-nav-item'))
-      expect(pages.slice(0, 2)).toEqual(['inbox', 'chat'])
+      expect(pages.slice(0, 3)).toEqual(['chat', 'canvas', 'market'])
       fireEvent.pointerUp(window, { pointerId: 1, clientX: 20, clientY: 70 })
       await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce(), { timeout: 1_500 })
-      expect(mocks.save.mock.calls[0]?.[0].groups[0]?.items.slice(0, 2)).toEqual(['inbox', 'chat'])
+      expect(mocks.save.mock.calls[0]?.[0].groups[0]?.items.slice(0, 3)).toEqual(['chat', 'canvas', 'market'])
     } finally {
       HTMLElement.prototype.getBoundingClientRect = originalRect
     }

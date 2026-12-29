@@ -1,4 +1,4 @@
-import { fetchJson } from './client'
+import { fetchJson, type FetchRequestInit } from './client'
 
 export interface InboxDoc {
   path: string
@@ -30,6 +30,8 @@ export interface InboxOrigin {
   runId?: string
   /** The scheduled issue that fired the run, when applicable (filename stem). */
   issueId?: string
+  /** The Issue's home Workspace; may differ from the executing Session's Workspace. */
+  issueWorkspaceId?: string
   /** The interactive session's pre-allocated record id (navigable to its tab). */
   sessionId?: string
   /** Stable product conversation identity. Native runtime ids stay server-side. */
@@ -45,10 +47,10 @@ export interface InboxEntry {
   readAt?: number
   workspaceId: string
   workspaceLabel?: string
-  /** Pointers to workspace files. Rendered live (no snapshot). */
-  docs?: InboxDoc[]
-  /** Agent's message body (markdown). Renders below docs. */
-  comments?: string
+  /** Published file fingerprints; the file index is derived from body. */
+  fileRevisions?: Record<string, string>
+  /** Published Markdown body with inline file references. */
+  body: string
   /** Agent-INVISIBLE provenance, stamped server-side. Absent on legacy entries
    *  and on interactive/manual pushes that carried no run header. */
   origin?: InboxOrigin
@@ -57,24 +59,95 @@ export interface InboxEntry {
 export interface InboxHistoryResponse {
   entries: InboxEntry[]
   hasMore: boolean
+  unreadCount?: number
+  etag?: string
+  notModified?: boolean
 }
 
 export interface InboxSeedBody {
   workspaceId: string
   workspaceLabel?: string
-  docs?: InboxDoc[]
-  comments?: string
+  body: string
+}
+
+export interface InboxFile {
+  path: string
+  revision?: string
+  available: boolean
+  /** File byte size on disk when available. Used to skip heavy files during prefetch. */
+  size?: number
+  href: string
+}
+
+export interface InboxFilesResponse {
+  files: InboxFile[]
+  etag?: string
+  notModified?: boolean
 }
 
 export const inboxApi = {
+  async files(
+    id: string,
+    opts: { ifNoneMatch?: string; priority?: 'high' | 'low' } = {},
+  ): Promise<InboxFilesResponse> {
+    const reqHeaders: Record<string, string> = {}
+    if (opts.ifNoneMatch) reqHeaders['If-None-Match'] = opts.ifNoneMatch
+    const init: FetchRequestInit = {
+      ...(opts.ifNoneMatch ? { headers: reqHeaders } : {}),
+      ...(opts.priority ? { priority: opts.priority } : {}),
+    }
+    const res = await fetch(`/api/inbox/${encodeURIComponent(id)}/files`, init)
+    if (res.status === 401) {
+      window.dispatchEvent(new CustomEvent('app:unauthorized'))
+      throw new Error('Unauthorized')
+    }
+    const etag = res.headers.get('etag') ?? opts.ifNoneMatch
+    if (res.status === 304) {
+      return { files: [], etag, notModified: true }
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: res.statusText }))
+      throw new Error(err.message || err.error || res.statusText)
+    }
+    const body = await res.json() as { files: InboxFile[] }
+    return etag ? { files: body.files, etag } : { files: body.files }
+  },
+
   async history(
-    opts: { limit?: number; before?: string; workspaceId?: string } = {},
+    opts: {
+      limit?: number
+      before?: string
+      workspaceId?: string
+      ifNoneMatch?: string
+      priority?: 'high' | 'low'
+    } = {},
   ): Promise<InboxHistoryResponse> {
     const qs = new URLSearchParams()
     if (opts.limit != null) qs.set('limit', String(opts.limit))
     if (opts.before) qs.set('before', opts.before)
     if (opts.workspaceId) qs.set('workspaceId', opts.workspaceId)
-    return fetchJson(`/api/inbox/history?${qs}`)
+    const url = `/api/inbox/history?${qs}`
+    const reqHeaders: Record<string, string> = {}
+    if (opts.ifNoneMatch) reqHeaders['If-None-Match'] = opts.ifNoneMatch
+    const init: FetchRequestInit = {
+      ...(opts.ifNoneMatch ? { headers: reqHeaders } : {}),
+      ...(opts.priority ? { priority: opts.priority } : {}),
+    }
+    const res = await fetch(url, init)
+    if (res.status === 401) {
+      window.dispatchEvent(new CustomEvent('app:unauthorized'))
+      throw new Error('Unauthorized')
+    }
+    const etag = res.headers.get('etag') ?? opts.ifNoneMatch
+    if (res.status === 304) {
+      return { entries: [], hasMore: false, etag, notModified: true }
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: res.statusText }))
+      throw new Error(err.message || err.error || res.statusText)
+    }
+    const body = await res.json() as InboxHistoryResponse
+    return etag ? { ...body, etag } : body
   },
 
   /** Dev-only — append an inbox entry. */
@@ -95,6 +168,14 @@ export const inboxApi = {
     if (res.status === 204) return true
     if (res.status === 404) return false
     throw new Error(`inbox delete failed: ${res.status}`)
+  },
+
+  async markAllRead(excludeIds: string[]): Promise<{ ids: string[]; readAt: number; unreadCount: number }> {
+    return fetchJson('/api/inbox/read-all', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ excludeIds }),
+    })
   },
 
   async markRead(id: string): Promise<{ ok: true; id: string; readAt: number }> {

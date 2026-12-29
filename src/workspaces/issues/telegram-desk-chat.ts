@@ -2,12 +2,12 @@
  * Connector phone-desk chat hop.
  *
  * Connector only transports. Each adapter's Issue comments are that
- * specialist's transcript. The literal tag [[no-reply]] stays local only for
+ * specialist's transcript. Delivery syntax is interpreted by Connector using the source of
  * runs explicitly stamped with the connector-cron-issue execution profile.
  * Sealed mid-turn text blocks also project so the phone chat does not
  * wait for the final reply.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   builtinConnectorHasCapability,
   ConnectorClient,
@@ -29,16 +29,10 @@ import {
   findConnectorDesks,
   type ConnectorDesk,
 } from './connector-desk.js'
-import { projectDeskComment, projectDeskLifecycle } from './telegram-desk-project.js'
+import { projectDeskLifecycle } from './telegram-desk-project.js'
 
 export {
-  TELEGRAM_NO_REPLY_TAG,
-  containsTelegramNoReply,
-  projectDeskComment,
   projectDeskLifecycle,
-  projectDeskTurnProgress,
-  projectWorkspaceDeskFailure,
-  projectWorkspaceDeskTurnProgress,
   shouldProjectDeskComment,
 } from './telegram-desk-project.js'
 
@@ -122,13 +116,18 @@ export async function ingestConnectorOwnerMessages(
   const workspace = host.getWorkspace(desk.wsId)
   if (!workspace) return { ok: false, reason: 'workspace_missing' }
 
+  const stableEvents = messages.map((message) => message.eventId).filter((id): id is string => Boolean(id))
+  const commentId = stableEvents.length === messages.length
+    ? `${connectorId}-${createHash('sha256').update(stableEvents.join('\0')).digest('hex').slice(0, 24)}`
+    : `${connectorId}-${randomUUID()}`
   const appended = await appendIssueComment(workspace.dir, desk.issue.id, 'human', markdown, {
-    id: `${connectorId}-${randomUUID()}`,
+    id: commentId,
     via: connectorId,
   })
   if (!appended.ok) {
     return { ok: false, reason: appended.reason === 'invalid' ? appended.error : 'issue_missing' }
   }
+  if (!appended.created) return { ok: true, comment: appended.comment }
 
   await host.provenanceStore()?.append({
     artifact: { kind: 'issue', workspaceId: desk.wsId, issueId: desk.issue.id },
@@ -148,14 +147,7 @@ export async function ingestConnectorOwnerMessages(
   if (dispatched.status !== 'not_requested') {
     await updateIssueCommentDelivery(workspace.dir, desk.issue.id, appended.comment.id, dispatched.delivery)
   }
-  if (dispatched.status === 'scheduled') {
-    await projectDeskLifecycle({
-      issue: appended.issue,
-      conversationId: appended.comment.id,
-      phase: 'accepted',
-      client,
-    }).catch(() => undefined)
-  } else {
+  if (dispatched.status !== 'scheduled') {
     const reason = dispatched.status === 'failed'
       ? dispatched.delivery.error
       : 'No Agent reply was scheduled for this message.'
@@ -217,10 +209,6 @@ export async function stampTelegramDeskScheduledFire(input: {
     at: input.task.finishedAt ?? Date.now(),
     fingerprint: `telegram-desk-fire:${input.task.taskId}`,
   })
-  await projectDeskComment(appended.issue, appended.comment, input.client, {
-    progressScopeId: input.task.taskId,
-    triggerMetadata,
-  }).catch(() => undefined)
   return appended.comment
 }
 
@@ -228,11 +216,12 @@ export async function pullTelegramDeskInbound(
   host: ConnectorDeskChatHost,
   client: ConnectorClient,
 ): Promise<void> {
-  const messages = await client.drainInbound(AbortSignal.timeout(5_000))
-  if (messages.length === 0) return
-  const leftover: InboundOwnerMessage[] = []
-  const groups = new Map<string, InboundOwnerMessage[]>()
-  for (const message of messages) {
+  const claim = await client.claimInbound(AbortSignal.timeout(5_000))
+  if (claim.items.length === 0) return
+  const acknowledge: string[] = []
+  const release: string[] = []
+  const groups = new Map<string, typeof claim.items>()
+  for (const message of claim.items) {
     const group = groups.get(message.connectorId) ?? []
     group.push(message)
     groups.set(message.connectorId, group)
@@ -240,21 +229,24 @@ export async function pullTelegramDeskInbound(
   for (const [connectorId, group] of groups) {
     if (!builtinConnectorHasCapability(connectorId, 'desk')) {
       console.warn('[connector] phone-desk inbound skipped: unsupported_connector', connectorId)
+      acknowledge.push(...group.map((message) => message.queueId))
       continue
     }
     const desk = await findLiveDesk(host, connectorId)
     if (!desk || host.deskGenerating?.(desk)) {
-      leftover.push(...group)
+      release.push(...group.map((message) => message.queueId))
       continue
     }
     const result = await ingestConnectorOwnerMessages(host, group, client)
     if (!result.ok) {
       console.warn(`[connector] ${connectorId} phone-desk inbound skipped:`, result.reason)
+      release.push(...group.map((message) => message.queueId))
+    } else {
+      acknowledge.push(...group.map((message) => message.queueId))
     }
   }
-  if (leftover.length > 0) {
-    await client.returnInbound(leftover, AbortSignal.timeout(5_000))
-  }
+  if (acknowledge.length > 0) await client.ackInbound(claim.claimId, acknowledge, AbortSignal.timeout(5_000))
+  if (release.length > 0) await client.releaseInbound(claim.claimId, release, AbortSignal.timeout(5_000))
 }
 
 export function startTelegramDeskInboundPoll(

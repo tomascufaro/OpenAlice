@@ -10,7 +10,7 @@
  * without ever asking the AI agent to traffic its own workspaceId.
  *
  * The MCP server's `/mcp/:wsId` route invokes every factory with the URL's
- * wsId at request time. From the agent's POV, `inbox_push({ docs, comments })`
+ * wsId at request time. From the agent's POV, `inbox_push({ body })`
  * has no identity parameter — workspaceId is invisible, baked into the
  * tool by the server. Forgery surface is zero because the URL is the
  * only identity carrier and `.mcp.json` is per-workspace.
@@ -25,6 +25,7 @@
  */
 
 import type { Tool } from 'ai'
+import type { SessionRuntimeSelection } from '../workspaces/session-runtime-binding.js'
 import type { IInboxStore, InboxEntry, InboxOrigin } from './inbox-store.js'
 import type { IEntityStore } from './entity-store.js'
 import type { IProvenanceStore } from './provenance-store.js'
@@ -35,12 +36,17 @@ import type { ArtifactRef, SessionOrigin } from './provenance-store.js'
 import type { IssuesSnapshot, IssueDetail, WikilinkIssueRef } from '../workspaces/issues/board.js'
 import type { WorkspaceSessionDirectory } from '../workspaces/session-directory.js'
 import type { HeadlessStructuredOutput } from '../workspaces/headless-output.js'
-import type { HeadlessInquirySubject, HeadlessTaskStatus } from '../workspaces/headless-task-registry.js'
+import type { HeadlessTaskRecord, HeadlessInquirySubject, HeadlessTaskStatus } from '../workspaces/headless-task-registry.js'
 import type {
   ApplyTemplateUpgradeInput,
+  SkillProjectionRequest,
   TemplateUpgradePlan,
   TemplateUpgradeResult,
 } from '../workspaces/template-upgrade.js'
+import type { OrchestrationManager } from '../workspaces/orchestration/index.js'
+import type { ScriptDatafeedManager } from '../domain/market-data/datafeed/script-manager.js'
+import type { ScriptNewsfeedManager } from '../domain/news/newsfeed/script-manager.js'
+import type { ScriptBrokerManager } from '../domain/trading/plugin/plugin-manager.js'
 
 export type WorkspaceConversationTarget =
   | { kind: 'resume'; resumeId: string }
@@ -119,6 +125,12 @@ export interface WorkspaceConversationTask {
   readonly finishedAt?: number
   readonly durationMs?: number
   readonly error?: string
+  readonly exitCode?: number | null
+  readonly signal?: string | null
+  readonly killed?: boolean
+  readonly processStarted?: boolean
+  readonly stderrTail?: string
+  readonly stderrTruncated?: boolean
   readonly structured: HeadlessStructuredOutput | null
 }
 
@@ -131,19 +143,45 @@ export type WorkspaceConversationAskResult =
       readonly workspace: string
       readonly agent: string
       readonly resolution: Exclude<WorkspaceConversationResolution, { mode: 'unavailable' }>
+      readonly deduplicated?: boolean
     }
   | {
       readonly status: 'unavailable'
       readonly resolution: Extract<WorkspaceConversationResolution, { mode: 'unavailable' }>
     }
 
+export interface WorkspaceConversationMailboxItem {
+  readonly id: string
+  readonly taskId: string
+  readonly resumeId: string
+  readonly workspaceId: string
+  readonly agent: string
+  readonly status: 'done' | 'failed' | 'interrupted'
+  readonly assistantText: string | null
+  readonly error?: string
+  readonly durationMs?: number
+  readonly reportSource?: {
+    readonly kind: 'scheduled-issue'
+    readonly workspaceId: string
+    readonly workspaceTag?: string
+    readonly issueId: string
+    readonly issueTitle?: string
+    readonly fire?: 'schedule' | 'manual' | 'retry'
+  }
+  readonly createdAt: number
+}
+
 export interface WorkspaceConversationControl {
+  /** Follow the live Issue ownership policy, including first-owner recruitment. */
+  replyToIssue?(input: import('../workspaces/dispatch-communication.js').IssueCommentRequest): Promise<{ taskId: string; resumeId: string }>
+
   ask(input: {
     readonly prompt: string
     /** Optional execution watchdog. Omit to let the Session run to completion. */
     readonly timeoutMs?: number
     readonly target: WorkspaceConversationTarget
     readonly agent?: string
+    readonly selection?: SessionRuntimeSelection
     /** Add the artifact-reconstruction preamble when a fresh fallback worker is
      * required. Provenance may still resolve as reconstructed when this is
      * false; prompt semantics and attribution are deliberately independent. */
@@ -153,12 +191,20 @@ export interface WorkspaceConversationControl {
     /** Optional business reverse link persisted with the dispatched task. */
     readonly subject?: HeadlessInquirySubject
   }): Promise<WorkspaceConversationAskResult>
+  check?(input: {
+    readonly recipientResumeId?: string
+    readonly workspaceId?: string
+  }): Promise<WorkspaceConversationMailboxItem[]>
+  ackTasks?(input: {
+    readonly recipientResumeId: string
+    readonly taskIds: readonly string[]
+  }): Promise<void>
   read(taskId: string): Promise<WorkspaceConversationTask | null>
 }
 
 /** Launcher-owned reconciliation for the caller's current Workspace. */
 export interface WorkspaceTemplateUpgradeControl {
-  plan(workspaceId: string): Promise<TemplateUpgradePlan>
+  plan(workspaceId: string, projection?: SkillProjectionRequest): Promise<TemplateUpgradePlan>
   apply(workspaceId: string, input: ApplyTemplateUpgradeInput): Promise<TemplateUpgradeResult>
 }
 
@@ -225,14 +271,17 @@ export interface WorkspaceToolContext {
   /** Embedded provenance-aware headless conversation control; never routes
    * through the public HTTP API. */
   conversation?: WorkspaceConversationControl
+  /** Orca-grade worker orchestration control plane. Backed by WorkspaceService.orchestration. */
+  orchestration?: OrchestrationManager
   /** Agent-INVISIBLE run provenance, resolved server-side from the
    *  `x-openalice-run` header by the MCP / CLI route (never supplied by the
    *  agent). Factories pass it through to call sites (e.g. inbox_push →
    *  inboxStore.append) so a pushed entry self-links to its originating run /
    *  issue. Absent (interactive session, or no header) → undefined. */
+  callerRun?: Pick<HeadlessTaskRecord, 'taskId' | 'status' | 'trigger' | 'inquiry' | 'communication'>
   origin?: InboxOrigin
   /** GLOBAL issue-board reader — the cross-workspace board the
-   *  `alice-workspace` CLI surfaces (issue_list / issue_show read EVERY
+   *  `alice` CLI surfaces (issue_list / issue_show read EVERY
    *  workspace's issues, not just the caller's). Backed by the live
    *  WorkspaceService at the two build sites (cli.ts, mcp.ts). OPTIONAL: a
    *  context without a service (older callers, unit tests) omits it, and the
@@ -243,13 +292,76 @@ export interface WorkspaceToolContext {
     detail(wsId: string, id: string): Promise<IssueDetail | null>
     resolveByName(name: string): Promise<WikilinkIssueRef[]>
   }
+  issueRuns?: { start(wsId: string, id: string, retryRunId?: string): Promise<{ taskId: string }> }
   /** Safe current-Workspace template preview/apply surface. */
   templateUpgrades?: WorkspaceTemplateUpgradeControl
+  aliceHarnessUpgrades?: WorkspaceTemplateUpgradeControl
   /** Rename a product Session in this Workspace. Empty/null clears the nametag. */
   setSessionDisplayName?: (input: {
     readonly resumeId: string
     readonly displayName: string | null
   }) => Promise<{ resumeId: string; displayName?: string }>
+  /** Session control plane — inspect, interrupt, reconfigure, and change
+   * presence of product Sessions. Backed by the live WorkspaceService at the
+   * CLI/MCP build sites; absent in unit tests and older embedders. */
+  sessionControl?: {
+    show(resumeId: string): Promise<Record<string, unknown> | null>
+    interrupt(resumeId: string): Promise<{ resumeId: string; stopped: boolean }>
+    configure(input: {
+      resumeId: string
+      credential?: string
+      credentialSource?: 'native'
+      model?: string
+      effort?: string
+    }): Promise<{ resumeId: string; agent: string; runtime: unknown }>
+    setPresence(input: { resumeId: string; presence: 'active' | 'deleted' }): Promise<{ resumeId: string; presence: string }>
+    unreadCount(resumeId: string): number
+  }
+  /** Headless-run observability plane (read-only, agentSessionId never leaks). */
+  headlessControl?: {
+    list(input: {
+      wsId?: string
+      status?: HeadlessTaskStatus
+      limit?: number
+    }): {
+      tasks: unknown[]
+      summary: { done: number; needsAttention: number }
+      capacity: { running: number; limit: number }
+    }
+    show(taskId: string): Record<string, unknown> | null
+    logs(taskId: string, tailBytes?: number): Promise<Record<string, unknown> | null>
+  }
+  /** Scheduled Workspace Issue snapshot (next due times). */
+  scheduleControl?: {
+    list(wsId?: string): Promise<unknown>
+  }
+  /** Workspace default AI runtime settings control plane (.alice/settings.json). */
+  workspaceRuntimeControl?: {
+    get(input: {
+      readonly wsId?: string
+      readonly harness?: 'chat' | 'autoquant' | 'prediction'
+      readonly mode?: 'interactive' | 'headless'
+      readonly agent?: string
+    }): Promise<Record<string, unknown>>
+    set(input: {
+      readonly wsId?: string
+      readonly harness?: 'chat' | 'autoquant' | 'prediction'
+      readonly mode?: 'interactive' | 'headless' | 'both'
+      readonly agent?: string
+      readonly credential?: string
+      readonly credentialSource?: 'native'
+      readonly model?: string
+      readonly clearModel?: boolean
+      readonly effort?: string
+      readonly clearEffort?: boolean
+    }): Promise<Record<string, unknown>>
+  }
+  /** Project-scoped custom Workspace Datafeed script manager (alice datafeed CLI). */
+  scriptDatafeedManager?: ScriptDatafeedManager
+  /** Project-scoped official & Workspace Newsfeed hot-scraper manager (alice newsfeed CLI). */
+  scriptNewsfeedManager?: ScriptNewsfeedManager
+  /** Project-scoped official & Workspace UTA Broker Plugin manager (alice broker CLI). */
+  scriptBrokerManager?: ScriptBrokerManager
 }
 
 // ==================== Factory shape ====================
@@ -297,6 +409,7 @@ export class WorkspaceToolCenter {
  *  needs — kept structural so core/ doesn't depend on the workspaces/ module. */
 interface WorkspaceRegistryLike {
   registry: { get(id: string): { id: string; dir: string; tag: string } | undefined }
+  resolveRuntimeWorkspace?: (id: string) => { id: string; dir: string; tag: string } | undefined
 }
 
 interface InboxOriginRegistryLike {
@@ -318,7 +431,8 @@ export function makeWorkspaceResolver(
   getService: () => WorkspaceRegistryLike | null,
 ): NonNullable<WorkspaceToolContext['resolveWorkspace']> {
   return (id) => {
-    const meta = getService()?.registry.get(id)
+    const svc = getService()
+    const meta = svc?.resolveRuntimeWorkspace?.(id) ?? svc?.registry.get(id)
     return meta ? { id: meta.id, dir: meta.dir, tag: meta.tag } : null
   }
 }

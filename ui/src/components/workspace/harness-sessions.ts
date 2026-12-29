@@ -103,7 +103,7 @@ export function toHarnessSession(
 
 /**
  * A Session that was born on a headless turn and has never opened a TUI or
- * WebPi. Ask Alice / Auto Quant hide these by default; the Issue page still
+ * Web conversation. Ask Alice / Auto Quant hide these by default; the Issue page still
  * owns them.
  */
 export function isHeadlessBornWithoutInteractive(
@@ -189,4 +189,16 @@ export function flattenHarnessSessions(
 ): HarnessSession[] {
   return orderHarnessSessions(workspaces.flatMap((workspace) =>
     joinWorkspaceHarnessSessions(workspace, directories.get(workspace.id) ?? null, opts)))
+}
+
+
+/** Operational occupancy is visible even when a task is hidden from conversation history. */
+export function runningWorkspaceSessions(workspace: Workspace, directory: WorkspaceSessionDirectory | null): HarnessSession[] {
+  const entries = new Map(directory?.sessions.map(entry => [entry.resumeId, entry]) ?? [])
+  return orderHarnessSessions(workspace.sessions.flatMap(session => {
+    const entry = entries.get(session.resumeId) ?? null
+    if (entry?.lifecycle === 'retired') return []
+    const row = toHarnessSession(workspace.id, session, entry)
+    return row.headlessOccupying ? [row] : []
+  }))
 }

@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   configLoad: vi.fn(),
   getVersion: vi.fn(),
   getWorkspaceShell: vi.fn(),
+  refreshMachines: vi.fn(async () => undefined),
 }))
 
 vi.mock('../api', () => ({
@@ -29,6 +30,17 @@ vi.mock('../api/preferences', () => ({
   },
 }))
 
+vi.mock('../hooks/useUpdateLifecycle', () => ({
+  useUpdateLifecycle: () => ({ machines: { status: null, fleet: [], loading: false, busy: false, error: null, refresh: mocks.refreshMachines }, versionInfo: null, nativeStatus: null, workspaceStates: [],
+    projectWorkspaces: [], preferences: null, checking: false, error: null, availableCount: 0,
+    guidance: { app: false, backend: false, workspaceIds: [], needsAttentionWorkspaceIds: [], availableCount: 0, needsAttentionCount: 0 },
+    refresh: vi.fn(async () => undefined), savePreferences: vi.fn(async () => undefined) }),
+}))
+
+vi.mock('../contexts/workspaces-context', () => ({
+  useWorkspaces: () => ({ workspaces: [], openAgentConfig: vi.fn() }),
+}))
+
 beforeEach(async () => {
   vi.clearAllMocks()
   vi.stubGlobal('matchMedia', vi.fn(() => ({
@@ -44,6 +56,8 @@ beforeEach(async () => {
   await i18n.changeLanguage('en')
   mocks.getVersion.mockResolvedValue({
     current: '0.0.0',
+    channel: 'stable',
+    updateAuthority: 'source',
     latest: '0.0.0',
     hasUpdate: false,
     releaseUrl: '',
@@ -62,8 +76,14 @@ describe('SettingsPage loading', () => {
 
     render(<SettingsPage />)
 
-    expect(screen.getByRole('heading', { name: 'Language' })).toBeTruthy()
-    expect(screen.getByText('openalice start --home <path>')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Versions & updates' })).toBeTruthy()
+    expect(screen.getByText('Current environment')).toBeTruthy()
+    expect(screen.getByText('Current')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Agents & Models' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Trading & Brokers' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Connectors' })).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: 'Language' })).toBeNull()
+    expect(screen.queryByText('openalice run --home <path>')).toBeNull()
     expect(mocks.configLoad).not.toHaveBeenCalled()
   })
 })

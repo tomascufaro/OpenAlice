@@ -5,7 +5,7 @@
  * to whatever workspace+session this tab's spec points at:
  *
  *   { wsId }                — workspace selected, no session pinned: shows
- *                             a CTA prompting the user to spawn one.
+ *                             the new-conversation composer for that workspace.
  *   { wsId, sessionId }     — session pinned: shows the terminal slot for
  *                             that session, with the workspace's files
  *                             panel alongside.
@@ -16,17 +16,27 @@
  * keeps running on the server. Use the sidebar's × to actually delete.
  */
 
-import { useEffect } from 'react'
-import { Bot, Monitor } from 'lucide-react'
+import { inspectOccupiedSession } from '../components/workspace/session-busy-store'
+import { useHarnessWorkbenchContext } from '../components/harness/context'
+import { useEffect, useRef } from 'react'
+import { useSessionTakeovers } from '../hooks/useSessionTakeovers'
+import type { SessionRecord } from '../components/workspace/api'
+import { Monitor, Settings } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import '@xterm/xterm/css/xterm.css'
 
 import { useWorkspaces } from '../contexts/workspaces-context'
 import { useWorkspaceSessionData } from '../hooks/useWorkspaceData'
 import { useWorkspace } from '../tabs/store'
+import { agentSupportsWeb } from '../components/workspace/api'
 import { workspaceDisplayName, workspaceDisplayTitle } from '../components/workspace/display'
+import { HarnessLandingPage } from './ChatLandingPage'
 import { WorkspaceView } from '../components/workspace/WorkspaceView'
+import { StandbyWorkspaceBanner } from '../components/workspace/StandbyWorkspaceBanner'
+import { PageTopBar } from '../components/PageTopBar'
 import { WorkspaceFilesToggle } from '../components/workspace/WorkspaceFilesToggle'
+import { Button } from '../components/ui/button'
+import { AgentRuntimeIcon } from '../lib/agentRuntimeIcon'
 import type { ViewSpec } from '../tabs/types'
 
 interface Props {
@@ -37,16 +47,32 @@ interface Props {
 export function WorkspacePage({ spec, visible }: Props) {
   const { t } = useTranslation()
   const ctx = useWorkspaces()
+  const workbench = useHarnessWorkbenchContext()
   const openOrFocus = useWorkspace((s) => s.openOrFocus)
   const wsId = spec.params.wsId
   const sessionId = spec.params.sessionId ?? null
   const source = spec.params.source
   const {
     workspace,
-    sessions,
     session: activeRecord,
     updateRuntime,
+    loading,
+    error: loadError,
   } = useWorkspaceSessionData(wsId, sessionId)
+  const takeovers = useSessionTakeovers()
+  const heldRecord = useRef<SessionRecord | null>(null)
+  if (heldRecord.current?.id !== sessionId) heldRecord.current = null
+  if (activeRecord?.state === 'running' && activeRecord.surface !== 'headless') heldRecord.current = activeRecord
+  const takeover = takeovers?.requests.filter(row => row.workspaceId === wsId && row.recordId === sessionId && ['handoff', 'running', 'completed'].includes(row.state)).at(-1)
+  const handedOver = !!(takeover && heldRecord.current && (takeover.state === 'handoff' || takeover.state === 'running' || activeRecord?.state !== 'running' || activeRecord.surface === 'headless'))
+  const shownRecord = handedOver ? heldRecord.current : activeRecord
+  const interaction = (event: React.SyntheticEvent) => {
+    if (visible && activeRecord && !handedOver && !(event.target as HTMLElement).closest('[data-takeover-control]')) takeovers?.activity(wsId, activeRecord.id)
+  }
+  useEffect(() => {
+    if (handedOver || !visible || activeRecord?.state !== 'running' || activeRecord.surface !== 'headless') return
+    inspectOccupiedSession({ record: activeRecord, workspaceId: wsId, source })
+  }, [visible, activeRecord, wsId, sessionId, source, handedOver])
   const effectiveDefaultAgent = workspace?.defaultAgent ?? ctx.defaultAgent
   const defaultAgentEnabled =
     effectiveDefaultAgent !== null &&
@@ -91,117 +117,117 @@ export function WorkspacePage({ spec, visible }: Props) {
   if (!workspace) {
     return (
       <div className="workspaces-root flex flex-col items-center justify-center h-full text-muted-foreground text-sm">
-        {t('workspace.notFound')}
+        {loadError ?? (loading ? t('workspace.sessionOpening') : t('workspace.notFound'))}
       </div>
     )
   }
 
+  if (sessionId && !activeRecord) return (
+    <div role={loading ? 'status' : 'alert'} className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
+      {loadError ?? (loading ? t('workspace.sessionOpening') : t('workspace.sessionNotFound'))}
+    </div>
+  )
+
   const workspaceName = workspaceDisplayName(workspace)
-  const workspaceTitle = workspaceDisplayTitle(workspace)
   const hasCustomName = workspaceName !== workspace.tag
   const terminalCanvas =
-    !import.meta.env.VITE_DEMO_MODE &&
-    activeRecord?.state === 'running' &&
-    (activeRecord.surface ?? 'terminal') === 'terminal'
-  const pausedCanvas = activeRecord?.state === 'paused'
-  const workspaceCanvas = terminalCanvas || pausedCanvas
+    shownRecord?.state === 'running' &&
+    (shownRecord.surface ?? 'terminal') === 'terminal'
+  const pausedCanvas = shownRecord?.state === 'paused'
+  const webCanvas = shownRecord?.state === 'running' && shownRecord.surface === 'webpi'
+  const workspaceCanvas = terminalCanvas || webCanvas || pausedCanvas
+  // The surface toggle is offered only for runtimes that expose a structured
+  // protocol; a TUI-only runtime keeps its terminal without a dead button.
+  const canSwitchSurface = !handedOver && activeRecord?.state === 'running' && activeRecord.surface !== 'headless'
+    && (webCanvas || agentSupportsWeb(ctx.agents, activeRecord.agent))
+  const runtimeLabel = activeRecord
+    ? ctx.agents.find((agent) => agent.id === activeRecord.agent)?.displayName ?? activeRecord.agent
+    : ''
   const workspaceActions = (
     <>
-      {activeRecord?.agent === 'pi' && activeRecord.state === 'running' && (
-        <button
+      {activeRecord && canSwitchSurface && (
+        <Button
           type="button"
           onClick={() => {
-            if ((activeRecord.surface ?? 'terminal') === 'webpi') {
+            if (webCanvas) {
               void ctx.resumeSession(wsId, activeRecord.id, source)
             } else {
-              void ctx.openWebPiSession(wsId, activeRecord.id, source)
+              void ctx.openWebSession(wsId, activeRecord.id, source)
             }
           }}
-          className="flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-          title={(activeRecord.surface ?? 'terminal') === 'webpi' ? 'Open this Pi Session in the terminal' : 'Open this Pi Session in WebPi'}
+          variant="ghost"
+          size="sm"
+          className="text-[11px]"
+          title={webCanvas ? `Open this ${runtimeLabel} Session in the terminal` : `Open this ${runtimeLabel} Session in Web`}
         >
-          {(activeRecord.surface ?? 'terminal') === 'webpi'
+          {webCanvas
             ? <Monitor size={13} strokeWidth={2.25} aria-hidden="true" />
-            : <Bot size={13} strokeWidth={2.25} aria-hidden="true" />}
-          {(activeRecord.surface ?? 'terminal') === 'webpi' ? 'Open TUI' : 'WebPi · Beta'}
-        </button>
+            : <AgentRuntimeIcon agentId={activeRecord.agent} className="h-[13px] w-[13px]" />}
+          {webCanvas ? 'TUI' : 'GUI'}
+        </Button>
       )}
       <WorkspaceFilesToggle />
-      <button
+      {!workbench && <Button
         type="button"
         onClick={() => ctx.openAgentConfig(wsId)}
-        className="flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+        variant="ghost"
+        size="sm"
+        className="text-[11px]"
         title={t('workspace.configure')}
       >
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="12" r="3" />
-          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-        </svg>
+        <Settings size={13} aria-hidden />
         {t('workspace.settings')}
-      </button>
+      </Button>}
     </>
   )
 
-  // Sessions list: pass the full workspace.sessions. WorkspaceView's
-  // `runningSlots` is gated on sessionId so the multi-terminal mount
-  // only happens when a session is pinned (one session per tab still
-  // holds for the active path); when sessionId is null, the empty
-  // state needs the full list to render resume/continue cards.
+  if (!sessionId) return (
+    <div className="workspaces-root workspace-page-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <PageTopBar title={workspaceName} titleHint={workspaceDisplayTitle(workspace)} actions={workspaceActions}>
+        {hasCustomName && <span className="hidden font-mono text-[10px] text-muted-foreground/70 sm:inline">{workspace.tag}</span>}
+      </PageTopBar>
+      <StandbyWorkspaceBanner workspace={workspace} />
+      <HarnessLandingPage key={wsId} mode={source ?? 'chat'} spec={{ params: { targetWsId: wsId } }} showHeader={false} />
+    </div>
+  )
+
   return (
-    <div className={`workspaces-root workspace-page-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden${terminalCanvas ? ' is-terminal-canvas' : ''}${pausedCanvas ? ' is-paused-canvas' : ''}`}>
-      {/* Library, paused, WebPi, and demo surfaces keep a page-level header.
-       * A live TUI promotes these actions into the terminal's own titlebar so
-       * the primary canvas does not sit inside a second shell. */}
-      {!terminalCanvas && (
-        <div className="flex items-center justify-between px-3 py-1.5 border-b border-border bg-secondary/30 shrink-0">
-          <div
-            className="flex min-w-0 items-baseline gap-2 pr-2"
-            title={workspaceTitle}
-          >
-            <span className="truncate text-[12px] font-medium text-foreground">
-              {workspaceName}
-            </span>
+    <div onKeyDownCapture={interaction} onInputCapture={interaction} onPointerDownCapture={interaction} onWheelCapture={interaction} className={`workspaces-root workspace-page-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden${terminalCanvas ? ' is-terminal-canvas' : ''}${pausedCanvas ? ' is-paused-canvas' : ''}`}>
+      {/* Running renderers fill the shared header slot with session identity
+       * and these actions. Paused sessions own their header here. */}
+      {!terminalCanvas && !webCanvas && (
+        <PageTopBar title={workspaceName} titleHint={workspaceDisplayTitle(workspace)} actions={workspaceActions}>
             {hasCustomName && (
               <span className="hidden shrink-0 font-mono text-[10px] text-muted-foreground/70 sm:inline">
                 {workspace.tag}
               </span>
             )}
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            {workspaceActions}
-          </div>
-        </div>
+        </PageTopBar>
       )}
 
+      <StandbyWorkspaceBanner workspace={workspace} />
+
+      {handedOver && takeover && <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-4 py-2 text-xs">
+        <button className="text-left text-muted-foreground hover:text-foreground" onClick={() => takeovers?.select(takeover.id)}>{t(takeover.state === 'completed' ? 'takeover.complete' : 'takeover.occupied')} · {takeover.origin.issueId ?? takeover.origin.entry}</button>
+        {takeover.state === 'completed' && activeRecord && <Button variant="outline" size="sm" onClick={() => void (heldRecord.current?.surface === 'webpi' ? ctx.openWebSession(wsId, activeRecord.id, source) : ctx.resumeSession(wsId, activeRecord.id, source))}>{t('takeover.reopen')}</Button>}
+      </div>}
       <div className={`flex min-h-0 min-w-0 flex-1 flex-col${workspaceCanvas ? '' : ' p-3'}`}>
         <WorkspaceView
+          visible={visible}
           wsId={wsId}
           sessionId={sessionId}
           {...(source ? { source } : {})}
-          activeRecord={activeRecord}
-          sessions={sessions}
+          activeRecord={shownRecord}
+          readOnly={handedOver}
           agents={ctx.agents}
           label={workspaceName}
-          terminalHeaderActions={terminalCanvas ? workspaceActions : undefined}
-          onSpawnFresh={spawnDefault}
+          terminalHeaderActions={terminalCanvas || webCanvas ? workspaceActions : undefined}
           onResume={(id) => ctx.resumeSession(wsId, id, source)}
           onUpdateSessionRuntime={(_id, update) => updateRuntime(update).then(() => undefined)}
           onSaveSessionDisplayName={(resumeId, displayName) => (
             ctx.setSessionDisplayName(wsId, resumeId, displayName)
           )}
-          onOpenWebPi={(id) => ctx.openWebPiSession(wsId, id, source)}
-          onSelectSession={(id) => {
-            // Running session — already alive on the server, just
-            // navigate. Mirrors the sidebar's onSelectSession path.
-            openOrFocus({
-              kind: 'workspace',
-              params: {
-                wsId,
-                sessionId: id,
-                ...(source ? { source } : {}),
-              },
-            })
-          }}
+          onOpenWeb={(id) => ctx.openWebSession(wsId, id, source)}
           onSessionLost={() => {
             // 4404 from the WS upgrade — the session is gone server-side.
             // Refresh the list; the reconcile effect will close this tab.

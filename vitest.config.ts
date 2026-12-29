@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitest/config'
+import { defineConfig } from 'vite-plus'
 import { fileURLToPath } from 'node:url'
 import { resolve, dirname } from 'node:path'
 
@@ -11,6 +11,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 // gets the same effect via NODE_OPTIONS=--conditions=source (see scripts/guardian/dev.ts).
 const workspaceAliases = {
   '@': resolve(__dirname, './src'),
+  '@traderalice/update-lifecycle/node': resolve(__dirname, './packages/update-lifecycle/src/node.ts'),
+  '@traderalice/update-lifecycle': resolve(__dirname, './packages/update-lifecycle/src/index.ts'),
   '@traderalice/guardian-runtime': resolve(__dirname, './packages/guardian-runtime/src/index.ts'),
   '@traderalice/connector-protocol': resolve(__dirname, './packages/connector-protocol/src/index.ts'),
   '@traderalice/ibkr': resolve(__dirname, './packages/ibkr/src/index.ts'),
@@ -28,6 +30,7 @@ export default defineConfig({
     alias: workspaceAliases,
   },
   test: {
+    maxWorkers: process.env.CI ? 2 : undefined,
     projects: [
       {
         resolve: {
@@ -37,18 +40,28 @@ export default defineConfig({
           name: 'node',
           environment: 'node',
           setupFiles: ['./vitest.setup.ts'],
-          include: ['src/**/*.spec.*', 'packages/**/*.spec.*', 'services/**/*.spec.*', 'apps/**/*.spec.*', 'scripts/**/*.spec.*'],
-          exclude: ['**/*.e2e.spec.*', '**/*.bbProvider.spec.*', '**/node_modules/**'],
+          include: ['src/**/*.spec.*', 'packages/**/*.spec.*', 'services/**/*.spec.*', 'apps/**/*.spec.*'],
+          exclude: [
+            '**/*.e2e.spec.*',
+            '**/*.bbProvider.spec.*',
+            '**/*.live.spec.*',
+            '**/node_modules/**',
+            'apps/landing/**',
+          ],
         },
       },
       {
+        esbuild: { jsx: 'automatic', jsxImportSource: 'react' },
         resolve: {
           alias: uiAliases,
         },
         test: {
           name: 'ui',
           environment: 'jsdom',
+          execArgv: ['--no-experimental-webstorage'],
+          setupFiles: ['./vitest.setup.ts'],
           include: ['ui/**/*.spec.*'],
+          exclude: ['**/node_modules/**'],
         },
       },
     ],

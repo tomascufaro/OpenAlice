@@ -5,7 +5,9 @@
 import { configApi } from './config'
 import { scheduleApi } from './schedule'
 import { issuesApi } from './issues'
+import { dispatchApi } from './dispatch'
 import { tradingApi } from './trading'
+import { brokerApi } from './broker'
 import { marketDataApi } from './openbb'
 import { toolsApi } from './tools'
 import { agentStatusApi } from './agentStatus'
@@ -19,7 +21,7 @@ import { preferencesApi } from './preferences'
 import { inquiriesApi } from './inquiries'
 import { connectorsApi } from './connectors'
 import { agentConversationsApi } from './agentConversations'
-import { agentRuntimeLogApi } from './agentRuntimeLog'
+import { agentRuntimeLogApi, productActivityJournalApi } from './agentRuntimeLog'
 import { officeApi } from './office'
 import { aliceProjectApi } from './aliceProject'
 import { uiLayoutApi } from './ui-layout'
@@ -27,7 +29,9 @@ export const api = {
   config: configApi,
   schedule: scheduleApi,
   issues: issuesApi,
+  dispatch: dispatchApi,
   trading: tradingApi,
+  broker: brokerApi,
   marketData: marketDataApi,
   tools: toolsApi,
   agentStatus: agentStatusApi,
@@ -42,6 +46,7 @@ export const api = {
   connectors: connectorsApi,
   agentConversations: agentConversationsApi,
   agentRuntime: agentRuntimeLogApi,
+  productActivity: productActivityJournalApi,
   office: officeApi,
   aliceProject: aliceProjectApi,
   uiLayout: uiLayoutApi,
@@ -95,6 +100,8 @@ export type {
 } from './types'
 export type {
   ConnectorDefinition,
+  ConnectorAdapterMutation,
+  ConnectorAdapterMutationResult,
   PublicConnectorConfig,
   ConnectorHealth,
   ConnectorSettingsSnapshot,
@@ -110,3 +117,17 @@ export type {
   AgentConversationSource,
   AgentConversationTarget,
 } from './agentConversations'
+export type {
+  DispatchArtifact,
+  DispatchBoardSnapshot,
+  DispatchBoardSummary,
+  DispatchDeliverable,
+  DispatchEdge,
+  DispatchEdgeKind,
+  DispatchLane,
+  DispatchScheduleMarker,
+  DispatchSpan,
+  DispatchSpanDelivery,
+  DispatchSpanTrigger,
+  DispatchTemplateKind,
+} from './dispatch'

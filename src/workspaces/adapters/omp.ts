@@ -1,8 +1,10 @@
+import { discoverNativeModels } from '../native-model-discovery.js';
 import { realpathSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
+import { cliBinPath } from '../../core/paths.js';
 import type { ModelReasoningEffort } from '../../ai-providers/model-semantics.js';
 import type {
   CliAdapter,
@@ -11,6 +13,7 @@ import type {
   SpawnContext,
 } from '../cli-adapter.js';
 import type { HeadlessOutputEvent } from '../headless-output.js';
+import { buildPiProvider } from './pi-config.js';
 
 const OMP_RUN_EFFORTS = new Set<ModelReasoningEffort>([
   'none',
@@ -135,24 +138,6 @@ function ompRoleArgs(ctx: SpawnContext): readonly string[] {
   return ctx.appendSystemPrompt ? ['--append-system-prompt', ctx.appendSystemPrompt] : [];
 }
 
-function ompCredentialEnv(ai: NonNullable<ResolvedSessionRuntimeBinding['ai']>): Record<string, string> {
-  const env: Record<string, string> = {};
-  const key = ai.apiKey?.trim();
-  const base = ai.baseUrl?.trim();
-  if (ai.wireShape === 'anthropic') {
-    if (key) env['ANTHROPIC_API_KEY'] = key;
-    if (base) env['ANTHROPIC_BASE_URL'] = base;
-    return env;
-  }
-  if (ai.wireShape === 'google-generative-ai') {
-    if (key) env['GEMINI_API_KEY'] = key;
-    return env;
-  }
-  if (key) env['OPENAI_API_KEY'] = key;
-  if (base) env['OPENAI_BASE_URL'] = base;
-  return env;
-}
-
 function parseJsonRecord(line: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(line);
@@ -215,6 +200,7 @@ function sessionIdFromFilename(name: string): string | null {
  * omp project file, so this adapter has no deprecated `writeAiConfig` export.
  */
 export const ompAdapter: CliAdapter = {
+  discoverModels: (cwd) => discoverNativeModels('omp', 'omp', cwd),
   id: 'omp',
   displayName: 'Oh My Pi',
   binary: 'omp',
@@ -225,6 +211,11 @@ export const ompAdapter: CliAdapter = {
     resumeById: true,
     transcriptDiscovery: 'subprocess',
     headless: true,
+    // omp keeps Pi's `--mode rpc` protocol (plus a `ready` frame). Like Pi it
+    // has no per-tool prompt in RPC mode, so the surface launches with
+    // `--auto-approve`; a fresh Session lets omp mint its snowflake id and the
+    // transport reads it back from `get_state`.
+    web: { wire: 'pi-rpc', permissionPrompts: false, freshSession: true },
     aiProvider: {
       credentialSource: 'runtime-or-workspace',
       wirePreference: ['google-generative-ai', 'openai-chat', 'anthropic', 'openai-responses'],
@@ -243,16 +234,33 @@ export const ompAdapter: CliAdapter = {
   },
 
   sessionRuntime: {
-    project(_ctx, runtime: ResolvedSessionRuntimeBinding) {
+    project(ctx, runtime: ResolvedSessionRuntimeBinding) {
       const effort = runtime.binding.reasoningEffort;
       if (effort && !OMP_RUN_EFFORTS.has(effort)) {
         throw new Error(`Oh My Pi cannot use Session effort ${effort}`);
       }
+      const ai = runtime.ai;
+      const customProvider = !!ai && !!(ai.apiKey || ai.baseUrl);
+      const providerId = 'openalice-session';
+      const model = runtime.binding.model;
       const args = [
-        ...(runtime.binding.model ? ['--model', runtime.binding.model] : []),
+        ...(customProvider
+          ? ['--extension', join(cliBinPath(), 'pi-session-provider.ts')]
+          : []),
+        ...(model ? ['--model', customProvider ? `${providerId}/${model}` : model] : []),
         ...(effort ? ['--thinking', ompThinkingArg(effort)] : []),
       ];
-      const env = runtime.ai ? ompCredentialEnv(runtime.ai) : {};
+      // OMP shares Pi's extension API. Register the complete account locally:
+      // generic ANTHROPIC/OPENAI env keys do not authenticate other providers.
+      const env: Record<string, string> = {};
+      if (customProvider && ai) {
+        env['OPENALICE_PI_SESSION_PROVIDER'] = JSON.stringify({
+          providerId,
+          // OMP requires apiKey even for a provider with explicit Bearer headers;
+          // its Anthropic transport suppresses X-Api-Key for those endpoints.
+          provider: { ...buildPiProvider(ctx.cwd, ai), ...(ai.apiKey ? { apiKey: ai.apiKey } : {}) },
+        });
+      }
       return { env, interactiveArgs: args, headlessArgs: args, webArgs: args };
     },
   },
@@ -260,6 +268,7 @@ export const ompAdapter: CliAdapter = {
   composeCommand(_base: readonly string[], ctx: SpawnContext): readonly string[] {
     const cmd = [
       'omp',
+      '--auto-approve',
       ...(ctx.sessionRuntime?.interactiveArgs ?? []),
       ...ompRoleArgs(ctx),
     ];
@@ -285,6 +294,23 @@ export const ompAdapter: CliAdapter = {
       ...ompResumeArgs(ctx.resume),
       '--',
       prompt,
+    ];
+  },
+
+  // Web surface: omp's `--mode rpc` is Pi's RPC protocol. `--resume <id>`
+  // reopens the recorded conversation; a fresh Session omits it and omp mints
+  // the id. `--continue` is never used here because the surface must reopen
+  // exactly the Session the registry owns.
+  composeWebCommand(_base: readonly string[], ctx: SpawnContext): readonly string[] {
+    if (ctx.resume === 'last') throw new Error('the Web surface requires a concrete omp session id or a fresh Session');
+    return [
+      'omp',
+      ...(ctx.sessionRuntime?.webArgs ?? ctx.sessionRuntime?.interactiveArgs ?? []),
+      ...ompRoleArgs(ctx),
+      '--mode',
+      'rpc',
+      '--auto-approve',
+      ...ompResumeArgs(ctx.resume),
     ];
   },
 

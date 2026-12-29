@@ -1,30 +1,30 @@
 /**
- * "Ask Alice" secondary sidebar — your chat history.
- *
- * Makes the two lifecycle actions explicit: "New chat" creates a Session inside
- * the recent Chat Workspace; "New workspace" creates a new durable context
- * container. Workspaces keep their actual names and Sessions hang underneath.
- *
- * Named-workspace creation (a custom tag) lives in the Workspaces activity —
- * this surface is for chatting, not workspace management.
+ * Current-Workspace conversations and actions, shared by the primary Harness
+ * navigation and the internal sidebar presentation. Creating a conversation
+ * enters the existing launcher; opening one never implicitly resumes it.
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactElement } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  Check,
   AppWindow,
+  ChartNoAxesCombined,
+  Radar,
+  Layers,
   ChevronDown,
   ChevronRight,
   Clock3,
   LayoutGrid,
   Layers3,
   LoaderCircle,
+  MessageSquare,
   MessageSquarePlus,
-  Network,
+  MoreHorizontal,
   PanelsTopLeft,
+  Plus,
   Settings as SettingsIcon,
-  X,
+  Trash2,
+  Zap,
 } from 'lucide-react'
 
 import { useWorkspaces } from '../../contexts/workspaces-context'
@@ -32,16 +32,16 @@ import { RefreshNotice, Skeleton } from '../StateViews'
 import { useWorkspace } from '../../tabs/store'
 import { getFocusedTab } from '../../tabs/types'
 import {
-  MANAGER_WORKSPACE_ID,
-  type ManagerWorkspaceSnapshot,
+  isStandbyWorkspace,
   type SessionRecord,
   type Workspace,
 } from './api'
+import { WorkspaceActivationBadge } from './WorkspaceActivationBadge'
+import { ConfirmDialog } from '../ConfirmDialog'
 import { CreateWorkspaceDialog } from './CreateWorkspaceDialog'
 import { WorkspaceOffboardingDialog } from './WorkspaceOffboardingDialog'
 import {
   ConversationBrowserDialog,
-  WorkspacePickerDialog,
 } from './WorkspaceNavigationDialogs'
 import { SessionRow } from './Sidebar'
 import { SidebarActionMenu } from './SidebarActionMenu'
@@ -49,6 +49,7 @@ import { SessionSettingsDialog } from './SessionSettingsDialog'
 import { workspaceDisplayName, workspaceDisplayTitle } from './display'
 import {
   flattenHarnessSessions,
+  runningWorkspaceSessions,
   joinWorkspaceHarnessSessions,
   type HarnessSession,
 } from './harness-sessions'
@@ -59,18 +60,27 @@ import { useWorkspaceSessionDirectories } from '../../hooks/useWorkspaceSessionD
 import { useReorderMotion } from './useReorderMotion'
 import { preferencesApi } from '../../api/preferences'
 import { useHarnessPreferences } from '../../hooks/useHarnessPreferences'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubTrigger,
+  DropdownMenuSubContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { RunningSessionGroup } from './RunningSessionGroup'
+import { useSessionBusyDialog } from './session-busy-store'
 import { Button } from '@/components/ui/button'
 import type { ChatDisplayMode } from './chat-display-mode'
+import { SelectionIndicator } from '../SelectionIndicator'
+import { HarnessNavigationGroup } from './HarnessNavigationGroup'
+import { HarnessWorkspaceEntry } from './HarnessWorkspaceEntry'
 
 const CHAT_TEMPLATE = 'chat'
 const AUTO_QUANT_TEMPLATE = 'auto-quant-v2'
@@ -88,12 +98,15 @@ export function ChatWorkspaceSection({
   onNavigate = () => undefined,
   mode = 'chat',
   displayMode = 'focused',
-  onRequestDisplayMode = () => undefined,
+  placement = 'sidebar',
+  compact = false,
 }: {
   onNavigate?: () => void
   mode?: 'chat' | 'auto-quant' | 'prediction'
+  /** Legacy render variants stay internal while the product shell fixes this to Current Workspace. */
   displayMode?: ChatDisplayMode
-  onRequestDisplayMode?: (mode: ChatDisplayMode) => void
+  placement?: 'sidebar' | 'navigation'
+  compact?: boolean
 }): ReactElement | null {
   const { t } = useTranslation()
   const ctx = useWorkspaces()
@@ -109,13 +122,14 @@ export function ChatWorkspaceSection({
     : mode === 'prediction' ? 'auto-prediction-landing' : 'chat-landing'
   const starterTag = mode === 'auto-quant' ? 'auto-quant' : mode === 'prediction' ? 'prediction' : 'chat'
   const isWsFocus = focused?.kind === 'workspace' && focused.params.source === source
-  const isManagerFocus = mode === 'chat' && focused?.kind === 'workspace-manager'
   const selection = isWsFocus
     ? { wsId: focused.params.wsId, sessionId: focused.params.sessionId ?? null }
     : null
   const landingOwnsStatus = focused?.kind === landingKind
-  const routeWorkspaceId = isWsFocus
+  const routeWorkspaceId = isWsFocus || (focused?.kind === 'workspace-details' && focused.params.source === source)
     ? focused.params.wsId
+    : focused?.kind === 'harness-surface' && focused.params.source === source
+      ? focused.params.wsId
     : focused?.kind === landingKind
       ? focused.params.targetWsId ?? null
       : null
@@ -165,10 +179,10 @@ export function ChatWorkspaceSection({
   const [pendingDelete, setPendingDelete] = useState<Workspace | null>(null)
   const [showCreate, setShowCreate] = useState(false)
   const [recentWorkspaceId, setRecentWorkspaceId] = useState<string | null>(null)
-  const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
   const [conversationBrowserOpen, setConversationBrowserOpen] = useState(false)
   const [conversationWorkspaceId, setConversationWorkspaceId] = useState<string | null>(null)
-  const [busySession, setBusySession] = useState<HarnessSession | null>(null)
+  const showBusy = (row: HarnessSession) => useSessionBusyDialog.getState().show({ record: { ...row.session, title: row.title }, workspaceId: row.workspaceId, source })
+  const [pendingArchive, setPendingArchive] = useState<HarnessSession | null>(null)
   const [settingsTarget, setSettingsTarget] = useState<{
     workspaceId: string
     sessionId: string
@@ -187,13 +201,20 @@ export function ChatWorkspaceSection({
     let live = true
     void preferencesApi.getQuickChat()
       .then((preferences) => {
-        if (live) setRecentWorkspaceId(preferences.recentChatWorkspaceId)
+        if (live) setRecentWorkspaceId(current => current ?? preferences.recentChatWorkspaceId)
       })
       .catch(() => undefined)
     return () => {
       live = false
     }
   }, [mode])
+
+  // This component now stays mounted across product areas. Keep a Chat desk
+  // entered via a deep link or the general launcher when leaving that route;
+  // Quant/Prediction continue to use their explicit durable default pointers.
+  useEffect(() => {
+    if (mode === 'chat' && routeWorkspaceId) setRecentWorkspaceId(routeWorkspaceId)
+  }, [mode, routeWorkspaceId])
 
   const preferredWorkspaceId = routeWorkspaceId
     ?? (mode === 'auto-quant'
@@ -210,8 +231,10 @@ export function ChatWorkspaceSection({
   }
 
   const rememberViewedWorkspace = (workspaceId: string): void => {
-    if (mode === 'auto-quant') return
+    if (mode !== 'chat') return
     setRecentWorkspaceId(workspaceId)
+    const target = chatWorkspaces.find((workspace) => workspace.id === workspaceId)
+    if (target && isStandbyWorkspace(target)) return
     void preferencesApi.rememberRecentChatWorkspace(workspaceId).catch(() => undefined)
   }
 
@@ -230,7 +253,7 @@ export function ChatWorkspaceSection({
 
   const activateRosterSession = (row: HarnessSession): void => {
     if (row.headlessOccupying) {
-      setBusySession(row)
+      showBusy(row)
       return
     }
     rememberViewedWorkspace(row.workspaceId)
@@ -240,22 +263,13 @@ export function ChatWorkspaceSection({
     })
   }
 
-  useEffect(() => {
-    if (!busySession) return
-    const stillRunning = recentRoster.some((row) =>
-      row.workspaceId === busySession.workspaceId
-      && row.resumeId === busySession.resumeId
-      && row.headlessOccupying)
-    if (!stillRunning) setBusySession(null)
-  }, [busySession, recentRoster])
-
-  const resumeRosterSession = (row: HarnessSession): void => {
+  const resumeRosterSession = async (row: HarnessSession): Promise<void> => {
     if (row.headlessOccupying || !row.resumable) return
     rememberViewedWorkspace(row.workspaceId)
     if (row.session.surface === 'webpi') {
-      void ctx.openWebPiSession(row.workspaceId, row.session.id, source)
+      await ctx.openWebSession(row.workspaceId, row.session.id, source)
     } else {
-      void ctx.resumeSession(row.workspaceId, row.session.id, source)
+      await ctx.resumeSession(row.workspaceId, row.session.id, source)
     }
     onNavigate()
   }
@@ -264,10 +278,21 @@ export function ChatWorkspaceSection({
     ctx.requestDeleteSession(row.workspaceId, row.session.id)
   }
 
+  const commitArchive = async (row: HarnessSession): Promise<void> => {
+    if (row.session.state === 'running') {
+      await ctx.pauseSession(row.workspaceId, row.session.id)
+    }
+    await ctx.setSessionPresence(row.workspaceId, row.resumeId, 'archived')
+    await sessionDirectories.refresh()
+  }
+
   const archiveRosterSession = (row: HarnessSession): void => {
     if (row.headlessOccupying) return
-    void ctx.setSessionPresence(row.workspaceId, row.resumeId, 'archived')
-      .then(() => sessionDirectories.refresh())
+    if (row.session.state === 'running') {
+      setPendingArchive(row)
+      return
+    }
+    void commitArchive(row)
       .catch((err) => console.error('workspaces.archive_failed', { resumeId: row.resumeId, err }))
   }
 
@@ -289,6 +314,17 @@ export function ChatWorkspaceSection({
     workspaceId: string,
     onSelected: () => void,
   ): void => {
+    const target = chatWorkspaces.find((workspace) => workspace.id === workspaceId)
+    if (target && isStandbyWorkspace(target) && ctx.requestActivateWorkspace) {
+      void ctx.requestActivateWorkspace(workspaceId)
+        .then((activated) => {
+          if (!activated) return
+          if (mode === 'chat') setRecentWorkspaceId(workspaceId)
+          onSelected()
+        })
+        .catch(() => undefined)
+      return
+    }
     if (mode === 'auto-quant') {
       // Unlike Chat's recency hint, this is the durable AutoQuant readiness
       // pointer. Change it only from an explicit Workspace selection/creation,
@@ -311,11 +347,6 @@ export function ChatWorkspaceSection({
     onSelected()
   }
 
-  const openWorkspacePicker = (restoreFocus: HTMLElement | null): void => {
-    dialogRestoreFocusRef.current = restoreFocus
-    setWorkspacePickerOpen(true)
-  }
-
   const openConversationBrowser = (
     workspaceId: string | null,
     restoreFocus: HTMLElement | null,
@@ -329,15 +360,107 @@ export function ChatWorkspaceSection({
   // so hid the cold-load skeleton (and the New-chat CTA) during the exact 30s
   // window we want to fill, leaving a blank pane. Only bail once templates are
   // known-loaded AND there genuinely is no chat template (broken deployment).
-  if (ctx.templatesLoaded && !chatTemplate && ctx.templatesError === null) return null
+  if (placement === 'sidebar' && ctx.templatesLoaded && !chatTemplate && ctx.templatesError === null) return null
+
+  const navigation = placement === 'navigation'
+  const preferenceLoaded = mode === 'auto-quant' ? ctx.autoQuantPreferenceLoaded
+    : mode === 'prediction' ? ctx.autoPredictionPreferenceLoaded : true
+  const preferenceError = mode === 'auto-quant' ? ctx.autoQuantPreferenceError
+    : mode === 'prediction' ? ctx.autoPredictionPreferenceError : null
+  const navigationLoaded = ctx.hasLoaded && (mode === 'chat' || (ctx.templatesLoaded && preferenceLoaded))
+  const navigationError = ctx.listError || ctx.templatesError || preferenceError
+    || (mode !== 'chat' && ctx.templatesLoaded && !chatTemplate ? t('workspace.templatesUnavailableDescription') : null)
+  const refreshNavigation = () => Promise.all([
+    ctx.refresh(), ctx.refreshTemplates(), sessionDirectories.refresh(),
+    mode === 'auto-quant' ? ctx.refreshAutoQuantPreference()
+      : mode === 'prediction' ? ctx.refreshAutoPredictionPreference?.() : undefined,
+  ])
+  const ready = mode === 'chat' || (mode === 'auto-quant'
+    ? ctx.autoQuantPreferenceLoaded && chatWorkspaces.some(workspace => workspace.id === ctx.autoQuantDefaultWorkspaceId)
+    : ctx.autoPredictionPreferenceLoaded && chatWorkspaces.some(workspace => workspace.id === ctx.autoPredictionDefaultWorkspaceId))
+  const currentWorkspace = ready ? focusedWorkspace : null
+  const harnessTitle = mode === 'chat' ? t('office.harness.chat')
+    : t(mode === 'auto-quant' ? 'nav.item.autoQuant' : 'nav.item.autoPrediction')
+  const studioActive = focused?.kind === 'harness-surface' && focused.params.source === source
+    && focused.params.wsId === currentWorkspace?.id && focused.params.capability === 'studio'
+  const newLabel = mode === 'auto-quant' ? t('autoQuant.newResearch')
+    : mode === 'prediction' ? t('autoPrediction.newResearch') : t('chat.newChat')
+  const openLanding = () => navigate({
+    kind: landingKind,
+    params: currentWorkspace ? { targetWsId: currentWorkspace.id } : {},
+  })
+  const contextMenu = (
+    <ChatWorkspaceContextFooter
+      iconOnly={navigation}
+      harness={mode}
+      workspace={currentWorkspace}
+      workspaces={chatWorkspaces}
+      sessionCount={currentWorkspace ? rosterByWorkspace.get(currentWorkspace.id)?.length ?? 0 : 0}
+      createWorkspaceLabel={mode === 'auto-quant' ? t('autoQuant.newWorkspace')
+        : mode === 'prediction' ? t('autoPrediction.newWorkspace') : t('chat.newWorkspace')}
+      onConfigure={() => currentWorkspace && ctx.openAgentConfig(currentWorkspace.id)}
+      onActivate={
+        currentWorkspace && ctx.requestActivateWorkspace
+          ? () => void ctx.requestActivateWorkspace?.(currentWorkspace.id)
+          : undefined
+      }
+      onDetails={() => currentWorkspace && navigate({ kind: 'workspace-details', params: { wsId: currentWorkspace.id, source } })}
+      onUpgrade={() => currentWorkspace && ctx.openAgentConfig(currentWorkspace.id, undefined, 'template')}
+      onSelectWorkspace={(workspaceId) => selectHarnessWorkspace(workspaceId, () => {
+        navigate({ kind: landingKind, params: { targetWsId: workspaceId } })
+      })}
+      onBrowseSessions={(restoreFocus) => openConversationBrowser(currentWorkspace?.id ?? null, restoreFocus)}
+      onCreateWorkspace={() => setShowCreate(true)}
+    />
+  )
+  const navigationSessions = (currentWorkspace ? rosterByWorkspace.get(currentWorkspace.id) ?? [] : []).filter(row => !row.headlessOccupying)
+  const runningSessions = currentWorkspace ? runningWorkspaceSessions(currentWorkspace,
+    sessionDirectories.directories.get(currentWorkspace.id) ?? null) : []
+  const runningGroup = <RunningSessionGroup sessions={runningSessions} onSelect={showBusy} />
+  const visibleNavigationSessions = selectRecentSidebarWorkset(navigationSessions, isRosterRowActive, 4)
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      {/* Starting a conversation is the primary action. Creating a Workspace is
-          a lower-frequency context-boundary action attached to the list it
-          affects, rather than a competing half-width CTA. */}
-      <div className="grid grid-cols-1 gap-2 px-2 pt-2 pb-1">
-        <button
+    <div className={navigation ? 'min-w-0' : 'flex h-full min-h-0 flex-col'}>
+      {navigation ? (
+        <HarnessNavigationGroup
+          title={harnessTitle}
+          compact={compact}
+          compactIcon={mode === 'chat' ? <MessageSquare size={15} strokeWidth={1.75} aria-hidden />
+            : mode === 'auto-quant' ? <ChartNoAxesCombined size={17} strokeWidth={1.75} aria-hidden /> : <Radar size={17} strokeWidth={1.75} aria-hidden />}
+          active={(isWsFocus && (compact || !selection?.sessionId)) || landingOwnsStatus || (compact && studioActive) || (focused?.kind === 'workspace-details' && focused.params.source === source)}
+          showNewAction={mode === 'chat' || Boolean(navigationLoaded && !navigationError && currentWorkspace)}
+          newLabel={newLabel} onOpen={openLanding} menu={contextMenu}
+        >
+          {(navigationError || sessionDirectories.error) ? (
+            <RefreshNotice message={t('workspace.dataUnavailableSidebar')} actionLabel={t('common.retry')}
+              onAction={() => void refreshNavigation()} />
+          ) : !navigationLoaded ? (
+            <div className="space-y-2 px-2 py-2" aria-label={t('common.loading')}><Skeleton className="h-3 w-24" /><Skeleton className="h-3 w-32" /></div>
+          ) : null}
+          {mode !== 'chat' && navigationLoaded && !navigationError && chatWorkspaces.length > 0 && (
+            <HarnessWorkspaceEntry active={studioActive}
+              state={currentWorkspace ? 'ready' : 'select'}
+              onOpen={() => currentWorkspace
+                ? navigate({ kind: 'harness-surface', params: { wsId: currentWorkspace.id, capability: 'studio', source: mode } })
+                : openLanding()} />
+          )}
+          {runningGroup}
+          {visibleNavigationSessions.map(row => (
+            <HarnessSessionRow enterOnSelect key={`${row.workspaceId}:${row.resumeId}`} row={row} isActive={isRosterRowActive(row)}
+              onSelect={() => activateRosterSession(row)} onPause={() => pauseRosterSession(row)}
+              onResume={() => resumeRosterSession(row)} onDelete={() => deleteRosterSession(row)}
+              onArchive={() => archiveRosterSession(row)} onSettings={() => openSessionSettings(row)} />
+          ))}
+          {navigationSessions.length > visibleNavigationSessions.length && (
+            <button type="button" onClick={event => openConversationBrowser(currentWorkspace?.id ?? null, event.currentTarget)}
+              className="oa-nav-row flex min-h-10 w-full items-center rounded-md px-2 text-left text-[12px] text-muted-foreground hover:bg-sidebar-accent md:min-h-8">
+              {t('chat.viewAllConversations', { count: navigationSessions.length })}
+            </button>
+          )}
+        </HarnessNavigationGroup>
+      ) : <>
+      <div className="grid grid-cols-1 gap-1 px-1.5 pb-2 pt-2">
+        <Button
           type="button"
           onClick={() => navigate({
             kind: landingKind,
@@ -345,25 +468,28 @@ export function ChatWorkspaceSection({
               ? { targetWsId: focusedWorkspace.id }
               : {},
           })}
-          className="oa-pressable flex w-full items-center gap-2 rounded-lg border border-primary/25 bg-primary/10 px-3 py-2.5 text-left text-[13px] font-medium text-foreground hover:border-primary/45 hover:bg-primary/15"
+          variant="secondary"
+          className="oa-chat-new-action h-9 w-full justify-start px-2.5 text-sidebar-accent-foreground"
         >
-          <MessageSquarePlus size={15} strokeWidth={2.15} className="shrink-0 text-primary" />
-          <span>{mode === 'auto-quant'
+          <MessageSquarePlus size={15} strokeWidth={2} className="shrink-0 text-primary" />
+          <span className="text-body">{mode === 'auto-quant'
             ? t('autoQuant.newResearch')
             : mode === 'prediction' ? t('autoPrediction.newResearch') : t('chat.newChat')}</span>
-        </button>
+        </Button>
         {mode !== 'chat' && focusedWorkspace && (
-          <button
+          <Button
             type="button"
             onClick={() => navigate({
               kind: 'harness-surface',
               params: { wsId: focusedWorkspace.id, capability: 'studio', source: mode },
             })}
-            className="oa-pressable flex w-full items-center gap-2 rounded-lg border border-border bg-background px-3 py-2.5 text-left text-[13px] font-medium text-foreground hover:border-primary/35 hover:bg-muted"
+            variant="ghost"
+            size="lg"
+            className="w-full justify-start px-2.5 text-muted-foreground"
           >
-            <AppWindow size={15} strokeWidth={2.05} className="shrink-0 text-primary" />
-            <span>{t('harnessSurface.studio')}</span>
-          </button>
+            <Layers size={14} strokeWidth={1.5} className="shrink-0 text-muted-foreground" aria-hidden />
+            <span className="text-body">{t('harnessSurface.studio')}</span>
+          </Button>
         )}
       </div>
 
@@ -421,34 +547,10 @@ export function ChatWorkspaceSection({
         />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-      {mode === 'chat' && (
-        <ManagerWorkspaceRow
-          manager={ctx.workspaceManager}
-          loaded={ctx.workspaceManagerLoaded}
-          isFocused={isManagerFocus}
-          activeSessionId={isManagerFocus && focused?.kind === 'workspace-manager' ? focused.params.sessionId ?? null : null}
-          onOpen={() => navigate({ kind: 'workspace-manager', params: {} })}
-          onOpenSession={(sessionId) => navigate({
-            kind: 'workspace-manager',
-            params: { sessionId },
-          })}
-          onPauseSession={(sessionId) => void ctx.pauseSession(MANAGER_WORKSPACE_ID, sessionId)}
-          onResumeSession={(sessionId, surface) => {
-            if (surface === 'webpi') {
-              void ctx.openWebPiSession(MANAGER_WORKSPACE_ID, sessionId)
-            } else {
-              void ctx.resumeSession(MANAGER_WORKSPACE_ID, sessionId)
-            }
-            onNavigate()
-          }}
-          onDeleteSession={(sessionId) => ctx.requestDeleteSession(MANAGER_WORKSPACE_ID, sessionId)}
-        />
-      )}
-
       <div className="px-3 pb-1 pt-1.5">
-        <span className="min-w-0 truncate text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/60">
+        <h3 className="text-caption min-w-0 truncate font-medium text-muted-foreground/70">
           {t('nav.item.workspaces')}
-        </span>
+        </h3>
       </div>
       <ul ref={workspaceListRef} className="py-0.5">
         {/* Cold load: the list is empty because it hasn't fetched yet, NOT
@@ -472,7 +574,7 @@ export function ChatWorkspaceSection({
         )}
         {ctx.hasLoaded && chatWorkspaces.length === 0 && !showListError && (
           <li className="px-3 py-2.5">
-            <p className="text-[12px] text-muted-foreground/60">
+            <p className="text-caption text-muted-foreground/60">
               {mode === 'auto-quant'
                 ? t('autoQuant.noWorkspacesYet')
                 : mode === 'prediction' ? t('autoPrediction.noWorkspacesYet') : t('chat.noChatWorkspacesYet')}
@@ -499,6 +601,11 @@ export function ChatWorkspaceSection({
             onArchiveSession={archiveRosterSession}
             onSettingsSession={openSessionSettings}
             onConfigure={() => ctx.openAgentConfig(w.id)}
+            onActivate={
+              ctx.requestActivateWorkspace
+                ? () => void ctx.requestActivateWorkspace?.(w.id)
+                : undefined
+            }
             onDelete={() => setPendingDelete(w)}
             onSpawn={() => navigate({ kind: landingKind, params: { targetWsId: w.id } })}
           />
@@ -508,39 +615,9 @@ export function ChatWorkspaceSection({
       )}
       </div>
 
-      <ChatWorkspaceContextFooter
-        harness={mode}
-        workspace={focusedWorkspace}
-        workspaces={chatWorkspaces}
-        displayMode={displayMode}
-        showManager={mode === 'chat'}
-        createWorkspaceLabel={mode === 'auto-quant'
-          ? t('autoQuant.newWorkspace')
-          : mode === 'prediction' ? t('autoPrediction.newWorkspace') : t('chat.newWorkspace')}
-        onRequestDisplayMode={onRequestDisplayMode}
-        onConfigure={() => focusedWorkspace && ctx.openAgentConfig(focusedWorkspace.id)}
-        onUpgrade={() => focusedWorkspace && ctx.openAgentConfig(focusedWorkspace.id, undefined, 'template')}
-        onOpenWorkspacePicker={openWorkspacePicker}
-        onBrowseSessions={(restoreFocus) => openConversationBrowser(focusedWorkspace?.id ?? null, restoreFocus)}
-        onOpenManager={() => navigate({ kind: 'workspace-manager', params: {} })}
-        onCreateWorkspace={() => setShowCreate(true)}
-      />
+      {contextMenu}
+      </>}
 
-      <WorkspacePickerDialog
-        harness={mode}
-        open={workspacePickerOpen}
-        workspaces={chatWorkspaces}
-        currentWorkspaceId={focusedWorkspace?.id ?? null}
-        restoreFocusRef={dialogRestoreFocusRef}
-        onOpenChange={setWorkspacePickerOpen}
-        onSelectWorkspace={(workspaceId) => {
-          selectHarnessWorkspace(workspaceId, () => {
-            setWorkspacePickerOpen(false)
-            onRequestDisplayMode('focused')
-            navigate({ kind: landingKind, params: { targetWsId: workspaceId } })
-          })
-        }}
-      />
       <ConversationBrowserDialog
         harness={mode}
         open={conversationBrowserOpen}
@@ -559,13 +636,21 @@ export function ChatWorkspaceSection({
         }}
       />
 
-      <HeadlessSessionBusyDialog
-        row={busySession}
-        open={busySession !== null}
-        onOpenChange={(open) => {
-          if (!open) setBusySession(null)
-        }}
-      />
+      {pendingArchive && (
+        <ConfirmDialog
+          title={t('workspace.archiveRunningSessionTitle', { title: pendingArchive.title })}
+          message={t('workspace.archiveRunningSessionMessage', { title: pendingArchive.title })}
+          confirmLabel={t('workspace.archiveSessionAction')}
+          cancelLabel={t('common.cancel')}
+          workingLabel={t('workspace.archiveSessionWorking')}
+          variant="primary"
+          onConfirm={async () => {
+            await commitArchive(pendingArchive)
+            setPendingArchive(null)
+          }}
+          onClose={() => setPendingArchive(null)}
+        />
+      )}
 
       {settingsRow && (
         <SessionSettingsDialog
@@ -603,9 +688,13 @@ export function ChatWorkspaceSection({
           presetTemplate={templateName}
           initialTag={nextWorkspaceTag(ctx.workspaces, starterTag)}
           onCreated={(workspace) => {
-            ctx.refresh()
+            void ctx.refresh()
+            if (isStandbyWorkspace(workspace)) {
+              if (mode === 'chat') setRecentWorkspaceId(workspace.id)
+              navigate({ kind: landingKind, params: { targetWsId: workspace.id } })
+              return
+            }
             selectHarnessWorkspace(workspace.id, () => {
-              onRequestDisplayMode('focused')
               navigate({ kind: landingKind, params: { targetWsId: workspace.id } })
             })
           }}
@@ -628,160 +717,194 @@ export function ChatWorkspaceSection({
 }
 
 interface ChatWorkspaceContextFooterProps {
+  iconOnly?: boolean
   harness: 'chat' | 'auto-quant' | 'prediction'
   workspace: Workspace | null
   workspaces: readonly Workspace[]
-  displayMode: ChatDisplayMode
-  showManager: boolean
+  sessionCount: number
   createWorkspaceLabel: string
-  onRequestDisplayMode: (mode: ChatDisplayMode) => void
   onConfigure: () => void
+  onActivate?: () => void
   onUpgrade: () => void
-  onOpenWorkspacePicker: (restoreFocus: HTMLElement | null) => void
+  onDetails: () => void
+  onSelectWorkspace: (workspaceId: string) => void
   onBrowseSessions: (restoreFocus: HTMLElement | null) => void
-  onOpenManager: () => void
   onCreateWorkspace: () => void
 }
 
 function ChatWorkspaceContextFooter(props: ChatWorkspaceContextFooterProps): ReactElement {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
+  const contextMenuLabelId = useId()
+  const pendingActionRef = useRef<(() => void) | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
 
-  const closeAndRun = (action: () => void) => {
-    setOpen(false)
-    action()
-  }
-  const title = props.displayMode === 'focused'
-    ? (props.workspace ? workspaceDisplayName(props.workspace) : t('chat.currentWorkspace'))
-    : props.displayMode === 'recent'
-      ? (props.harness === 'auto-quant'
-          ? t('autoQuant.recentResearch')
-          : props.harness === 'prediction'
-            ? t('autoPrediction.recentResearch')
-            : t('chat.recentConversations'))
-      : t('nav.item.workspaces')
-  const subtitle = props.displayMode === 'focused'
-    ? t('chat.currentWorkspace')
-    : props.displayMode === 'recent'
-      ? t('chat.allWorkspaces')
-      : t('chat.multiModeDescription')
-  const TriggerIcon = props.displayMode === 'recent' ? Clock3 : LayoutGrid
+  const workspaceTitle = props.workspace ? workspaceDisplayName(props.workspace) : t('chat.currentWorkspace')
+  const harnessTitle = props.harness === 'auto-quant'
+    ? t('nav.item.autoQuant')
+    : props.harness === 'prediction' ? t('nav.item.autoPrediction') : t('office.harness.chat')
+  const workspaceSessionCount = props.harness === 'auto-quant'
+    ? t('autoQuant.workspaceSessionCount', { count: props.sessionCount })
+    : props.harness === 'prediction'
+      ? t('autoPrediction.workspaceSessionCount', { count: props.sessionCount })
+      : t('chat.workspaceSessionCount', { count: props.sessionCount })
+  const workspaceMeta = props.workspace?.displayName
+    ? `${props.workspace.tag} · ${workspaceSessionCount}`
+    : workspaceSessionCount
   const upgrade = props.workspace?.upgradeAvailable ?? null
   const upgradeVersion = upgrade?.to.replace(/^v(?=\d)/, '') ?? ''
-  const contextLabel = props.harness === 'auto-quant'
-    ? t('autoQuant.workspaceContextLabel', { name: title })
-    : props.harness === 'prediction'
-      ? t('autoPrediction.workspaceContextLabel', { name: title })
-      : t('chat.workspaceContextLabel', { name: title })
   const contextMenuLabel = props.harness === 'auto-quant'
     ? t('autoQuant.workspaceContextMenu')
     : props.harness === 'prediction'
       ? t('autoPrediction.workspaceContextMenu')
       : t('chat.workspaceContextMenu')
 
-  const modeOption = (
-    mode: ChatDisplayMode,
-    label: string,
-    icon: ReactElement,
-    disabled = false,
-  ) => (
-    <button
-      type="button"
-      onClick={() => closeAndRun(() => props.onRequestDisplayMode(mode))}
-      disabled={disabled}
-      aria-pressed={props.displayMode === mode}
-      className="flex min-h-9 w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-muted disabled:cursor-default disabled:opacity-40"
-    >
-      <span className="flex h-4 w-4 shrink-0 items-center justify-center text-muted-foreground" aria-hidden>
-        {icon}
-      </span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {props.displayMode === mode && <Check size={13} strokeWidth={2.2} className="shrink-0 text-primary" aria-hidden />}
-    </button>
-  )
+  const queueAction = (action: () => void) => {
+    pendingActionRef.current = action
+  }
+
+  const menuItemClass = 'oa-workspace-context-item min-h-7 gap-2 rounded-md px-2 py-1 text-muted-foreground focus:bg-muted focus:text-foreground'
 
   return (
-    <div className="shrink-0 border-t border-border/60 bg-secondary p-2">
-      <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger
+    <div className={props.iconOnly ? 'shrink-0' : 'shrink-0 border-t border-border/60 bg-secondary p-1.5'}>
+      <DropdownMenu
+        open={open}
+        onOpenChange={setOpen}
+        onOpenChangeComplete={(nextOpen) => {
+          if (nextOpen) return
+          const action = pendingActionRef.current
+          pendingActionRef.current = null
+          if (!action) return
+          triggerRef.current?.focus()
+          action()
+        }}
+      >
+        <DropdownMenuTrigger
           render={<button
             ref={triggerRef}
             type="button"
             aria-label={upgrade
-              ? t('chat.workspaceContextUpdateLabel', { name: title, version: upgradeVersion })
-              : contextLabel}
-            className="oa-pressable flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              ? t('chat.workspaceContextUpdateLabel', { name: workspaceTitle, version: upgradeVersion })
+              : contextMenuLabel}
+            className={props.iconOnly ? 'oa-icon-action relative flex h-8 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-foreground' : 'oa-pressable text-caption flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-muted-foreground hover:bg-muted hover:text-foreground'}
           />}
         >
-          <TriggerIcon className="h-3.5 w-3.5 shrink-0" aria-hidden />
-          <span className="min-w-0 flex-1">
-            <span className="block truncate font-medium text-foreground" title={props.displayMode === 'focused' && props.workspace ? workspaceDisplayTitle(props.workspace) : title}>
-              {title}
-            </span>
-            <span className={`mt-0.5 block truncate text-[10px] ${upgrade ? 'font-medium text-primary' : 'text-muted-foreground/70'}`}>
-              {upgrade ? t('chat.workspaceUpdateAvailable', { version: upgradeVersion }) : subtitle}
-            </span>
+          {!props.iconOnly && <AppWindow className="h-3.5 w-3.5 shrink-0" aria-hidden />}
+          <span
+            className={props.iconOnly ? 'sr-only' : 'min-w-0 flex-1 truncate font-medium text-foreground'}
+            title={harnessTitle}
+          >
+            {harnessTitle}
           </span>
-          {upgrade && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" aria-hidden />}
-          <ChevronDown className={`h-3.5 w-3.5 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
-        </PopoverTrigger>
+          {upgrade && <span className={`h-1.5 w-1.5 shrink-0 rounded-full bg-primary ${props.iconOnly ? 'absolute right-0 top-0' : ''}`} aria-hidden />}
+          <MoreHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        </DropdownMenuTrigger>
 
-        <PopoverContent
-          role="dialog"
-          aria-label={contextMenuLabel}
-          side="top"
+        <DropdownMenuContent
+          aria-labelledby={contextMenuLabelId}
+          side={props.iconOnly ? 'bottom' : 'top'}
           align="start"
           sideOffset={4}
-          initialFocus={false}
-          className="z-40 max-h-[min(34rem,calc(100vh-1rem))] w-72 max-w-[calc(100vw-1rem)] gap-0 overflow-y-auto overscroll-contain rounded-lg border border-border/70 bg-popover p-1.5 text-popover-foreground shadow-lg ring-0 [scrollbar-gutter:stable]"
+          className="z-40 max-h-[min(30rem,calc(100vh-1rem))] w-60 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain rounded-xl border border-border/70 bg-popover p-1 text-popover-foreground shadow-lg ring-0 [scrollbar-gutter:stable]"
         >
-          <p className="px-2 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/60">
-            {t('chat.view')}
-          </p>
-          {modeOption('focused', t('chat.currentWorkspace'), <LayoutGrid size={14} strokeWidth={2} />, props.workspace === null)}
-          {modeOption('recent', t('chat.recentMode'), <Clock3 size={14} strokeWidth={2} />)}
-          {modeOption('multi', t('chat.multiMode'), <PanelsTopLeft size={14} strokeWidth={2} />)}
+          <span id={contextMenuLabelId} className="sr-only">{contextMenuLabel}</span>
+          <DropdownMenuGroup>
+            <DropdownMenuLabel className="text-micro px-2 py-1 font-medium text-muted-foreground/70">
+              {t('settings.group.workspace')}
+            </DropdownMenuLabel>
+            <div className="flex items-stretch gap-1">
+              <DropdownMenuItem
+                disabled={!props.workspace}
+                onClick={() => queueAction(props.onDetails)}
+                title={t('workspaceDetails.title')}
+                aria-label={props.workspace
+                  ? t('chat.currentWorkspaceLabel', { workspace: workspaceDisplayTitle(props.workspace) })
+                  : t('chat.currentWorkspace')}
+                className="oa-workspace-context-item min-h-12 min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-lg px-2 py-2 text-foreground focus:bg-muted focus:text-foreground"
+              >
+                <LayoutGrid size={15} strokeWidth={2} className="mt-0.5 shrink-0" aria-hidden />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{workspaceTitle}</span>
+                  {props.workspace && (
+                    <span className="text-micro mt-0.5 block truncate font-normal text-muted-foreground">
+                      {workspaceMeta}
+                    </span>
+                  )}
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger aria-label={t('chat.switchWorkspace')} title={t('chat.switchWorkspace')}
+                  className="oa-workspace-context-item min-h-12 w-8 shrink-0 justify-center rounded-lg px-1 text-muted-foreground focus:bg-muted focus:text-foreground [&>svg]:mx-auto">
+                  <span className="sr-only">{t('chat.switchWorkspace')}</span>
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent
+                  sideOffset={6}
+                  className="flex max-h-[min(24rem,var(--available-height))] w-60 max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-xl border border-border/70 p-1 shadow-lg ring-0"
+                >
+                  <DropdownMenuGroup className="shrink-0">
+                    <DropdownMenuLabel className="text-micro px-2 py-1 font-medium text-muted-foreground/70">
+                      {t('chat.switchWorkspace')}
+                    </DropdownMenuLabel>
+                  </DropdownMenuGroup>
+                  <DropdownMenuRadioGroup value={props.workspace?.id ?? ''}
+                    className="min-h-0 overflow-y-auto overscroll-contain">
+                    {props.workspaces.map((workspace) => (
+                      <DropdownMenuRadioItem key={workspace.id} value={workspace.id} closeOnClick
+                        aria-label={workspaceDisplayTitle(workspace)}
+                        title={workspaceDisplayTitle(workspace)}
+                        onClick={() => queueAction(() => props.onSelectWorkspace(workspace.id))}
+                        className="oa-workspace-context-item min-h-8 gap-2 rounded-md py-1 pl-2 pr-8"
+                      >
+                        <span className="min-w-0 flex-1 truncate">{workspaceDisplayName(workspace)}</span>
+                        <WorkspaceActivationBadge workspace={workspace} size="xs" />
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                  <DropdownMenuSeparator className="mx-0 shrink-0 bg-border/60" />
+                  <DropdownMenuItem onClick={() => queueAction(props.onCreateWorkspace)}
+                    className={menuItemClass + ' shrink-0'}>
+                    <Plus size={14} strokeWidth={2} aria-hidden />
+                    <span className="min-w-0 flex-1 truncate">{props.createWorkspaceLabel}</span>
+                  </DropdownMenuItem>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            </div>
+          </DropdownMenuGroup>
 
-          <div className="my-1 border-t border-border/60" />
+          <DropdownMenuSeparator className="mx-0 bg-border/60" />
 
-          <button
-            type="button"
-            onClick={() => closeAndRun(() => props.onOpenWorkspacePicker(triggerRef.current))}
-            disabled={props.workspaces.length === 0}
-            className="flex min-h-9 w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-default disabled:opacity-40"
-          >
-            <LayoutGrid size={14} strokeWidth={2} aria-hidden />
-            <span className="min-w-0 flex-1 truncate">{t('chat.switchWorkspace')}</span>
-            <ChevronRight size={13} strokeWidth={2} className="shrink-0 text-muted-foreground/60" aria-hidden />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => closeAndRun(props.onConfigure)}
+          {props.workspace && isStandbyWorkspace(props.workspace) && props.onActivate && (
+            <DropdownMenuItem
+              onClick={() => queueAction(() => props.onActivate?.())}
+              className={`${menuItemClass} font-medium text-primary focus:text-primary`}
+            >
+              <Zap size={14} strokeWidth={2} aria-hidden />
+              <span className="min-w-0 flex-1 truncate">{t('workspace.activation.activate')}</span>
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem
+            onClick={() => queueAction(props.onConfigure)}
             disabled={!props.workspace}
-            className="flex min-h-9 w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-default disabled:opacity-40"
+            className={menuItemClass}
           >
             <SettingsIcon size={14} strokeWidth={2} aria-hidden />
             <span className="min-w-0 flex-1 truncate">{t('workspace.configure')}</span>
-          </button>
+          </DropdownMenuItem>
           {upgrade && (
-            <button
-              type="button"
-              onClick={() => closeAndRun(props.onUpgrade)}
+            <DropdownMenuItem
+              onClick={() => queueAction(props.onUpgrade)}
               aria-label={t('chat.reviewWorkspaceUpdateLabel', { version: upgradeVersion })}
-              className="flex min-h-9 w-full items-center gap-2.5 rounded-md bg-primary/10 px-2.5 py-2 text-left text-xs font-medium text-primary transition-colors hover:bg-primary/15"
+              className={`${menuItemClass} bg-muted font-medium text-foreground focus:bg-muted focus:text-foreground`}
             >
               <Layers3 size={14} strokeWidth={2} aria-hidden />
               <span className="min-w-0 flex-1 truncate">{t('chat.reviewWorkspaceUpdate')}</span>
-              <span className="shrink-0 tabular-nums text-[10px] text-primary/75">v{upgradeVersion}</span>
-            </button>
+              <span className="text-micro shrink-0 tabular-nums text-muted-foreground">v{upgradeVersion}</span>
+            </DropdownMenuItem>
           )}
-          <button
-            type="button"
-            onClick={() => closeAndRun(() => props.onBrowseSessions(triggerRef.current))}
+          <DropdownMenuItem
+            onClick={() => queueAction(() => props.onBrowseSessions(triggerRef.current))}
             disabled={props.workspaces.length === 0}
-            className="flex min-h-9 w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-default disabled:opacity-40"
+            className={menuItemClass}
           >
             <ChevronRight size={14} strokeWidth={2} aria-hidden />
             <span className="min-w-0 flex-1 truncate">
@@ -791,27 +914,9 @@ function ChatWorkspaceContextFooter(props: ChatWorkspaceContextFooterProps): Rea
                   ? t('autoPrediction.browseResearch')
                   : t('chat.browseWorkspace')}
             </span>
-          </button>
-          {props.showManager && (
-            <button
-              type="button"
-              onClick={() => closeAndRun(props.onOpenManager)}
-              className="flex min-h-9 w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <Network size={14} strokeWidth={2} aria-hidden />
-              <span className="min-w-0 flex-1 truncate">{t('workspaceManager.title')}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => closeAndRun(props.onCreateWorkspace)}
-            className="flex min-h-9 w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          >
-            <PanelsTopLeft size={14} strokeWidth={2} aria-hidden />
-            <span className="min-w-0 flex-1 truncate">{props.createWorkspaceLabel}</span>
-          </button>
-        </PopoverContent>
-      </Popover>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
     </div>
   )
 }
@@ -896,7 +1001,7 @@ function HarnessSessionRoster(props: HarnessSessionRosterProps): ReactElement {
         <section className="border-b border-border/55 pb-1" aria-label={t('chat.runningInBackground')}>
           <button
             type="button"
-            className="oa-nav-row flex min-h-8 w-full items-center gap-2 px-3 text-left text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground hover:text-foreground"
+            className="oa-nav-row text-micro flex min-h-8 w-full items-center gap-2 px-3 text-left font-medium text-muted-foreground hover:text-foreground"
             onClick={() => setRunningExpanded((expanded) => !expanded)}
             aria-expanded={runningExpanded}
           >
@@ -913,15 +1018,15 @@ function HarnessSessionRoster(props: HarnessSessionRosterProps): ReactElement {
               : <ChevronRight size={12} strokeWidth={2.25} aria-hidden />}
           </button>
           {runningExpanded && (
-            <div ref={runningRef} className="oa-disclosure-enter">
+            <div ref={runningRef}>
               {running.map(renderRow)}
             </div>
           )}
         </section>
       )}
 
-      <div className="flex items-center gap-2 px-3 pb-1 pt-1.5">
-        <span className="min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/60">
+      <div className="flex min-h-8 items-center gap-2 px-3.5 pb-1 pt-2">
+        <span data-testid="harness-recent-heading" className="text-caption min-w-0 flex-1 truncate font-medium text-muted-foreground/70">
           {props.harness === 'auto-quant'
             ? t('autoQuant.recentResearch')
             : props.harness === 'prediction'
@@ -929,17 +1034,17 @@ function HarnessSessionRoster(props: HarnessSessionRosterProps): ReactElement {
               : t('chat.recentConversations')}
         </span>
         {recent.length > 0 && (
-          <span className="text-[10px] tabular-nums text-muted-foreground/45">{recent.length}</span>
+          <span className="text-micro tabular-nums text-muted-foreground/50">{recent.length}</span>
         )}
       </div>
 
       <div ref={recentRef}>
         {props.sessions.length === 0 ? (
-          <p className="px-3 py-3 text-xs leading-relaxed text-muted-foreground/60">
+          <p className="text-caption px-3 py-3 text-muted-foreground/60">
             {props.emptyCopy}
           </p>
         ) : recent.length === 0 ? (
-          <p className="px-3 py-2 text-[11px] leading-relaxed text-muted-foreground/55">
+          <p className="text-caption px-3 py-2 text-muted-foreground/55">
             {t('chat.allConversationsRunning')}
           </p>
         ) : visibleRecent.map(renderRow)}
@@ -948,7 +1053,7 @@ function HarnessSessionRoster(props: HarnessSessionRosterProps): ReactElement {
       {recent.length > visibleRecent.length && (
         <button
           type="button"
-          className="oa-nav-row group flex min-h-9 w-full items-center gap-2 px-3 py-1.5 text-left text-xs font-medium text-primary hover:bg-primary/5"
+          className="oa-nav-row text-body group mx-1.5 flex min-h-8 w-[calc(100%-0.75rem)] items-center gap-2 rounded-md px-2 py-1 text-left font-medium text-foreground hover:bg-sidebar-accent"
           onClick={(event) => props.onBrowseSessions(event.currentTarget)}
         >
           <span className="min-w-0 flex-1 truncate">
@@ -961,7 +1066,7 @@ function HarnessSessionRoster(props: HarnessSessionRosterProps): ReactElement {
           <ChevronRight
             size={13}
             strokeWidth={2.2}
-            className="shrink-0 text-primary/65 transition-transform group-hover:translate-x-0.5 motion-reduce:transition-none"
+            className="shrink-0 text-muted-foreground"
             aria-hidden
           />
         </button>
@@ -1021,14 +1126,14 @@ function AllWorkspaceRecentSessions(props: AllWorkspaceRecentSessionsProps): Rea
 
       {props.workspaces.length === 0 && (
         <div className="border-t border-border/60 p-2">
-          <button
-            type="button"
+          <Button
+            variant="outline"
             onClick={props.onCreateWorkspace}
-            className="btn-secondary w-full justify-center"
+            className="w-full"
           >
             <PanelsTopLeft size={14} strokeWidth={2} aria-hidden />
             {t('chat.newWorkspace')}
-          </button>
+          </Button>
         </div>
       )}
     </div>
@@ -1058,17 +1163,17 @@ function FocusedChatWorkspace(props: FocusedChatWorkspaceProps): ReactElement {
   if (!props.workspace) {
     return (
       <div className="flex min-h-0 flex-1 flex-col px-3 py-3">
-        <p className="text-xs leading-relaxed text-muted-foreground">
+        <p className="text-caption leading-relaxed text-muted-foreground">
           {t('chat.focusedEmpty')}
         </p>
-        <button
-          type="button"
+        <Button
+          variant="outline"
           onClick={props.onCreateWorkspace}
-          className="btn-secondary mt-3 w-full justify-center"
+          className="mt-3 w-full"
         >
           <PanelsTopLeft size={14} strokeWidth={2} aria-hidden />
           {t('chat.newWorkspace')}
-        </button>
+        </Button>
       </div>
     )
   }
@@ -1093,99 +1198,6 @@ function FocusedChatWorkspace(props: FocusedChatWorkspaceProps): ReactElement {
   )
 }
 
-interface ManagerWorkspaceRowProps {
-  manager: ManagerWorkspaceSnapshot | null
-  loaded: boolean
-  isFocused: boolean
-  activeSessionId: string | null
-  onOpen: () => void
-  onOpenSession: (sessionId: string) => void
-  onPauseSession: (sessionId: string) => void
-  onResumeSession: (sessionId: string, surface: SessionRecord['surface']) => void
-  onDeleteSession: (sessionId: string) => void
-}
-
-/** Launcher-owned Manager conversations belong beside ordinary Chat history,
- * but remain outside the business Workspace tree and registry. */
-function ManagerWorkspaceRow(props: ManagerWorkspaceRowProps): ReactElement {
-  const { t } = useTranslation()
-  const [expanded, setExpanded] = useState(false)
-  const sessions = useMemo(
-    () => orderSessionsForSidebar(props.manager?.sessions ?? []),
-    [props.manager?.sessions],
-  )
-  const sessionListRef = useReorderMotion<HTMLDivElement>(
-    sessions.map((session) => session.id),
-  )
-  const hasRunning = sessions.some((session) => session.state === 'running')
-
-  return (
-    <div className="px-2 pb-1 pt-1">
-      <div
-        className={`group relative flex w-full items-center overflow-hidden rounded-lg border transition-colors ${
-          props.isFocused
-            ? 'border-primary/35 bg-primary/10 text-foreground'
-            : 'border-border/70 bg-secondary/45 text-foreground hover:border-primary/25 hover:bg-muted'
-        }`}
-      >
-        <span className="pointer-events-none absolute inset-y-0 right-0 w-20 bg-gradient-to-l from-accent/[0.07] to-transparent" />
-        <button
-          type="button"
-          onClick={() => setExpanded((current) => !current)}
-          disabled={sessions.length === 0}
-          className="oa-icon-action oa-workspace-row-action relative ml-1 flex h-8 w-6 shrink-0 items-center justify-center rounded text-muted-foreground/55 hover:text-foreground disabled:cursor-default disabled:opacity-30"
-          aria-label={expanded ? t('chat.collapseSessions') : t('chat.expandSessions')}
-          title={expanded ? t('chat.collapseSessions') : t('chat.expandSessions')}
-        >
-          {expanded
-            ? <ChevronDown size={13} strokeWidth={2.25} />
-            : <ChevronRight size={13} strokeWidth={2.25} />}
-        </button>
-        <button
-          type="button"
-          onClick={props.onOpen}
-          aria-label={t('workspaceManager.title')}
-          aria-current={props.isFocused && props.activeSessionId === null ? 'page' : undefined}
-          className="oa-pressable relative flex min-w-0 flex-1 items-center gap-2.5 py-2.5 pl-1 pr-3 text-left"
-        >
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary transition-transform group-hover:scale-105">
-            <Network size={14} strokeWidth={2.1} />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-[12px] font-semibold">{t('workspaceManager.title')}</span>
-            <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">{t('workspaceManager.sidebarDescription')}</span>
-          </span>
-          {!props.loaded ? (
-            <span aria-hidden className="h-2.5 w-4 animate-pulse rounded bg-muted-foreground/15" />
-          ) : sessions.length > 0 ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-[10px] tabular-nums text-muted-foreground/55">
-              <span className={`h-1.5 w-1.5 rounded-full ${hasRunning ? 'bg-success' : 'bg-muted-foreground/35'}`} />
-              {sessions.length}
-            </span>
-          ) : null}
-        </button>
-      </div>
-
-      {expanded && sessions.length > 0 && (
-        <div ref={sessionListRef} className="oa-disclosure-enter ml-[18px] border-l border-border/50">
-          {sessions.map((session) => (
-            <SessionRow
-              key={session.id}
-              reorderId={session.id}
-              session={session}
-              isActive={props.activeSessionId === session.id}
-              onSelect={() => props.onOpenSession(session.id)}
-              onPause={() => props.onPauseSession(session.id)}
-              onResume={() => props.onResumeSession(session.id, session.surface)}
-              onDelete={() => props.onDeleteSession(session.id)}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
 interface ChatWorkspaceRowProps {
   workspace: Workspace
   sessions: readonly HarnessSession[]
@@ -1200,18 +1212,20 @@ interface ChatWorkspaceRowProps {
   onArchiveSession: (row: HarnessSession) => void
   onSettingsSession: (row: HarnessSession) => void
   onConfigure: () => void
+  onActivate?: () => void
   onDelete: () => void
   /** Spawn a fresh agent session in THIS workspace (and open it). */
   onSpawn: () => void
 }
 
 function HarnessSessionRow(props: {
+  enterOnSelect?: boolean
   row: HarnessSession
   workspaceLabel?: string
   isActive: boolean
   onSelect: () => void
   onPause: () => void
-  onResume: () => void
+  onResume: () => void | Promise<void>
   onDelete: () => void
   onArchive?: () => void
   onRestore?: () => void
@@ -1221,6 +1235,7 @@ function HarnessSessionRow(props: {
   const row = props.row
   return (
     <SessionRow
+      enterOnSelect={props.enterOnSelect}
       reorderId={`${row.workspaceId}:${row.resumeId}`}
       session={row.session.title === row.title ? row.session : { ...row.session, title: row.title }}
       displayTitle={row.title}
@@ -1229,7 +1244,7 @@ function HarnessSessionRow(props: {
       headlessOccupying={row.headlessOccupying}
       resumable={row.resumable}
       failed={row.failed}
-      canDelete={false}
+      canDelete={!row.headlessOccupying}
       onSelect={props.onSelect}
       onHeadlessBusy={props.onSelect}
       onPause={props.onPause}
@@ -1239,60 +1254,6 @@ function HarnessSessionRow(props: {
       onRestore={props.onRestore}
       onSettings={props.onSettings}
     />
-  )
-}
-
-function HeadlessSessionBusyDialog(props: {
-  row: HarnessSession | null
-  open: boolean
-  onOpenChange: (open: boolean) => void
-}): ReactElement {
-  const { t } = useTranslation()
-  const issueId = props.row?.issueId
-
-  return (
-    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogContent className="min-w-0 overflow-hidden sm:max-w-md">
-        <DialogHeader className="min-w-0">
-          <div className="flex min-w-0 max-w-full items-start gap-3 pr-7">
-            <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
-              <LoaderCircle
-                size={18}
-                strokeWidth={2.25}
-                className="animate-spin motion-reduce:animate-none"
-                aria-hidden
-              />
-            </span>
-            <div className="min-w-0 space-y-1.5">
-              <DialogTitle>{t('chat.headlessBusyTitle')}</DialogTitle>
-              <DialogDescription>{t('chat.headlessBusyDescription')}</DialogDescription>
-            </div>
-          </div>
-        </DialogHeader>
-
-        {props.row && (
-          <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/70 bg-muted/35 px-3.5 py-3">
-            <p
-              className="line-clamp-2 min-w-0 max-w-full break-words text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere]"
-              title={props.row.title}
-            >
-              {props.row.title}
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {issueId
-                ? t('chat.headlessBusyIssue', { issue: issueId })
-                : t('chat.headlessBusyAgent', { agent: props.row.agent })}
-            </p>
-          </div>
-        )}
-
-        <DialogFooter>
-          <DialogClose render={<Button variant="outline" />}>
-            {t('common.close')}
-          </DialogClose>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   )
 }
 
@@ -1319,13 +1280,11 @@ function ChatWorkspaceRow(props: ChatWorkspaceRowProps): ReactElement {
   return (
     <li className="group relative" data-reorder-id={w.id}>
       <div
-        className={`flex items-center gap-1 pl-2 pr-2 py-1 text-[13px] cursor-pointer transition-colors ${
-          isSelected ? 'bg-muted text-foreground' : 'text-foreground hover:bg-muted/50'
+        className={`text-body relative flex items-center gap-1 py-1 pl-2 pr-2 transition-colors ${
+          isSelected ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'text-foreground hover:bg-sidebar-accent/65'
         }`}
       >
-        {isSelected && (
-          <span aria-hidden="true" className="absolute left-0 top-0 bottom-0 w-[2px] bg-primary" />
-        )}
+        {isSelected && <SelectionIndicator />}
         <button
           type="button"
           onClick={(e) => {
@@ -1349,22 +1308,24 @@ function ChatWorkspaceRow(props: ChatWorkspaceRowProps): ReactElement {
         <button
           type="button"
           onClick={props.onOpen}
+          aria-label={props.label}
           aria-current={isSelected ? 'page' : undefined}
           className="flex-1 min-w-0 flex items-center gap-2 text-left"
         >
           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusClass}`} aria-hidden="true" />
           <span className="min-w-0 flex-1">
-            <span className="block truncate font-medium" title={workspaceDisplayTitle(w)}>
-              {props.label}
+            <span className="flex items-center gap-1.5 min-w-0">
+              <span className="block truncate font-medium" title={props.label}>{props.label}</span>
+              <WorkspaceActivationBadge workspace={w} size="xs" />
             </span>
             {subtitle && (
-              <span className="block truncate text-[11px] leading-3 text-muted-foreground/65" title={subtitle}>
+              <span className="text-micro block truncate text-muted-foreground/65" title={subtitle}>
                 {subtitle}
               </span>
             )}
           </span>
           {orderedSessions.length > 0 && (
-            <span className="text-[11px] text-muted-foreground/45 tabular-nums shrink-0">
+            <span className="text-micro shrink-0 tabular-nums text-muted-foreground/45">
               {orderedSessions.length}
             </span>
           )}
@@ -1387,6 +1348,11 @@ function ChatWorkspaceRow(props: ChatWorkspaceRowProps): ReactElement {
         <SidebarActionMenu
           label={t('common.moreActions', { target: actionWorkspace })}
           items={[
+            ...(isStandbyWorkspace(w) && props.onActivate ? [{
+              label: t('workspace.activation.activate'),
+              icon: <Zap size={13} strokeWidth={2} />,
+              onSelect: () => props.onActivate?.(),
+            }] : []),
             {
               label: t('workspace.configure'),
               ariaLabel: t('chat.workspaceActions.configure', { workspace: actionWorkspace }),
@@ -1396,7 +1362,7 @@ function ChatWorkspaceRow(props: ChatWorkspaceRowProps): ReactElement {
             {
               label: t('chat.deleteWorkspace'),
               ariaLabel: t('chat.workspaceActions.offboard', { workspace: actionWorkspace }),
-              icon: <X size={13} strokeWidth={2.5} />,
+              icon: <Trash2 size={13} strokeWidth={2} />,
               onSelect: props.onDelete,
               danger: true,
             },
@@ -1404,7 +1370,7 @@ function ChatWorkspaceRow(props: ChatWorkspaceRowProps): ReactElement {
         />
       </div>
       {expanded && orderedSessions.length > 0 && (
-        <div ref={sessionListRef} className="oa-disclosure-enter ml-[18px] border-l border-border/50">
+        <div ref={sessionListRef} className="ml-[18px] border-l border-border/50">
           {orderedSessions.map((row) => (
             <HarnessSessionRow
               key={row.resumeId}

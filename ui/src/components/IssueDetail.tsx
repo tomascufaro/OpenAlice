@@ -1,13 +1,15 @@
+import { ModelIdentity } from './ModelIdentity'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
-import { ArrowLeft, Check, ChevronRight, Clock, Cpu, Hash, History, Inbox, KeyRound, ListChecks, LoaderCircle, MessageSquare, Play, RotateCcw, Search, Settings, SlidersHorizontal, Timer, TrendingUp, UserRound, X } from 'lucide-react'
+import { ArrowLeft, Check, ChevronRight, Clock, Cpu, Hash, History, Inbox, KeyRound, ListChecks, LoaderCircle, MessageSquare, Play, RotateCcw, Settings, SlidersHorizontal, TrendingUp, UserRound, X } from 'lucide-react'
 
 import type { HeadlessTaskStatus, HeadlessTurnProgress } from '../api/headless'
 import type { InboxEntry } from '../api/inbox'
 import type {
   IssueDetail as IssueDetailData,
+  IssueAssigneeSession,
   IssueDetailIssue,
   IssuePatch,
   IssueActivityRecord,
@@ -15,15 +17,13 @@ import type {
   IssueProvenanceRecord,
   IssueRunRecord,
   IssueStatus,
-  IssueTimeout,
   WikilinkIssueRef,
   WikilinkResolution,
 } from '../api/issues'
-import { DEFAULT_ISSUE_COMMENT_PROMPT, ISSUE_TIMEOUTS, issuesApi } from '../api/issues'
+import { DEFAULT_ISSUE_COMMENT_PROMPT, issuesApi } from '../api/issues'
 
 import {
   getAgentReadiness,
-  getWorkspaceSessionDirectory,
   listAgentCredentials,
   updateResumeRuntime,
   type AgentCredentialReadiness,
@@ -41,7 +41,10 @@ import {
   usePinnedRuntimeDraft,
 } from '../hooks/usePinnedRuntimeDraft'
 import { useIssueDetail } from '../hooks/useIssueDetail'
+import { resolveScheduleSkipState, useScheduleSnapshot } from '../hooks/useSchedules'
+import { useWorkspaceSessionDirectory } from '../hooks/useWorkspaceSessionDirectory'
 import { useWorkspaces } from '../contexts/workspaces-context'
+import type { ScheduleSkipState } from '../api/schedule'
 import { formatRelativeTime } from '../lib/intl'
 import { useInboxRead } from '../live/inbox-read'
 import { useInboxSelection } from '../live/inbox-selection'
@@ -49,8 +52,10 @@ import { previewForEntry } from '../live/inbox-threads'
 import { useWikilinkHandler } from '../live/wikilink'
 import { useWorkspace } from '../tabs/store'
 import { ConfirmDialog } from './ConfirmDialog'
-import { AutomationHealthPill, CadencePill, CadenceSummary, PriorityIndicator } from './IssuesBoard'
+import { IssueScheduleEditor } from './IssueScheduleEditor'
+import { CadenceSummary, PropertyMenu } from './IssuesBoard'
 import { IssueSectionNavigation } from './IssueSectionNavigation'
+import { formatScheduleNextRunLabel, ScheduleSkipStateNotice } from './ScheduleSkipState'
 import { STATUS_META } from './issue-status-meta'
 import { MarkdownContent } from './MarkdownContent'
 import { hasTurnProgress, TurnProgress } from './TurnProgress'
@@ -67,6 +72,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
+import { AssigneeEditor } from './IssueAssigneeEditor'
 import { resolveIssueAiSelection } from './issue-runtime-options'
 
 // Run-status pill tints — mirrors AutomationRunsSection's STATUS_STYLE so the
@@ -85,7 +91,7 @@ const PRIORITY_OPTIONS: IssuePriority[] = ['urgent', 'high', 'medium', 'low', 'n
 
 // Shared control styling for the Inspector and its configuration dialog.
 const railControl =
-  'h-10 min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground outline-none transition-colors focus:border-primary/60 focus:shadow-[0_0_0_1px_var(--primary-muted)] disabled:cursor-not-allowed disabled:opacity-50 sm:h-9'
+  'oa-field-control h-10 min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-1 text-sm text-foreground outline-none transition-[border-color,box-shadow] disabled:cursor-not-allowed disabled:opacity-50 sm:h-9'
 
 const CONFIGURABLE_AGENTS: readonly AgentId[] = ['claude', 'codex', 'cursor', 'agy', 'grok', 'omp', 'opencode', 'pi']
 
@@ -103,28 +109,6 @@ function fmtDuration(ms?: number): string {
 
 // ==================== Properties rail ====================
 
-function InspectorField({
-  label,
-  icon,
-  children,
-  className = '',
-}: {
-  label: string
-  icon?: ReactNode
-  children: ReactNode
-  className?: string
-}) {
-  return (
-    <div className={`min-w-0 space-y-1.5 ${className}`}>
-      <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-        {icon}
-        {label}
-      </span>
-      <div className="min-w-0 text-sm text-foreground">{children}</div>
-    </div>
-  )
-}
-
 function InspectorSection({
   title,
   description,
@@ -135,238 +119,11 @@ function InspectorSection({
   children: ReactNode
 }) {
   return (
-    <section className="border-t border-border/60 px-4 py-4 first:border-t-0">
-      <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/75">{title}</h3>
+    <section>
+      <h3 className="text-sm font-medium text-muted-foreground">{title}</h3>
       {description && <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{description}</p>}
       <div className="mt-3">{children}</div>
     </section>
-  )
-}
-
-function AssigneeEditor({
-  value,
-  scheduled,
-  sessions,
-  disabled,
-  onChange,
-}: {
-  value: string
-  scheduled: boolean
-  sessions: readonly WorkspaceSessionDirectoryEntry[]
-  disabled?: boolean
-  onChange: (next: string) => Promise<boolean>
-}) {
-  const { t } = useTranslation()
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState('')
-  const [draftValue, setDraftValue] = useState(value)
-  const [committing, setCommitting] = useState(false)
-  const sessionChoices = sessions
-    .filter((session) =>
-      session.resumeId
-      && session.agent !== 'shell'
-      && session.resumable
-      && (session.presence ?? 'active') === 'active')
-    .toSorted((a, b) => Number(b.active) - Number(a.active) || b.updatedAt - a.updatedAt)
-  const selectedResumeId = value.startsWith('@resume-') ? value.slice(1) : null
-  const draftResumeId = draftValue.startsWith('@resume-') ? draftValue.slice(1) : null
-  const hasSelected = !selectedResumeId || sessionChoices.some((session) => session.resumeId === selectedResumeId)
-  const contextFor = (session: WorkspaceSessionDirectoryEntry) => {
-    const rawContext = session.interactive?.title
-      || session.interactive?.name
-      || session.latestExecution?.assistantPreview
-    const normalizedContext = rawContext?.replace(/\s+/g, ' ').trim()
-    if (!normalizedContext || normalizedContext === session.resumeId) return null
-    return normalizedContext.length > 120
-      ? `${normalizedContext.slice(0, 117).trimEnd()}…`
-      : normalizedContext
-  }
-  const labelFor = (session: WorkspaceSessionDirectoryEntry) => {
-    const activity = session.active ? 'active' : formatRelativeTime(session.updatedAt)
-    return `${session.resumeId} · ${session.agent} · ${activity}`
-  }
-
-  const policyChoices = scheduled
-    ? [
-        { value: '@new-then-resume', label: t('issues.detail.assigneeNew'), description: t('issues.detail.assigneeNewDescription') },
-        { value: '@new-each-run', label: t('issues.detail.assigneeWorkspaceScheduled'), description: t('issues.detail.assigneeEachDescription') },
-      ]
-    : [
-        { value: '@human', label: t('issues.detail.human'), description: t('issues.detail.assigneeHumanDescription') },
-        { value: '@unassigned', label: t('issues.detail.unassigned'), description: t('issues.detail.assigneeUnassignedDescription') },
-      ]
-  const selectedSession = selectedResumeId
-    ? sessionChoices.find((session) => session.resumeId === selectedResumeId)
-    : null
-  const selectedPolicy = policyChoices.find((choice) => choice.value === value)
-  const selectedLabel = selectedSession
-    ? contextFor(selectedSession) ?? selectedSession.resumeId
-    : selectedPolicy?.label ?? (selectedResumeId ? selectedResumeId : value)
-  const selectedDescription = selectedSession
-    ? `${selectedSession.agent} · ${selectedSession.active ? t('issues.detail.activeNow') : formatRelativeTime(selectedSession.updatedAt)}`
-    : selectedPolicy?.description
-  const draftSession = draftResumeId
-    ? sessionChoices.find((session) => session.resumeId === draftResumeId)
-    : null
-  const draftPolicy = policyChoices.find((choice) => choice.value === draftValue)
-  const draftLabel = draftSession
-    ? contextFor(draftSession) ?? draftSession.resumeId
-    : draftPolicy?.label ?? (draftResumeId ? draftResumeId : draftValue)
-  const draftDescription = draftSession
-    ? `${draftSession.resumeId} · ${draftSession.agent} · ${draftSession.active ? t('issues.detail.activeNow') : formatRelativeTime(draftSession.updatedAt)}`
-    : draftPolicy?.description
-  const normalizedQuery = query.trim().toLocaleLowerCase()
-  const filteredSessions = normalizedQuery
-    ? sessionChoices.filter((session) => [session.resumeId, session.agent, contextFor(session)]
-        .filter(Boolean)
-        .some((candidate) => candidate!.toLocaleLowerCase().includes(normalizedQuery)))
-    : sessionChoices
-  const close = () => {
-    setOpen(false)
-    setQuery('')
-    setDraftValue(value)
-  }
-  const apply = async () => {
-    if (draftValue === value || committing) return
-    setCommitting(true)
-    try {
-      if (await onChange(draftValue)) {
-        setOpen(false)
-        setQuery('')
-      }
-    } finally {
-      setCommitting(false)
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={(next) => {
-      if (next) {
-        setDraftValue(value)
-        setOpen(true)
-        return
-      }
-      if (!committing) close()
-    }}>
-      <button
-        type="button"
-        disabled={disabled}
-        aria-label={t('issues.detail.assignee')}
-        onClick={() => {
-          setDraftValue(value)
-          setOpen(true)
-        }}
-        className="oa-pressable flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-md border border-border bg-background px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-secondary/50 disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        <UserRound size={15} className="shrink-0 text-muted-foreground" aria-hidden />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[13px] font-medium text-foreground">{selectedLabel}</span>
-          {selectedDescription && <span className="block truncate text-[11px] text-muted-foreground">{selectedDescription}</span>}
-        </span>
-        <ChevronRight size={14} className="shrink-0 text-muted-foreground/70" aria-hidden />
-      </button>
-      <DialogContent className="max-h-[min(42rem,calc(100dvh-2rem))] min-w-0 grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_minmax(0,1fr)_auto] overflow-hidden p-0 sm:max-w-xl">
-        <DialogHeader className="px-4 pt-4">
-          <DialogTitle>{t('issues.detail.chooseAssignee')}</DialogTitle>
-          <DialogDescription>{t('issues.detail.chooseAssigneeDescription')}</DialogDescription>
-        </DialogHeader>
-        <label className="mx-4 flex h-10 items-center gap-2 rounded-md border border-border bg-background px-3 focus-within:border-primary/60 focus-within:ring-1 focus-within:ring-ring/30">
-          <Search size={15} className="text-muted-foreground" aria-hidden />
-          <span className="sr-only">{t('issues.detail.searchSessions')}</span>
-          <input
-            autoFocus
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={t('issues.detail.searchSessions')}
-            className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
-          />
-        </label>
-        <div className="min-h-0 max-w-full overflow-x-hidden overflow-y-auto px-2 pb-4">
-          <p className="px-2 pb-1.5 pt-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/70">
-            {t('issues.detail.assignmentPolicy')}
-          </p>
-          <div className="space-y-0.5">
-            {policyChoices.map((choice) => (
-              <AssigneeChoice
-                key={choice.value}
-                label={choice.label}
-                description={choice.description}
-                selected={draftValue === choice.value}
-                onClick={() => setDraftValue(choice.value)}
-              />
-            ))}
-          </div>
-          <p className="mt-2 border-t border-border/60 px-2 pb-1.5 pt-3 text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/70">
-            {t('issues.detail.workspaceSessions')}
-          </p>
-          <div className="space-y-0.5">
-            {!hasSelected && selectedResumeId && (
-              <AssigneeChoice
-                label={t('issues.detail.signedSession', { resumeId: selectedResumeId })}
-                description={t('issues.detail.sessionUnavailable')}
-                selected={draftValue === value}
-                onClick={() => setDraftValue(value)}
-              />
-            )}
-            {filteredSessions.map((session) => (
-              <AssigneeChoice
-                key={session.resumeId}
-                label={contextFor(session) ?? session.resumeId}
-                description={labelFor(session)}
-                selected={draftResumeId === session.resumeId}
-                onClick={() => setDraftValue(`@${session.resumeId}`)}
-              />
-            ))}
-            {filteredSessions.length === 0 && (
-              <p className="px-3 py-8 text-center text-sm text-muted-foreground">{t('issues.detail.noSessionsFound')}</p>
-            )}
-          </div>
-        </div>
-        <DialogFooter className="mx-0 mb-0 min-w-0 flex-col items-stretch rounded-none px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0 w-full max-w-full overflow-hidden text-left sm:mr-auto sm:flex-1">
-            <span className="block text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/70">
-              {t('issues.detail.pendingAssignee')}
-            </span>
-            <span className="mt-0.5 block truncate text-sm font-medium text-foreground">{draftLabel}</span>
-            {draftDescription && <span className="block truncate text-xs text-muted-foreground">{draftDescription}</span>}
-          </div>
-          <div className="flex w-full shrink-0 justify-end gap-2 sm:w-auto">
-            <Button type="button" variant="outline" disabled={committing} onClick={close}>
-              {t('common.cancel')}
-            </Button>
-            <Button type="button" disabled={committing || draftValue === value} onClick={() => void apply()}>
-              {committing ? t('issues.detail.assigning') : t('issues.detail.confirmAssignment')}
-            </Button>
-          </div>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function AssigneeChoice({
-  label,
-  description,
-  selected,
-  onClick,
-}: {
-  label: string
-  description?: string
-  selected: boolean
-  onClick: () => void
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex min-h-12 w-full min-w-0 max-w-full items-center gap-3 overflow-hidden rounded-md px-3 py-2 text-left transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium text-foreground">{label}</span>
-        {description && <span className="mt-0.5 block truncate text-xs text-muted-foreground">{description}</span>}
-      </span>
-      {selected && <Check size={16} className="shrink-0 text-primary" aria-hidden />}
-    </button>
   )
 }
 
@@ -407,8 +164,9 @@ function AgentEditor({
 
   return (
     <>
+      <Cpu size={14} className="ml-2 shrink-0 text-muted-foreground" aria-hidden />
       <select
-        className={railControl}
+        className="h-9 min-w-0 flex-1 cursor-pointer rounded border-0 bg-transparent pl-0 text-[13px] outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
         value={selected}
         disabled={disabled}
         aria-label={t('issues.detail.runtime')}
@@ -434,7 +192,7 @@ function AgentEditor({
           <option value={value}>{value}</option>
         )}
       </select>
-      <button
+      <Button
         type="button"
         disabled={!canConfigure}
         onClick={() => {
@@ -446,10 +204,12 @@ function AgentEditor({
         aria-label={canConfigure
           ? t('issues.detail.configureRuntime', { runtime: effectiveAgent })
           : t('issues.detail.noConfigurableRuntime')}
-        className="flex size-10 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 sm:size-9"
+        variant="ghost"
+        size="icon"
+        className="size-8 text-muted-foreground"
       >
         <Settings size={14} aria-hidden />
-      </button>
+      </Button>
     </>
   )
 }
@@ -488,7 +248,11 @@ function runtimeUpdateToIssuePatch(
   }
 }
 
-function ownerSessionBusy(session: WorkspaceSessionDirectoryEntry | undefined): boolean {
+function ownerSessionBusy(session: {
+  active?: boolean
+  interactive?: { state: string }
+  latestExecution?: { status: string }
+} | undefined): boolean {
   return Boolean(
     session?.active
     || session?.interactive?.state === 'running'
@@ -622,21 +386,22 @@ function IssueAiEditor({
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <button
+      <Button
         type="button"
         aria-label={t('issues.detail.aiConfiguration')}
         disabled={disabled}
         onClick={() => setOpen(true)}
-        className="oa-pressable grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5 rounded-md border border-border bg-background px-3 py-2.5 text-left transition-colors hover:border-primary/40 hover:bg-secondary/50 disabled:cursor-not-allowed disabled:opacity-50"
+        variant="ghost"
+        className="grid h-auto min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)_auto] justify-start gap-2.5 whitespace-normal px-2 py-2 text-left"
       >
         <KeyRound size={15} className="text-muted-foreground" aria-hidden />
         <span className="min-w-0">
-          <span className="block truncate text-[13px] font-medium text-foreground">{summaryAccess}</span>
-          <span className="block truncate text-[11px] text-muted-foreground">{summaryModel} · {summaryEffort}</span>
-          <span className="mt-0.5 block text-[10px] text-muted-foreground/75">{provenance}</span>
+          <ModelIdentity model={summaryModel} className="text-[13px] font-normal text-foreground" />
+          <span className="block truncate text-[11px] text-muted-foreground">{[summaryAccess, summaryEffort].filter((value, index, values) => value !== summaryModel && values.indexOf(value) === index).join(' · ')}</span>
+          <span className="sr-only">{provenance}</span>
         </span>
         <ChevronRight size={14} className="text-muted-foreground/70" aria-hidden />
-      </button>
+      </Button>
       <DialogContent className="max-h-[min(42rem,calc(100dvh-2rem))] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{t('issues.detail.aiConfiguration')}</DialogTitle>
@@ -717,88 +482,6 @@ function IssueAiEditor({
   )
 }
 
-function SchedulePolicyEditor({
-  issue,
-  saving,
-  onPatch,
-}: {
-  issue: IssueDetailIssue
-  saving: boolean
-  onPatch: (patch: IssuePatch) => Promise<boolean>
-}) {
-  const { t } = useTranslation()
-  const [open, setOpen] = useState(false)
-
-  if (!issue.when) return null
-
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        disabled={saving}
-        onClick={() => setOpen(true)}
-        className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
-      >
-        <SlidersHorizontal size={13} aria-hidden />
-        {t('issues.detail.editSchedule')}
-      </Button>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>{t('issues.detail.scheduleSettings')}</DialogTitle>
-          <DialogDescription>{t('issues.detail.scheduleSettingsDescription')}</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          {issue.when.kind === 'cron' && (
-            <label className="flex min-h-12 items-start gap-3 rounded-lg border border-border bg-muted/20 p-3">
-              <input
-                className="mt-1"
-                type="checkbox"
-                checked={issue.when.catchUp !== false}
-                disabled={saving}
-                aria-label={t('issues.detail.catchUp')}
-                onChange={(event) => onPatch({ catchUp: event.target.checked })}
-              />
-              <span>
-                <span className="block text-sm font-medium text-foreground">{t('issues.detail.catchUp')}</span>
-                <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
-                  {t('issues.detail.catchUpDescription')}
-                </span>
-              </span>
-            </label>
-          )}
-          <label className="block space-y-1.5">
-            <span className="flex items-center gap-2 text-xs font-medium text-foreground">
-              <Timer size={14} aria-hidden />
-              {t('issues.detail.timeout')}
-            </span>
-            <select
-              className={`${railControl} w-full`}
-              aria-label={t('issues.detail.timeout')}
-              value={issue.timeout ?? ''}
-              disabled={saving}
-              onChange={(event) => {
-                const value = event.target.value
-                onPatch({ timeout: value === '' ? null : value as IssueTimeout })
-              }}
-            >
-              <option value="">{t('issues.detail.timeoutNone')}</option>
-              {ISSUE_TIMEOUTS.map((timeout) => (
-                <option key={timeout} value={timeout}>{timeout}</option>
-              ))}
-            </select>
-            <span className="block text-[11px] leading-relaxed text-muted-foreground">{t('issues.detail.timeoutHint')}</span>
-          </label>
-        </div>
-        <DialogFooter>
-          <Button onClick={() => setOpen(false)}>{t('common.close')}</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 function CommentBehaviorEditor({
   value,
   disabled,
@@ -855,25 +538,27 @@ function CommentBehaviorEditor({
         close()
       }}
     >
-      <button
+      <Button
         type="button"
         disabled={disabled}
         aria-label={t('issues.detail.commentBehavior')}
+        title={preview}
         onClick={() => {
           setDraft(value ?? DEFAULT_ISSUE_COMMENT_PROMPT)
           setOpen(true)
         }}
-        className="oa-pressable flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-md border border-border bg-background px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-secondary/50 disabled:cursor-not-allowed disabled:opacity-50"
+        variant="ghost"
+        className="h-auto min-h-9 w-full min-w-0 justify-start gap-2.5 whitespace-normal px-2 py-2 text-left"
       >
         <MessageSquare size={15} className="shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-[13px] font-medium text-foreground">
-            {custom ? t('issues.detail.commentBehaviorCustom') : t('issues.detail.default')}
+            {t('issues.detail.commentBehavior')}
           </span>
-          <span className="block truncate text-[11px] text-muted-foreground">{preview}</span>
+          <span className="block truncate text-[11px] text-muted-foreground">{custom ? t('issues.detail.commentBehaviorCustom') : t('issues.detail.default')}</span>
         </span>
         <ChevronRight size={14} className="shrink-0 text-muted-foreground/70" aria-hidden />
-      </button>
+      </Button>
       <DialogContent className="max-h-[min(42rem,calc(100dvh-2rem))] min-w-0 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden p-0 sm:max-w-lg">
         <DialogHeader className="px-4 pt-4">
           <DialogTitle>{t('issues.detail.commentBehavior')}</DialogTitle>
@@ -930,12 +615,14 @@ function CommentBehaviorEditor({
 function PropertiesRail({
   wsId,
   issue,
+  skipState,
   agents,
   issueDefaultAgent,
   defaultAgent,
   headlessRuntime,
   agentReadiness,
   sessions,
+  assigneeSession,
   saving,
   retrying,
   error,
@@ -950,12 +637,14 @@ function PropertiesRail({
 }: {
   wsId: string
   issue: IssueDetailIssue
+  skipState?: ScheduleSkipState
   agents: readonly AgentInfo[]
   issueDefaultAgent: string | null
   defaultAgent: string | null
   headlessRuntime: WorkspaceRuntimeModeSettings | null
   agentReadiness: Readonly<Record<string, AgentCredentialReadiness>>
   sessions: readonly WorkspaceSessionDirectoryEntry[]
+  assigneeSession?: IssueAssigneeSession
   saving: boolean
   retrying: boolean
   error: string | null
@@ -968,7 +657,9 @@ function PropertiesRail({
   onRefreshSessions: () => Promise<void>
   sessionsLoaded: boolean
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const { openHeadlessRun } = useWorkspaces()
+  const openAccounts = useWorkspace((state) => state.openOrFocus)
   const [confirmAction, setConfirmAction] = useState<'run' | 'retry' | null>(null)
   const [pendingCapability, setPendingCapability] = useState<{
     from: string
@@ -976,16 +667,23 @@ function PropertiesRail({
     update: PausedSessionRuntimeUpdate
   } | null>(null)
   const [runtimeError, setRuntimeError] = useState<string | null>(null)
-  const meta = STATUS_META[issue.status]
   const issueDefaultInOptions = issueDefaultAgent && agents.some((a) => a.id === issueDefaultAgent) ? issueDefaultAgent : null
   const defaultInOptions = defaultAgent && agents.some((a) => a.id === defaultAgent) ? defaultAgent : null
   const ownerResumeId = issue.assignee.startsWith('@resume-')
     ? issue.assignee.slice(1)
     : null
-  const ownerSession = ownerResumeId
+  const directoryOwner = ownerResumeId
     ? sessions.find((session) => session.resumeId === ownerResumeId)
     : undefined
-  const effectiveAgent = ownerSession?.agent || issue.agent || issueDefaultInOptions || defaultInOptions || agents[0]?.id || null
+  const authoritativeOwner = ownerResumeId && assigneeSession?.resumeId === ownerResumeId
+    ? assigneeSession
+    : undefined
+  const ownerSession = authoritativeOwner
+    ? (authoritativeOwner.state === 'ready' ? authoritativeOwner : undefined)
+    : directoryOwner
+  const ownerResolved = Boolean(ownerSession)
+  const ownerResolutionLoaded = Boolean(authoritativeOwner) || sessionsLoaded
+  const effectiveAgent = authoritativeOwner?.agent || directoryOwner?.agent || issue.agent || issueDefaultInOptions || defaultInOptions || agents[0]?.id || null
   const selectedReadiness = effectiveAgent ? agentReadiness[effectiveAgent] : undefined
   const [credentialOptions, setCredentialOptions] = useState<{
     agent: string
@@ -1031,6 +729,11 @@ function PropertiesRail({
     // Failure/interruption messages may contain authoritative runtime diagnostics.
     // Keep those verbatim; only localize launcher-owned, deterministic states.
     if (health.state === 'failed' || health.state === 'interrupted') return health.message
+    if (health.blocker?.kind === 'agent_runtime_missing') {
+      return t('issues.detail.healthMessage.runtimeMissing', {
+        agent: health.blocker.displayName || health.blocker.agent,
+      })
+    }
     if (health.state === 'inactive') {
       return t('issues.detail.healthMessage.inactive', {
         status: t(`issues.status.${issue.status}`),
@@ -1059,130 +762,43 @@ function PropertiesRail({
   return (
     <aside
       id="issue-work-item"
-      className="mt-5 min-w-0 w-full shrink-0 scroll-mt-20 lg:sticky lg:top-4 lg:col-start-2 lg:row-start-1 lg:row-span-3 lg:mt-0 lg:self-start"
+      className="mt-5 min-w-0 w-full shrink-0 scroll-mt-20 @[52rem]/content:sticky @[52rem]/content:top-8 @[52rem]/content:col-start-2 @[52rem]/content:row-start-1 @[52rem]/content:row-span-3 @[52rem]/content:mt-0 @[52rem]/content:self-start"
     >
-      <div className="overflow-hidden rounded-xl border border-border bg-background lg:max-h-[calc(100dvh-2rem)] lg:overflow-y-auto">
+      <div className="min-w-0 space-y-7">
         <h3 className="sr-only">{t('issues.detail.workItem')}</h3>
 
-        {issue.when && (
-          <section className="oa-status-surface px-4 py-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <AutomationHealthPill
-                health={issue.automationHealth ?? {
-                  state: 'not_started',
-                  message: t('issues.detail.healthMessage.not_started'),
-                }}
-              />
-              <span className="text-[11px] tabular-nums text-muted-foreground">
-                {t('issues.detail.lastRun')} · {issue.lastFiredAtMs
-                  ? formatRelativeTime(issue.lastFiredAtMs)
-                  : t('issues.detail.never')}
-              </span>
-            </div>
-            {automationHealthMessage && (
-              <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{automationHealthMessage}</p>
-            )}
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              {issue.lastFiredAtMs && (
-                <a
-                  href="#issue-runs"
-                  className="inline-flex h-8 items-center rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  {t('issues.detail.viewLastRun')}
-                </a>
-              )}
-              {canRetry ? (
-                <Button type="button" size="sm" disabled={retrying} onClick={() => setConfirmAction('retry')} className="ml-auto">
-                  <RotateCcw size={12} aria-hidden />
-                  {retrying ? t('issues.detail.retrying') : t('issues.detail.retryNow')}
-                </Button>
-              ) : canRunNow ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={retrying}
-                  onClick={() => setConfirmAction('run')}
-                  className="ml-auto"
-                >
-                  <Play size={12} aria-hidden />
-                  {retrying ? t('issues.detail.runningNow') : t('issues.detail.runNow')}
-                </Button>
-              ) : null}
-            </div>
-          </section>
-        )}
+        <InspectorSection title={t('issues.detail.properties')}>
+          <div className="-mx-2 space-y-1">
+            {(['status', 'priority'] as const).map((field) => <PropertyMenu
+              key={field} field={field} issue={issue} showLabel disabled={saving}
+              controlId={`issue-detail-${wsId}-${issue.id}-${field}`}
+              onPatch={async (patch) => { if (!await onPatch(patch)) throw new Error(t('issues.detail.updateFailed')) }}
+            />)}
 
-        <InspectorSection title={t('issues.detail.ownership')}>
-          <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 lg:grid-cols-2">
-            <InspectorField
-              label={t('issues.detail.status')}
-              icon={<meta.Icon size={13} className={meta.className} aria-hidden />}
-            >
-              <select
-                className={`${railControl} w-full`}
-                value={issue.status}
-                disabled={saving}
-                aria-label={t('issues.detail.status')}
-                onChange={(e) => onPatch({ status: e.target.value as IssueStatus })}
-              >
-                {STATUS_OPTIONS.map((s) => (
-                  <option key={s} value={s}>{t(`issues.status.${s}`)}</option>
-                ))}
-              </select>
-            </InspectorField>
-            <InspectorField
-              label={t('issues.detail.priority')}
-              icon={<PriorityIndicator priority={issue.priority} />}
-            >
-              <select
-                className={`${railControl} w-full capitalize`}
-                value={issue.priority}
-                disabled={saving}
-                aria-label={t('issues.detail.priority')}
-                onChange={(e) => onPatch({ priority: e.target.value as IssuePriority })}
-              >
-                {PRIORITY_OPTIONS.map((p) => (
-                  <option key={p} value={p}>{t(`issues.priority.${p}`)}</option>
-                ))}
-              </select>
-            </InspectorField>
           </div>
-          <InspectorField label={t('issues.detail.assignee')} className="mt-3">
-            <AssigneeEditor
+        </InspectorSection>
+
+        <InspectorSection title={t('issues.detail.agent')}>
+          <div className="-mx-2">
+            <AssigneeEditor compact
               value={issue.assignee}
+              health={issue.automationHealth ? { ...issue.automationHealth, message: automationHealthMessage || issue.automationHealth.message } : undefined}
+              onOpenConversation={authoritativeOwner?.state === 'ready' && authoritativeOwner.workspace ? async () => {
+                await openHeadlessRun(authoritativeOwner.workspace!.id, authoritativeOwner.resumeId, { title: authoritativeOwner.displayName || issue.title })
+              } : undefined}
               scheduled={Boolean(issue.when)}
               sessions={sessions}
+              authoritativeOwner={authoritativeOwner}
               disabled={saving}
               onChange={(assignee) => onPatch({ assignee })}
             />
-          </InspectorField>
-        </InspectorSection>
-
-        {issue.when && (
-          <InspectorSection title={t('issues.detail.schedule')}>
-            <CadenceSummary when={issue.when} />
-            <div className="mt-3 flex items-center justify-between gap-3 border-t border-border/50 pt-3 text-xs">
-              <span className="flex items-center gap-1.5 text-muted-foreground">
-                <Clock size={13} aria-hidden />
-                {t('issues.detail.nextRun')}
-              </span>
-              <span className="tabular-nums text-foreground">
-                {issue.nextDueAtMs ? formatRelativeTime(issue.nextDueAtMs) : '—'}
-              </span>
-            </div>
-            <div className="mt-1 flex justify-end">
-              <SchedulePolicyEditor issue={issue} saving={saving} onPatch={onPatch} />
-            </div>
-          </InspectorSection>
-        )}
-
-        <InspectorSection title={t('issues.detail.agent')}>
+          </div>
           {issue.when && (
             <>
-              <InspectorField label={t('issues.detail.runtime')}>
+              <div className="-mx-2 mt-1">
                 {ownerResumeId ? (
                   <div
-                    className="flex min-h-10 items-center gap-2.5 rounded-md border border-border bg-muted/20 px-3 py-2"
+                    className="flex min-h-9 items-center gap-2.5 px-2 py-1.5"
                     title={t('issues.detail.sessionDeterminesRuntime')}
                   >
                     <Cpu size={14} className="text-muted-foreground" aria-hidden />
@@ -1213,9 +829,9 @@ function PropertiesRail({
                     />
                   </div>
                 )}
-              </InspectorField>
+              </div>
 
-              <InspectorField label={t('issues.detail.aiConfiguration')} className="mt-3">
+              <div className="-mx-2 mt-1">
                 <div className="flex min-w-0">
                   <IssueAiEditor
                     wsId={wsId}
@@ -1224,11 +840,11 @@ function PropertiesRail({
                     agents={agents}
                     mode={headlessRuntime}
                     credentials={availableCredentials}
-                    disabled={saving || Boolean(ownerResumeId && (ownerSessionBusy(ownerSession) || (sessionsLoaded && !ownerSession)))}
+                    disabled={saving || Boolean(ownerResumeId && (ownerSessionBusy(ownerSession) || (ownerResolutionLoaded && !ownerResolved)))}
                     bound={Boolean(ownerResumeId)}
                     boundRuntime={ownerSession?.runtime}
                     onConfigureProvider={() => {
-                      if (effectiveAgent) onConfigureAgent(effectiveAgent as AgentId)
+                      openAccounts({ kind: 'settings', params: { category: 'ai-provider' } })
                     }}
                     onApply={(patch, capability) => {
                       if (!ownerResumeId) {
@@ -1245,11 +861,11 @@ function PropertiesRail({
                     }}
                   />
                 </div>
-              </InspectorField>
+              </div>
               {ownerResumeId && ownerSessionBusy(ownerSession) && (
                 <p className="mt-2 text-xs leading-snug text-muted-foreground">{t('issues.detail.sessionTurnInProgress')}</p>
               )}
-              {ownerResumeId && sessionsLoaded && !ownerSession && (
+              {ownerResumeId && ownerResolutionLoaded && !ownerResolved && (
                 <p className="mt-2 text-xs leading-snug text-muted-foreground">{t('issues.detail.sessionUnavailable')}</p>
               )}
               {agentNeedsCredential && (
@@ -1257,17 +873,61 @@ function PropertiesRail({
               )}
             </>
           )}
-          <InspectorField
-            label={t('issues.detail.commentBehavior')}
-            className={issue.when ? 'mt-3' : undefined}
-          >
+          <div className="-mx-2 mt-1">
             <CommentBehaviorEditor
               value={issue.commentPrompt}
               disabled={saving}
               onSave={(commentPrompt) => onPatch({ commentPrompt })}
             />
-          </InspectorField>
+          </div>
         </InspectorSection>
+
+        {issue.when && (
+          <InspectorSection title={t('issues.detail.schedule')}>
+            <div className="-mx-2"><IssueScheduleEditor key={issue.id} issue={issue} saving={saving} onPatch={onPatch}><CadenceSummary when={issue.when} compact /></IssueScheduleEditor></div>
+            <div className="mt-3 flex items-center justify-between gap-3 border-t border-border/50 pt-3 text-xs">
+              <span className="flex items-center gap-1.5 text-muted-foreground">
+                <Clock size={13} aria-hidden />
+                {t('issues.detail.nextRun')}
+              </span>
+              <span className={`tabular-nums ${skipState?.kind === 'parked' ? 'text-muted-foreground' : 'text-foreground'}`}>
+                {formatScheduleNextRunLabel(issue.nextDueAtMs, skipState, t, i18n.language)}
+              </span>
+            </div>
+            {skipState && <ScheduleSkipStateNotice skipState={skipState} />}
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {issue.lastFiredAtMs && (
+                <a
+                  href="#issue-runs"
+                  className="inline-flex h-8 items-center rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-[color,background-color,box-shadow] hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:[box-shadow:var(--oa-focus-shadow)]"
+                >
+                  {t('issues.detail.viewLastRun')}
+                </a>
+              )}
+              {canRetry ? (
+                <Button type="button" size="sm" variant="outline" disabled={retrying} onClick={() => setConfirmAction('retry')} className="ml-auto">
+                  <RotateCcw size={12} aria-hidden />
+                  {retrying ? t('issues.detail.retrying') : t('issues.detail.retryNow')}
+                </Button>
+              ) : canRunNow ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={retrying}
+                  onClick={() => setConfirmAction('run')}
+                  className="ml-auto"
+                >
+                  <Play size={12} aria-hidden />
+                  {retrying ? t('issues.detail.runningNow') : t('issues.detail.runNow')}
+                </Button>
+              ) : null}
+            </div>
+          </InspectorSection>
+        )}
+
+
       </div>
       {(error || runtimeError) && (
         <p role="alert" className="mt-2 text-xs leading-snug text-destructive">{error || runtimeError}</p>
@@ -1285,7 +945,7 @@ function PropertiesRail({
           variant="primary"
           onConfirm={async () => {
             try {
-              await updateResumeRuntime(wsId, ownerResumeId, pendingCapability.update)
+              await updateResumeRuntime(authoritativeOwner?.workspace?.id ?? wsId, ownerResumeId, pendingCapability.update)
               await onRefreshSessions()
               setPendingCapability(null)
               setRuntimeError(null)
@@ -1360,9 +1020,9 @@ function CommentComposer({
   return (
     <div
       id="issue-reply"
-      className="scroll-mt-20 rounded-xl border border-border bg-background px-3 py-3 shadow-sm transition-colors focus-within:border-primary/45"
+      className="scroll-mt-20 rounded-lg border border-border bg-background px-3 py-3 transition-colors focus-within:border-primary/45"
     >
-      <textarea
+      <Textarea
         rows={3}
         value={text}
         disabled={sending}
@@ -1376,29 +1036,30 @@ function CommentComposer({
             void submit()
           }
         }}
-        className="min-h-20 w-full resize-y bg-transparent px-1 py-1 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/60 disabled:opacity-50"
+        className="min-h-20 w-full resize-y border-0 bg-transparent px-1 py-1 text-[13px] leading-relaxed shadow-none focus-visible:ring-0"
       />
       {error && <p className="mt-1.5 text-xs text-destructive">{error}</p>}
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
-        <p className="min-w-0 flex-1 basis-full break-words text-[11px] leading-snug text-muted-foreground sm:basis-auto">
+        <p className="min-w-0 flex-1 basis-full break-words text-[11px] leading-snug text-muted-foreground @sm/content:basis-auto">
           {ownerResumeId
             ? <>{t('issues.detail.assignedSessionPrefix')} <span className="font-mono text-foreground/75">@{ownerResumeId}</span> {t('issues.detail.assignedSessionSuffix')}</>
             : assignee === '@new-then-resume'
               ? t('issues.detail.replyBeforeFirstRun')
               : t('issues.detail.replyWithoutOwner')}
         </p>
-        <button
+        <Button
           type="button"
           onClick={() => void submit()}
           disabled={sending || text.trim().length === 0}
-          className="oa-pressable min-h-10 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-0"
+          size="sm"
+          className="min-h-10 @sm/content:min-h-7"
         >
           {sending
             ? t('issues.detail.sending')
             : ownerResumeId
               ? t('issues.detail.commentNotify')
               : t('issues.detail.commentAsk')}
-        </button>
+        </Button>
       </div>
     </div>
   )
@@ -1408,25 +1069,18 @@ function CommentComposer({
 
 function WhatEditor({
   value,
-  scheduled,
   onSave,
 }: {
   value: string
-  scheduled: boolean
   onSave: (what: string) => Promise<boolean>
 }) {
   const { t } = useTranslation()
   return (
-    <section id="issue-what" className="mt-4 scroll-mt-20 border-t border-border/60 pt-4">
-      <div className="mb-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground/80">
+    <section id="issue-what" className="issue-detail-document mt-6 scroll-mt-20">
+      <div className="sr-only">
+        <h2 className="text-sm font-semibold text-foreground">
           {t('issues.detail.what')}
         </h2>
-        <p className="mt-1 text-[11px] leading-snug text-muted-foreground/65">
-          {scheduled
-            ? t('issues.detail.whatScheduledDescription')
-            : t('issues.detail.whatDescription')}
-        </p>
         <p className="mt-1 text-[11px] leading-snug text-muted-foreground">
           {t('issues.detail.whatEditHint')}
         </p>
@@ -1447,28 +1101,30 @@ function RunRow({ run, onOpen }: { run: IssueRunRecord; onOpen: (run: IssueRunRe
     <li className="min-w-0 overflow-hidden rounded-lg border border-border bg-secondary px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <span
-          className={`inline-block rounded px-1.5 py-0.5 text-[11px] font-medium ${RUN_STATUS_STYLE[displayStatus]}`}
+          className={`inline-block rounded-full px-2 py-0.5 text-[11px] leading-[15px] font-medium ${RUN_STATUS_STYLE[displayStatus]}`}
         >
           {t(`issues.detail.runStatus.${displayStatus}`)}
         </span>
         <span className="text-xs text-muted-foreground">{run.agent}</span>
-        {run.model && <span className="text-xs text-muted-foreground">· {run.model}</span>}
-        {run.effort && <span className="text-xs text-muted-foreground">· {run.effort}</span>}
+        {run.model && <ModelIdentity model={run.model} className="text-xs text-muted-foreground" />}
+        {run.effort && <span className="text-xs text-muted-foreground">{run.effort}</span>}
         <span className="ml-auto text-xs text-muted-foreground" title={new Date(run.startedAt).toLocaleString()}>
           {formatRelativeTime(run.startedAt)}
         </span>
-        <span className="text-xs text-muted-foreground/70">· {fmtDuration(run.durationMs)}</span>
-        <button
+        <span className="text-xs text-muted-foreground/70">{fmtDuration(run.durationMs)}</span>
+        <Button
           type="button"
           onClick={() => onOpen(run)}
           disabled={!run.resumable || run.status === 'running'}
           title={run.resumable
             ? t('issues.detail.openRunSessionTitle')
             : t('issues.detail.noResumableSessionTitle')}
-          className="min-h-10 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-0"
+          variant="outline"
+          size="sm"
+          className="min-h-10 text-[11px] @sm/content:min-h-7"
         >
           {t('issues.detail.openConversation')}
-        </button>
+        </Button>
       </div>
       {run.prompt && (
         <p className="mt-1.5 line-clamp-2 text-[12px] leading-snug text-foreground/80" title={run.prompt}>
@@ -1476,7 +1132,7 @@ function RunRow({ run, onOpen }: { run: IssueRunRecord; onOpen: (run: IssueRunRe
         </p>
       )}
       {run.output?.assistantPreview && (
-        <p className="mt-1.5 line-clamp-2 border-l-2 border-primary/25 pl-2 text-[12px] leading-snug text-muted-foreground" title={run.output.assistantPreview}>
+        <p className="mt-1.5 line-clamp-2 text-[12px] leading-snug text-muted-foreground" title={run.output.assistantPreview}>
           {run.output.assistantPreview}
         </p>
       )}
@@ -1484,7 +1140,7 @@ function RunRow({ run, onOpen }: { run: IssueRunRecord; onOpen: (run: IssueRunRe
         <p className={`mt-1 text-[11px] ${run.output.toolFailures > 0 ? 'text-destructive' : 'text-muted-foreground/60'}`}>
           {t('issues.detail.toolCalls', { count: run.output.toolCalls })}
           {run.output.toolFailures > 0
-            ? ` · ${t('issues.detail.toolFailures', { count: run.output.toolFailures })}`
+            ? `, ${t('issues.detail.toolFailures', { count: run.output.toolFailures })}`
             : ''}
         </p>
       )}
@@ -1529,17 +1185,18 @@ function InboxReportsSection({
   if (reports.length === 0) return null
   return (
     <section id="issue-inbox-reports" className="mt-8 scroll-mt-20">
-      <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground/70">
+      <h3 className="mb-2 text-sm font-semibold text-foreground">
         {t('issues.detail.inboxReports')}
       </h3>
       <ul className="space-y-2">
         {reports.map((entry) => (
           <li key={entry.id}>
-            <button
+            <Button
               type="button"
               onClick={() => onOpen(entry.id)}
               title={t('issues.detail.openInInbox')}
-              className="group flex w-full items-center gap-2.5 rounded-lg border border-border bg-secondary px-3 py-2.5 text-left transition-colors hover:border-primary/40 hover:bg-muted"
+              variant="outline"
+              className="group h-auto w-full justify-start gap-2.5 whitespace-normal bg-secondary px-3 py-2.5 text-left"
             >
               <Inbox size={14} className="shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary" aria-hidden />
               <span className="min-w-0 flex-1 truncate text-[12px] text-foreground/80">
@@ -1551,7 +1208,7 @@ function InboxReportsSection({
               >
                 {formatRelativeTime(entry.ts)}
               </span>
-            </button>
+            </Button>
           </li>
         ))}
       </ul>
@@ -1611,7 +1268,7 @@ function mutationValue(field: string, value: string, t: TFunction): string {
       if (schedule.kind === 'every' && schedule.every) {
         return t('issues.detail.mutationValue.every', { every: schedule.every })
       }
-      if (schedule.kind === 'cron') return `${schedule.cron}${schedule.timezone ? ` · ${schedule.timezone}` : ''}`
+      if (schedule.kind === 'cron') return `${schedule.cron}${schedule.timezone ? `, ${schedule.timezone}` : ''}`
     } catch {
       // Older audit rows can still carry a hand-written value; show it safely.
     }
@@ -1651,7 +1308,7 @@ export function IssuePendingReply({
   const { t } = useTranslation()
   return (
     <div className="mt-3 border-t border-border/60 pt-2">
-      <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+      <p className="flex items-center gap-1.5 text-[11px] leading-[15px] text-muted-foreground">
         <LoaderCircle size={11} className="shrink-0 animate-spin text-primary" aria-hidden />
         <span>
           {t('issues.detail.waitingForPrefix')}{' '}
@@ -1701,14 +1358,11 @@ export function IssueActivity({
 
   return (
     <section id="issue-activity" className="mt-8 scroll-mt-20">
-      <div className="mb-3 flex items-baseline justify-between gap-3 border-t border-border/60 pt-5">
+      <div className="mb-5 border-t border-border/60 pt-6">
         <h2 className="text-sm font-semibold text-foreground">{t('issues.detail.activity')}</h2>
-        <span className="hidden text-[11px] text-muted-foreground sm:inline">
-          {t('issues.detail.activityDescription')}
-        </span>
       </div>
       {activity.length === 0 ? (
-        <p className="mb-3 rounded-lg border border-dashed border-border px-4 py-4 text-center text-xs text-muted-foreground">
+        <p className="mb-4 py-2 text-sm text-muted-foreground">
           {t('issues.detail.noActivity')}
         </p>
       ) : (
@@ -1719,11 +1373,11 @@ export function IssueActivity({
               const delivery = comment.delivery
               return (
                 <li key={`comment:${comment.id}`} className="relative pl-8">
-                  <span className="absolute left-[3px] top-3 z-10 grid h-[18px] w-[18px] place-items-center rounded-full border border-border bg-background text-primary">
+                  <span className="absolute left-[3px] top-3 z-10 grid h-[18px] w-[18px] place-items-center bg-background text-primary">
                     <MessageSquare size={10} aria-hidden />
                   </span>
-                  <article className={`rounded-xl border bg-secondary px-4 py-3 ${comment.replyTo ? 'ml-3 border-primary/25' : 'border-border'}`}>
-                    <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                  <article className={`rounded-lg border bg-background px-4 py-3 ${comment.replyTo ? 'ml-3 border-primary/25' : 'border-border'}`}>
+                    <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] leading-[15px] text-muted-foreground">
                       <span className="font-medium text-foreground/85">{comment.author}</span>
                       {comment.replyTo && (
                         <span className="rounded bg-muted px-1.5 py-0.5">{t('issues.detail.reply')}</span>
@@ -1752,7 +1406,7 @@ export function IssueActivity({
             const origin = record.origin
             const isSession = origin.kind === 'session'
             const originLabel = isSession
-              ? `${origin.agent} · ${origin.resumeId}`
+              ? `${origin.agent}, ${origin.resumeId}`
               : origin.kind === 'human'
                 ? t('issues.detail.human')
                 : origin.kind === 'external'
@@ -1760,7 +1414,7 @@ export function IssueActivity({
                   : unknownOriginLabel(origin.reason, t)
             return (
               <li key={`provenance:${record.id}`} className="relative flex min-w-0 items-start gap-2.5 py-1 pl-8">
-                <span className="absolute left-[3px] top-2 z-10 grid h-[18px] w-[18px] place-items-center rounded-full border border-border bg-background text-muted-foreground">
+                <span className="absolute left-[3px] top-2 z-10 grid h-[18px] w-[18px] place-items-center bg-background text-muted-foreground">
                   <History size={10} aria-hidden />
                 </span>
                 <div className="min-w-0 flex-1">
@@ -1775,7 +1429,7 @@ export function IssueActivity({
                             type="button"
                             aria-label={t('issues.detail.showSessionDetails', { origin: originLabel })}
                             disabled={openingId !== null}
-                            className="inline-flex min-h-10 items-center rounded-sm font-medium text-foreground/80 underline decoration-border underline-offset-2 transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 disabled:cursor-wait disabled:opacity-50 sm:min-h-0"
+                            className="inline-flex min-h-10 items-center rounded-sm font-medium text-foreground/80 underline decoration-border underline-offset-2 transition-[color,box-shadow] hover:text-primary focus-visible:outline-none focus-visible:[box-shadow:var(--oa-focus-shadow)] disabled:cursor-wait disabled:opacity-50 @sm/content:min-h-0"
                           />}
                         >
                             {originLabel}
@@ -1789,29 +1443,29 @@ export function IssueActivity({
                             initialFocus={false}
                             className="z-30 w-72 max-w-[calc(100vw-3rem)] gap-0 rounded-xl border border-border/70 bg-secondary p-3 text-left shadow-lg ring-0"
                           >
-                            <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/60">
+                            <p className="text-[11px] font-medium text-muted-foreground">
                               {t('issues.detail.session')}
                             </p>
                             <p className="mt-1 text-[12px] font-medium text-foreground">{origin.agent}</p>
                             <p className="mt-0.5 break-all font-mono text-[10px] leading-relaxed text-muted-foreground">
                               {origin.resumeId}
                             </p>
-                            <button
+                            <Button
                               type="button"
                               onClick={() => void openSession(record)}
                               disabled={openingId !== null}
-                              className="oa-pressable mt-3 min-h-10 w-full rounded-lg bg-primary px-3 py-2 text-[11px] font-medium text-primary-foreground hover:bg-primary/90 disabled:cursor-wait disabled:opacity-50"
+                              className="mt-3 min-h-10 w-full text-[11px]"
                             >
                               {openingId === record.id
                                 ? t('issues.detail.opening')
                                 : t('issues.detail.openConversation')}
-                            </button>
+                            </Button>
                         </PopoverContent>
                       </Popover>
                     ) : (
                       <span className="font-medium text-foreground/80">{originLabel}</span>
                     )}{' '}
-                    {provenanceActionLabel(record.action, t)} ·{' '}
+                    {provenanceActionLabel(record.action, t)}{' '}
                     <span title={new Date(record.at).toLocaleString()}>{formatRelativeTime(record.at)}</span>
                   </div>
                   {record.mutation && (
@@ -1855,29 +1509,25 @@ function RunsSection({
   if (runs.length === 0) return null
   const visible = expanded ? runs : runs.slice(0, 4)
   return (
-    <section id="issue-runs" className="mt-8 scroll-mt-20 rounded-xl border border-border bg-secondary/45 px-3 py-3 sm:px-4">
+    <section id="issue-runs" className="mt-10 scroll-mt-20 border-t border-border/60 pt-6">
       <div className="mb-3 flex items-center justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-semibold text-foreground">{t('issues.detail.runs')}</h2>
-          <p className="mt-0.5 text-[11px] text-muted-foreground">
-            {t('issues.detail.runsDescription')}
-          </p>
-        </div>
-        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">{runs.length}</span>
+        <h2 className="text-sm font-semibold text-foreground">{t('issues.detail.runs')}</h2>
+        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] leading-[15px] text-muted-foreground">{runs.length}</span>
       </div>
       <ul className="space-y-2">
         {visible.map((run) => <RunRow key={run.taskId} run={run} onOpen={onOpen} />)}
       </ul>
       {runs.length > 4 && (
-        <button
+        <Button
           type="button"
           onClick={() => setExpanded((value) => !value)}
-          className="oa-pressable mt-3 min-h-10 w-full rounded-md px-3 py-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:min-h-0"
+          variant="ghost"
+          className="mt-3 min-h-10 w-full text-xs @sm/content:min-h-8"
         >
           {expanded
             ? t('issues.detail.showRecentRuns')
             : t('issues.detail.showMoreRuns', { count: runs.length - 4 })}
-        </button>
+        </Button>
       )}
     </section>
   )
@@ -1916,18 +1566,20 @@ function WikilinkPicker({
         className="w-full max-w-sm rounded-lg border border-border bg-secondary p-4 shadow-xl"
       >
         <div className="mb-1 flex items-start justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground/70">
-            <span className="font-mono normal-case text-foreground">[[{resolution.name}]]</span>{' '}
+          <h3 className="text-sm font-semibold text-foreground">
+            <span className="font-mono text-foreground">[[{resolution.name}]]</span>{' '}
             {t('issues.detail.matchesSeveral')}
           </h3>
-          <button
+          <Button
             type="button"
             onClick={onClose}
             aria-label={t('issues.detail.close')}
-            className="-mr-1 -mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:text-foreground"
+            variant="ghost"
+            size="icon-xs"
+            className="-mr-1 -mt-0.5 text-muted-foreground"
           >
             <X size={14} />
-          </button>
+          </Button>
         </div>
         <p className="mb-3 text-[12px] leading-snug text-muted-foreground">
           {t('issues.detail.pickWikilinkTarget')}
@@ -1935,34 +1587,36 @@ function WikilinkPicker({
         <ul className="space-y-1.5">
           {resolution.entity && (
             <li>
-              <button
+              <Button
                 type="button"
                 onClick={() => onEntity(resolution.entity!.name)}
                 title={t('issues.detail.openTrackedEntity', { name: resolution.entity.name })}
-                className="group flex w-full items-center gap-2.5 rounded-lg border border-border bg-muted/30 px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-muted"
+                variant="outline"
+                className="group h-auto w-full justify-start gap-2.5 whitespace-normal bg-muted/30 px-3 py-2 text-left"
               >
                 <EntityIcon size={14} className="shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary" aria-hidden />
-                <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-foreground">
+                <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[18px] text-foreground">
                   {resolution.entity.name}
                 </span>
-                <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] uppercase tracking-wide text-muted-foreground">
+                <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] leading-[15px] text-muted-foreground">
                   {resolution.entity.type}
                 </span>
-              </button>
+              </Button>
             </li>
           )}
           {resolution.issues.map((iss) => (
             <li key={`${iss.wsId}:${iss.id}`}>
-              <button
+              <Button
                 type="button"
                 onClick={() => onIssue(iss)}
                 title={t('issues.detail.openIssueInWorkspace', { id: iss.id, workspace: iss.wsTag })}
-                className="group flex w-full items-center gap-2.5 rounded-lg border border-border bg-muted/30 px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-muted"
+                variant="outline"
+                className="group h-auto w-full justify-start gap-2.5 whitespace-normal bg-muted/30 px-3 py-2 text-left"
               >
                 <ListChecks size={14} className="shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary" aria-hidden />
                 <span className="min-w-0 flex-1 truncate text-[12px] text-foreground">{iss.title}</span>
                 <span
-                  className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                  className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] leading-[15px] text-muted-foreground"
                   title={t('issues.workspaceTitle', {
                     workspace: iss.wsTag,
                     id: iss.wsId.slice(0, 8),
@@ -1970,7 +1624,7 @@ function WikilinkPicker({
                 >
                   {iss.wsTag}
                 </span>
-              </button>
+              </Button>
             </li>
           ))}
         </ul>
@@ -1987,10 +1641,11 @@ function WikilinkPicker({
  * follow it before the potentially long What and Activity flow; desktop keeps
  * those controls in the right rail. Runs stay in an independent operational
  * section. Properties expose status /
- * priority / assignee editable inline (each write PATCHes and applies the
+ * priority editable inline; Agent owns assignment and runtime configuration.
+ * Each write PATCHes and applies the
  * server-returned detail — authoritative, refetch-free). The scheduled agent
- * runtime is editable because it is operational routing; schedule cadence and
- * fire prompt remain file-owned frontmatter.
+ * runtime and schedule are edited through the same file mutation owner.
+ * Schedule drafts apply explicitly; the canonical What remains file-backed.
  */
 interface IssueDetailProps {
   wsId: string
@@ -2009,6 +1664,9 @@ export function IssueDetail({
 }: IssueDetailProps) {
   const { t } = useTranslation()
   const { data, error, loading, mutate } = useIssueDetail(wsId, id)
+  const { snapshot: scheduleSnapshot, refresh: refreshSchedule } = useScheduleSnapshot({
+    enabled: Boolean(data?.issue.when),
+  })
   const { agents, defaultAgent, issueDefaultAgent, workspaces, openAgentConfig, openHeadlessRun } = useWorkspaces()
   const openOrFocus = useWorkspace((s) => s.openOrFocus)
   const setSidebar = useWorkspace((s) => s.setSidebar)
@@ -2023,8 +1681,9 @@ export function IssueDetail({
   const [retrying, setRetrying] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [agentReadiness, setAgentReadiness] = useState<Record<string, AgentCredentialReadiness>>({})
-  const [sessionDirectory, setSessionDirectory] = useState<readonly WorkspaceSessionDirectoryEntry[]>([])
-  const [sessionsLoaded, setSessionsLoaded] = useState(false)
+  const sessionSnapshot = useWorkspaceSessionDirectory(wsId)
+  const sessionDirectory = sessionSnapshot.directory?.sessions ?? []
+  const sessionsLoaded = !sessionSnapshot.loading
   // Set when a clicked `[[name]]` resolves to >1 target — drives the picker.
   const [picker, setPicker] = useState<WikilinkResolution | null>(null)
   const workspace = workspaces.find((candidate) => candidate.id === wsId) ?? null
@@ -2045,21 +1704,7 @@ export function IssueDetail({
     return () => { live = false }
   }, [wsId])
 
-  const refreshSessions = useCallback(async () => {
-    try {
-      const directory = await getWorkspaceSessionDirectory(wsId)
-      setSessionDirectory(Array.isArray(directory.sessions) ? directory.sessions : [])
-    } catch {
-      setSessionDirectory([])
-    } finally {
-      setSessionsLoaded(true)
-    }
-  }, [wsId])
-
-  useEffect(() => {
-    setSessionsLoaded(false)
-    void refreshSessions()
-  }, [refreshSessions])
+  const refreshSessions = sessionSnapshot.refresh
 
   const gotoIssue = useCallback(
     (ref: WikilinkIssueRef) => {
@@ -2090,7 +1735,7 @@ export function IssueDetail({
       if (record.origin.kind !== 'session') return
       setSidebar('chat')
       await openHeadlessRun(record.origin.workspaceId, record.origin.resumeId, {
-        title: `${data?.issue.title ?? id} · ${record.action}`,
+        title: `${data?.issue.title ?? id}, ${record.action}`,
       })
     },
     [data?.issue.title, id, openHeadlessRun, setSidebar],
@@ -2134,17 +1779,17 @@ export function IssueDetail({
       try {
         const next = await issuesApi.update(wsId, id, patch)
         mutate(next)
+        if (next.issue.when || patch.when !== undefined) void refreshSchedule()
         return true
       } catch (e) {
-        // The selects are bound to the (unchanged) server data, so they revert
-        // on their own; we just surface why.
+        // Property controls keep the last accepted server value on failure.
         setActionError(e instanceof Error ? e.message : String(e))
         return false
       } finally {
         setSaving(false)
       }
     },
-    [wsId, id, mutate],
+    [wsId, id, mutate, refreshSchedule],
   )
 
   const onRetry = useCallback(async () => {
@@ -2153,12 +1798,13 @@ export function IssueDetail({
     setActionError(null)
     try {
       mutate(await issuesApi.retry(wsId, id))
+      void refreshSchedule()
     } catch (e) {
       setActionError(e instanceof Error ? e.message : String(e))
     } finally {
       setRetrying(false)
     }
-  }, [retrying, wsId, id, mutate])
+  }, [retrying, wsId, id, mutate, refreshSchedule])
 
   const onRunNow = useCallback(async () => {
     if (retrying) return
@@ -2166,15 +1812,16 @@ export function IssueDetail({
     setActionError(null)
     try {
       mutate(await issuesApi.runNow(wsId, id))
+      void refreshSchedule()
     } catch (e) {
       setActionError(e instanceof Error ? e.message : String(e))
     } finally {
       setRetrying(false)
     }
-  }, [retrying, wsId, id, mutate])
+  }, [retrying, wsId, id, mutate, refreshSchedule])
 
   const backToBoard = (
-    <button
+    <Button
       type="button"
       onClick={() => {
         if (onBack) {
@@ -2184,10 +1831,12 @@ export function IssueDetail({
         setSidebar('issue')
         openOrFocus({ kind: 'issue', params: {} })
       }}
-      className="mb-2 inline-flex min-h-10 items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground sm:mb-4 sm:min-h-0"
+      variant="ghost"
+      size="sm"
+      className="min-h-9 px-0 text-xs text-muted-foreground hover:bg-transparent"
     >
       <ArrowLeft size={13} /> {backLabel ?? t('nav.item.issue')}
-    </button>
+    </Button>
   )
 
   const stableOwnerResumeId = data?.issue.assignee.startsWith('@resume-')
@@ -2196,7 +1845,7 @@ export function IssueDetail({
 
   if (!data) {
     return (
-      <div className="mx-auto max-w-4xl px-4 py-5 md:px-6">
+      <div className="mx-auto max-w-4xl px-4 py-5 @[42rem]/content:px-6">
         {backToBoard}
         {loading ? (
           <CenteredLoading />
@@ -2216,6 +1865,9 @@ export function IssueDetail({
   }
 
   const { issue, runs } = data
+  const activeSkipState = issue.when && issue.status !== 'done' && issue.status !== 'canceled'
+    ? resolveScheduleSkipState(scheduleSnapshot, wsId, id, issue.skipState)
+    : undefined
   const latestRun = runs[0]
   const canRetry = Boolean(
     issue.when
@@ -2226,7 +1878,8 @@ export function IssueDetail({
     issue.when
     && issue.status !== 'done'
     && issue.status !== 'canceled'
-    && latestRun?.status !== 'running',
+    && latestRun?.status !== 'running'
+    && issue.automationHealth?.state !== 'running',
   )
   const comments = data.comments ?? []
   const inboxReports = data.inboxReports ?? []
@@ -2243,15 +1896,13 @@ export function IssueDetail({
     })),
   ].filter((record) => Number.isFinite(record.at)).sort((a, b) => a.at - b.at)
   return (
-    <div className="mx-auto max-w-6xl px-4 py-5 md:px-6">
-      {backToBoard}
-      <main className="grid min-w-0 gap-x-8 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-start">
-        <header className="min-w-0 lg:col-start-1 lg:row-start-1">
-          <div className="mb-1 flex min-w-0 flex-col items-start gap-1 sm:flex-row sm:items-center sm:gap-2">
-            <span className="max-w-full break-all font-mono text-[11px] leading-snug text-muted-foreground/70">{id}</span>
-            {issue.when && <CadencePill when={issue.when} />}
-          </div>
-          <h1 className="text-xl font-semibold text-foreground">{issue.title}</h1>
+    <div className="mx-auto max-w-[1180px] px-5 pb-16 pt-5 @sm/content:px-8 @[52rem]/content:px-12">
+      <nav aria-label={t('nav.item.issue')} className="mb-8 flex min-w-0 items-center gap-2 text-xs text-muted-foreground @[52rem]/content:mb-12">
+        {backToBoard}<ChevronRight size={12} aria-hidden /><span className="truncate" title={id}>{id}</span>
+      </nav>
+      <div className="grid min-w-0 gap-x-12 @[52rem]/content:grid-cols-[minmax(0,1fr)_16rem] @[64rem]/content:gap-x-16 @[52rem]/content:items-start">
+        <header className="min-w-0 @[52rem]/content:col-start-1 @[52rem]/content:row-start-1">
+          <h1 className="text-[28px] font-semibold leading-tight tracking-tight text-foreground @sm/content:text-[32px]">{issue.title}</h1>
         </header>
         <IssueSectionNavigation
           hasRuns={runs.length > 0}
@@ -2260,12 +1911,14 @@ export function IssueDetail({
         <PropertiesRail
           wsId={wsId}
           issue={issue}
+          skipState={activeSkipState}
           agents={agentOptions}
           issueDefaultAgent={workspaceIssueDefaultAgent}
           defaultAgent={workspaceLegacyDefaultAgent}
           headlessRuntime={workspace?.runtimeSettings?.runtime.headless ?? null}
           agentReadiness={agentReadiness}
           sessions={sessionDirectory}
+          assigneeSession={data.assigneeSession}
           saving={saving}
           retrying={retrying}
           error={actionError}
@@ -2278,11 +1931,10 @@ export function IssueDetail({
           onRefreshSessions={refreshSessions}
           sessionsLoaded={sessionsLoaded}
         />
-        <div className="min-w-0 lg:col-start-1 lg:row-start-2">
+        <div className="min-w-0 @[52rem]/content:col-start-1 @[52rem]/content:row-start-2">
           <WhatEditor
             key={`${wsId}:${id}`}
             value={issue.what}
-            scheduled={Boolean(issue.when)}
             onSave={(what) => onPatch({ what })}
           />
           <IssueActivity
@@ -2295,19 +1947,19 @@ export function IssueDetail({
             onPosted={mutate}
           />
         </div>
-        <div className="min-w-0 lg:col-start-1 lg:row-start-3">
+        <div className="min-w-0 @[52rem]/content:col-start-1 @[52rem]/content:row-start-3">
           <RunsSection
             runs={runs}
             onOpen={(run) => {
               setSidebar('chat')
               void openHeadlessRun(run.wsId, run.resumeId, {
-                title: `${issue.title} · ${run.agent}`,
+                title: `${issue.title}, ${run.agent}`,
               })
             }}
           />
           <InboxReportsSection reports={inboxReports} onOpen={gotoInbox} />
         </div>
-      </main>
+      </div>
       {picker && (
         <WikilinkPicker
           resolution={picker}

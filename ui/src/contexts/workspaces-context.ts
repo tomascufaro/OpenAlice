@@ -2,8 +2,9 @@ import { createContext, useContext } from 'react'
 import type {
   AgentId,
   AgentInfo,
-  ManagerQuickStartResult,
-  ManagerWorkspaceSnapshot,
+  CommanderOpenInput,
+  CommanderOpenResult,
+  CommanderSnapshot,
   SpawnOptions,
   TemplateInfo,
   Workspace,
@@ -19,10 +20,10 @@ export interface WorkspacesContextValue {
   readonly defaultAgent: string | null
   readonly issueDefaultAgent: string | null
   readonly listError: string | null
-  /** Launcher-owned Manager state; deliberately separate from business Workspaces. */
-  readonly workspaceManager: ManagerWorkspaceSnapshot | null
-  readonly workspaceManagerLoaded: boolean
-  readonly workspaceManagerError: string | null
+  /** Global persistent Commander state; deliberately separate from business Workspaces. */
+  readonly commander: CommanderSnapshot | null
+  readonly commanderLoaded: boolean
+  readonly commanderError: string | null
   /** True once the first workspaces-list fetch has resolved. */
   readonly hasLoaded: boolean
   /** True once the templates fetch has settled (success OR failure). */
@@ -35,19 +36,16 @@ export interface WorkspacesContextValue {
   readonly autoPredictionDefaultWorkspaceId?: string | null
   readonly autoPredictionPreferenceLoaded?: boolean
   readonly autoPredictionPreferenceError?: string | null
+  /** Workspace ID currently fetching activation preview or activating. */
+  readonly activatingWorkspaceId?: string | null
+  /** Preview and activate a standby workspace (with confirmation when needed). */
+  requestActivateWorkspace?(wsId: string): Promise<boolean>
   refresh(): Promise<void>
   refreshTemplates(): Promise<void>
   refreshAutoQuantPreference(): Promise<void>
   refreshAutoPredictionPreference?(): Promise<void>
-  refreshWorkspaceManager(): Promise<void>
-  quickStartWorkspaceManager(
-    prompt: string,
-    agent: string,
-    credentialSlug?: string,
-    model?: string | null,
-    reasoningEffort?: import('../api').ModelReasoningEffort,
-    credentialSource?: 'native',
-  ): Promise<ManagerQuickStartResult>
+  refreshCommander(): Promise<void>
+  openCommander(input?: CommanderOpenInput): Promise<CommanderOpenResult>
   spawn(wsId: string, opts?: SpawnOpts, source?: WorkspaceSource): Promise<void>
   openHeadlessRun(
     wsId: string,
@@ -70,10 +68,11 @@ export interface WorkspacesContextValue {
     model?: string | null,
     reasoningEffort?: import('../api').ModelReasoningEffort,
     credentialSource?: 'native',
+      surface?: 'terminal' | 'webpi',
   ): Promise<string>
   pauseSession(wsId: string, sessionId: string): Promise<void>
   resumeSession(wsId: string, sessionId: string, source?: WorkspaceSource): Promise<void>
-  openWebPiSession(wsId: string, sessionId: string, source?: WorkspaceSource): Promise<void>
+  openWebSession(wsId: string, sessionId: string, source?: WorkspaceSource): Promise<void>
   requestDeleteSession(wsId: string, sessionId: string): void
   setSessionPresence(
     wsId: string,
@@ -90,10 +89,15 @@ export interface WorkspacesContextValue {
     sessionId: string,
     update: import('../components/workspace/api').PausedSessionRuntimeUpdate,
   ): Promise<void>
-  openAgentConfig(wsId: string, agent?: AgentId, section?: 'general' | 'launch' | 'ai' | 'template' | 'absorb'): void
+  openAgentConfig(
+    wsId: string,
+    agent?: AgentId,
+    section?: 'general' | 'launch' | 'ai' | 'template' | 'absorb',
+    absorbSourceWsId?: string,
+  ): void
   saveWorkspaceMetadata(
     wsId: string,
-    metadata: { displayName?: string | null; description?: string | null; defaultAgent?: string | null },
+    metadata: { displayName?: string | null; description?: string | null },
   ): Promise<void>
   renameWorkspace(wsId: string, displayName: string): Promise<void>
 }
@@ -104,4 +108,8 @@ export function useWorkspaces(): WorkspacesContextValue {
   const ctx = useContext(WorkspacesContext)
   if (!ctx) throw new Error('useWorkspaces must be used within WorkspacesProvider')
   return ctx
+}
+
+export function useOptionalWorkspaces(): WorkspacesContextValue | null {
+  return useContext(WorkspacesContext)
 }

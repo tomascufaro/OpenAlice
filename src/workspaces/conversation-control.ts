@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { headlessFailureSummary, readHeadlessStderr } from './headless-failure.js'
 
 import {
   readAutoPredictionPreferences,
@@ -10,6 +11,7 @@ import type {
   WorkspaceConversationAskResult,
   WorkspaceConversationCaller,
   WorkspaceConversationControl,
+  WorkspaceConversationMailboxItem,
   WorkspaceConversationResolution,
   WorkspaceConversationTarget,
   WorkspaceConversationTask,
@@ -272,6 +274,7 @@ export function createWorkspaceConversationControl(
   harnessDependencies: ConversationHarnessDependencies = defaultHarnessDependencies,
 ): WorkspaceConversationControl {
   return {
+    replyToIssue: (input) => svc.replyToIssue(input),
     async ask(input): Promise<WorkspaceConversationAskResult> {
       const resolution = input.target.kind === 'harness'
         ? await resolveHarnessConversationTarget(svc, input.target.harness, harnessDependencies)
@@ -305,7 +308,7 @@ export function createWorkspaceConversationControl(
       }
       const agentId = continuingOrigin
         ? continuingOrigin.agent
-        : input.agent ?? await svc.resolveDefaultAgentId(meta)
+        : input.agent ?? await svc.resolveHeadlessDefaultAgentId(meta)
       if (!agentId) throw new Error(`workspace has no agent runtime: ${meta.tag}`)
       const adapter = svc.adapters.get(agentId)
       if (!adapter || !isAgentRuntime(adapter)) throw new Error(`unknown agent runtime: ${agentId}`)
@@ -319,6 +322,29 @@ export function createWorkspaceConversationControl(
       const prompt = promptMode === 'reconstruction'
         ? reconstructionPrompt(input.target, input.prompt, Boolean(continuingOrigin))
         : input.prompt
+      if (input.source?.kind === 'session') {
+        const callerResumeId = input.source.resumeId
+        const existingTask = (svc.headlessTasks?.list?.({ wsId: meta.id, status: 'running' }) ?? [])
+          .find((task) => {
+            const initiator = task.communication?.origin
+            if (initiator?.kind !== 'session' || initiator.resumeId !== callerResumeId) return false
+            return continuingOrigin
+              ? task.resumeId === continuingOrigin.resumeId
+              : task.prompt === prompt
+          })
+        if (existingTask) {
+          return {
+            status: 'dispatched',
+            taskId: existingTask.taskId,
+            resumeId: existingTask.resumeId,
+            workspaceId: meta.id,
+            workspace: meta.tag,
+            agent: existingTask.agent,
+            resolution,
+            deduplicated: true,
+          }
+        }
+      }
       const conversation: AgentConversationDispatch = {
         source: input.source ?? { kind: 'human' },
         requestedTarget: input.target,
@@ -349,27 +375,33 @@ export function createWorkspaceConversationControl(
             subject: input.subject,
           })
       const dispatched = inquiry
-        ? await svc.dispatchHeadlessTask(
+        ? await svc.executions.dispatch(
             meta,
             adapter,
             prompt,
+            conversation.source.kind === 'session'
+              ? { kind: 'session', entry: 'conversation-ask', workspaceId: conversation.source.workspaceId, resumeId: conversation.source.resumeId }
+              : { kind: conversation.source.kind === 'human' ? 'user' : 'system', entry: 'conversation-ask' },
             input.timeoutMs,
             undefined,
             continuingOrigin?.resumeId,
             inquiry,
-            undefined,
+            input.selection,
             conversation,
             createdBy,
           )
-        : await svc.dispatchHeadlessTask(
+        : await svc.executions.dispatch(
             meta,
             adapter,
             prompt,
+            conversation.source.kind === 'session'
+              ? { kind: 'session', entry: 'conversation-ask', workspaceId: conversation.source.workspaceId, resumeId: conversation.source.resumeId }
+              : { kind: conversation.source.kind === 'human' ? 'user' : 'system', entry: 'conversation-ask' },
             input.timeoutMs,
             undefined,
             continuingOrigin?.resumeId,
             undefined,
-            undefined,
+            input.selection,
             conversation,
             createdBy,
           )
@@ -405,12 +437,56 @@ export function createWorkspaceConversationControl(
       }
     },
 
+    async check(input): Promise<WorkspaceConversationMailboxItem[]> {
+      if (!svc.sessionMailbox) return []
+      const acknowledged = []
+      if (input.recipientResumeId) {
+        acknowledged.push(...await svc.sessionMailbox.checkAndAck(input.recipientResumeId))
+      } else if (input.workspaceId) {
+        await svc.sessionRegistry.ensureLoaded(input.workspaceId)
+        const recipientResumeIds = new Set(
+          svc.sessionRegistry.listFor(input.workspaceId).map((record) => record.resumeId),
+        )
+        for (const recipientResumeId of recipientResumeIds) {
+          acknowledged.push(...await svc.sessionMailbox.checkAndAck(recipientResumeId))
+        }
+      }
+      acknowledged.sort((a, b) => a.createdAt - b.createdAt)
+      return Promise.all(acknowledged.map(async (message) => {
+        const task = await this.read(message.taskId)
+        const error = task?.error ?? message.error
+        const durationMs = task?.durationMs ?? message.durationMs
+        return {
+          id: message.id,
+          taskId: message.taskId,
+          resumeId: message.childResumeId,
+          workspaceId: message.childWorkspaceId,
+          agent: message.childAgent,
+          status: message.taskStatus,
+          assistantText: task?.structured?.assistantText ?? message.assistantPreview,
+          ...(error ? { error } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(message.reportSource ? { reportSource: message.reportSource } : {}),
+          createdAt: message.createdAt,
+        }
+      }))
+    },
+
+    async ackTasks(input): Promise<void> {
+      if (!svc.sessionMailbox || input.taskIds.length === 0) return
+      await svc.sessionMailbox.ackByTaskIds(input.recipientResumeId, input.taskIds)
+    },
+
     async read(taskId) {
       const task = svc.headlessTasks.get(taskId)
       if (!task) return null
       const structured = await readStructuredSnapshot(
         headlessLogPaths(svc.headlessLogsDir, taskId).structured,
       )
+      const stderr = task.status === 'failed' || task.status === 'interrupted'
+        ? await readHeadlessStderr(headlessLogPaths(svc.headlessLogsDir, taskId).stderr)
+        : undefined
+      const error = headlessFailureSummary({ ...task, structured, ...stderr })
       const result: WorkspaceConversationTask = {
         taskId: task.taskId,
         resumeId: task.resumeId,
@@ -423,7 +499,12 @@ export function createWorkspaceConversationControl(
         ...(task.trigger?.kind === 'issue' ? { issueId: task.trigger.issueId } : {}),
         ...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),
         ...(task.durationMs !== undefined ? { durationMs: task.durationMs } : {}),
-        ...(task.error ? { error: task.error } : {}),
+        ...(error ? { error } : {}),
+        ...(task.exitCode !== undefined ? { exitCode: task.exitCode } : {}),
+        ...(task.signal !== undefined ? { signal: task.signal } : {}),
+        ...(task.killed !== undefined ? { killed: task.killed } : {}),
+        ...(task.processStarted !== undefined ? { processStarted: task.processStarted } : {}),
+        ...stderr,
       }
       return result
     },

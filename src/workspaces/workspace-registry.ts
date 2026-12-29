@@ -1,6 +1,7 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
+import { atomicWriteFile } from '../core/atomic-write.js';
 import type { Logger } from './logger.js';
 
 export interface WorkspaceMeta {
@@ -41,6 +42,7 @@ interface FileShape {
 export class WorkspaceRegistry {
   private readonly byId = new Map<string, WorkspaceMeta>();
   private readonly tagsInUse = new Set<string>();
+  private flushQueue: Promise<void> = Promise.resolve();
 
   private constructor(private readonly path: string) {}
 
@@ -112,14 +114,16 @@ export class WorkspaceRegistry {
     return ws;
   }
 
-  private async flush(): Promise<void> {
-    const payload: FileShape = {
-      version: 1,
-      workspaces: Array.from(this.byId.values()),
-    };
-    const tmp = `${this.path}.tmp`;
-    await writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
-    await rename(tmp, this.path);
+  private flush(): Promise<void> {
+    const pending = this.flushQueue.then(async () => {
+      const payload: FileShape = {
+        version: 1,
+        workspaces: Array.from(this.byId.values()),
+      };
+      await atomicWriteFile(this.path, JSON.stringify(payload, null, 2));
+    });
+    this.flushQueue = pending.catch(() => undefined);
+    return pending;
   }
 }
 

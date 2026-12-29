@@ -15,6 +15,7 @@ import * as childProcess from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { orderCreateAdapters, resolveTemplateSource, runScript } from './workspace-creator.js';
+import { INTERNAL_BOOTSTRAP_ROLE } from './bootstrap-runtime.js';
 import type { TemplateMeta } from './template-registry.js';
 
 vi.mock('node:child_process', async (importOriginal) => ({
@@ -130,6 +131,7 @@ describe('runScript platform branching', () => {
   afterEach(() => {
     setPlatform(originalPlatform);
     mockSpawn.mockReset();
+    vi.unstubAllGlobals();
   });
 
   it('on macOS / Linux, spawns the script directly so kernel reads the shebang', async () => {
@@ -214,6 +216,48 @@ describe('runScript platform branching', () => {
       ['/tmp/foo/bootstrap.mjs', 't', '/out'],
       expect.objectContaining({ env: expect.objectContaining({ ELECTRON_RUN_AS_NODE: '1' }) }),
     );
+  });
+
+  it('a Bun standalone re-enters Alice through the internal bootstrap role', async () => {
+    setPlatform('darwin');
+    vi.stubGlobal('__OPENALICE_BUN_STANDALONE__', true);
+    const child = makeFakeChild();
+    mockSpawn.mockReturnValue(child as unknown as childProcess.ChildProcess);
+
+    const promise = runScript('/tmp/foo/bootstrap.mjs', ['t', '/out'], {}, 60_000);
+    child.emit('close', 0);
+    const res = await promise;
+
+    expect(res.ok).toBe(true);
+    expect(mockSpawn).toHaveBeenCalledWith(
+      process.execPath,
+      [INTERNAL_BOOTSTRAP_ROLE, '/tmp/foo/bootstrap.mjs', 't', '/out'],
+      expect.objectContaining({ env: expect.objectContaining({ ELECTRON_RUN_AS_NODE: '1' }) }),
+    );
+  });
+
+  it('an archived Electron backend supplies its Git executor to physical templates', async () => {
+    const originalArgv = process.argv;
+    const electronVersion = Object.getOwnPropertyDescriptor(process.versions, 'electron');
+    const entry = '/Applications/Open Alice.app/Contents/Resources/app.asar/dist/main.js';
+    try {
+      Object.defineProperty(process.versions, 'electron', { value: '39.8.10', configurable: true });
+      process.argv = [process.execPath, entry];
+      const child = makeFakeChild();
+      mockSpawn.mockReturnValue(child as unknown as childProcess.ChildProcess);
+      const promise = runScript('/tmp/中文 templates/bootstrap.mjs', ['t', '/out'], {}, 60_000);
+      child.emit('close', 0);
+      expect((await promise).ok).toBe(true);
+      expect(mockSpawn).toHaveBeenCalledWith(
+        process.execPath,
+        [entry, INTERNAL_BOOTSTRAP_ROLE, '/tmp/中文 templates/bootstrap.mjs', 't', '/out'],
+        expect.objectContaining({ env: expect.objectContaining({ ELECTRON_RUN_AS_NODE: '1' }) }),
+      );
+    } finally {
+      process.argv = originalArgv;
+      if (electronVersion) Object.defineProperty(process.versions, 'electron', electronVersion);
+      else Reflect.deleteProperty(process.versions, 'electron');
+    }
   });
 
   it('on win32, ENOENT spawn error surfaces a Git-for-Windows install hint', async () => {

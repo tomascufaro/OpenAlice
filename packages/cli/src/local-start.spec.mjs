@@ -1,7 +1,6 @@
-import { EventEmitter } from 'node:events'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -10,8 +9,6 @@ import {
   findOpenAliceRoot,
   parseLocalStartArgs,
   prepareSourceCheckout,
-  readHomeWebPort,
-  startLocal,
 } from './local-start.mjs'
 
 const temporaryPaths = []
@@ -53,81 +50,6 @@ describe('OpenAlice local Runtime launcher', () => {
     }))
 
     await expect(findOpenAliceRoot(nested)).resolves.toBe(root)
-  })
-
-  it('reuses an already-running local Runtime without spawning a second owner', async () => {
-    const resolveRoot = vi.fn()
-    const launchBrowser = vi.fn(async () => undefined)
-    const stdout = { write: vi.fn() }
-
-    await expect(startLocal(parseLocalStartArgs([]), {
-      probeRuntime: async () => true,
-      resolveRoot,
-      launchBrowser,
-      stdout,
-    })).resolves.toBe(0)
-
-    expect(resolveRoot).not.toHaveBeenCalled()
-    expect(launchBrowser).toHaveBeenCalledWith('http://127.0.0.1:47331')
-    expect(stdout.write).toHaveBeenCalledWith(expect.stringContaining('already running'))
-  })
-
-  it('reuses a healthy same-home dev Runtime on its configured nonstandard port', async () => {
-    const resolveRoot = vi.fn()
-    const launchBrowser = vi.fn(async () => undefined)
-    const stdout = { write: vi.fn() }
-    const probeRuntime = vi.fn(async (url) => url === 'http://127.0.0.1:3002')
-
-    await expect(startLocal(parseLocalStartArgs([]), {
-      env: {},
-      homeDir: '/tmp/user',
-      probeRuntime,
-      readRuntimeStatus: async () => ({
-        class: 'owned_elsewhere',
-        owner: { surface: 'dev', pid: 123 },
-        endpoints: {},
-      }),
-      readConfiguredWebPort: async () => 3002,
-      resolveRoot,
-      launchBrowser,
-      stdout,
-    })).resolves.toBe(0)
-
-    expect(probeRuntime).toHaveBeenNthCalledWith(1, 'http://127.0.0.1:47331')
-    expect(probeRuntime).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:3002')
-    expect(resolveRoot).not.toHaveBeenCalled()
-    expect(launchBrowser).toHaveBeenCalledWith('http://127.0.0.1:3002')
-    expect(stdout.write).toHaveBeenCalledWith(
-      expect.stringContaining(resolve('/tmp/user', '.openalice')),
-    )
-  })
-
-  it('prefers an owner-advertised web endpoint over persisted port configuration', async () => {
-    const launchBrowser = vi.fn(async () => undefined)
-    const readConfiguredWebPort = vi.fn()
-
-    await expect(startLocal(parseLocalStartArgs([]), {
-      probeRuntime: async (url) => url === 'http://127.0.0.1:41000',
-      readRuntimeStatus: async () => ({
-        class: 'owned_elsewhere',
-        endpoints: { web: 'http://127.0.0.1:41000' },
-      }),
-      readConfiguredWebPort,
-      launchBrowser,
-      stdout: { write: vi.fn() },
-    })).resolves.toBe(0)
-
-    expect(readConfiguredWebPort).not.toHaveBeenCalled()
-    expect(launchBrowser).toHaveBeenCalledWith('http://127.0.0.1:41000')
-  })
-
-  it('reads only a valid web port from the selected home', async () => {
-    await expect(readHomeWebPort('/tmp/home', {
-      readFileImpl: async () => '{"web":3002}',
-    })).resolves.toBe(3002)
-    await expect(readHomeWebPort('/tmp/home', {
-      readFileImpl: async () => '{"web":70000}',
-    })).resolves.toBeNull()
   })
 
   it('does not inherit auth bypass or takeover into an ordinary local launch', () => {
@@ -182,49 +104,6 @@ describe('OpenAlice local Runtime launcher', () => {
       PI_CODING_AGENT_DIR: join('/tmp/alice-home', 'runtime', 'pi'),
       PI_CODING_AGENT_SESSION_DIR: join('/tmp/alice-home', 'runtime', 'pi', 'sessions'),
     }))
-  })
-
-  it('starts the built Guardian on loopback and preserves explicit takeover', async () => {
-    const child = new FakeChild()
-    const spawnProcess = vi.fn(() => child)
-    const launchBrowser = vi.fn(async () => {
-      setTimeout(() => child.finish(0), 0)
-    })
-    const prepareSource = vi.fn(async () => ({ prepared: false }))
-    const options = parseLocalStartArgs([
-      '--app-dir', '/tmp/OpenAlice',
-      '--home', '/tmp/alice-home',
-      '--port', '41000',
-      '--takeover',
-    ])
-
-    await expect(startLocal(options, {
-      env: { PATH: '/bin' },
-      nodeBinary: '/test/node',
-      probeRuntime: async () => false,
-      resolveRoot: async (path) => path,
-      prepareSource,
-      spawnProcess,
-      waitForRuntime: async () => ({ authed: true, tokenConfigured: false }),
-      launchBrowser,
-      stdout: { write: vi.fn() },
-    })).resolves.toBe(0)
-
-    expect(prepareSource).toHaveBeenCalledWith('/tmp/OpenAlice', options, expect.objectContaining({
-      env: { PATH: '/bin' },
-    }))
-    expect(spawnProcess).toHaveBeenCalledWith('/test/node', ['scripts/guardian/prod.mjs'], expect.objectContaining({
-      cwd: '/tmp/OpenAlice',
-      env: expect.objectContaining({
-        OPENALICE_HOME: resolve('/tmp/alice-home'),
-        OPENALICE_APP_HOME: '/tmp/OpenAlice',
-        OPENALICE_BIND_HOST: '127.0.0.1',
-        OPENALICE_WEB_PORT: '41000',
-        OPENALICE_LAUNCHER: 'cli',
-        OPENALICE_TAKEOVER: '1',
-      }),
-    }))
-    expect(launchBrowser).toHaveBeenCalledWith('http://127.0.0.1:41000')
   })
 
   it('uses Corepack when pnpm is not installed', async () => {
@@ -308,15 +187,4 @@ async function makeTempDir() {
   const path = await mkdtemp(join(tmpdir(), 'openalice-cli-test-'))
   temporaryPaths.push(path)
   return path
-}
-
-class FakeChild extends EventEmitter {
-  exitCode = null
-  signalCode = null
-  kill = vi.fn()
-
-  finish(code) {
-    this.exitCode = code
-    this.emit('exit', code, null)
-  }
 }

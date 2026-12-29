@@ -1,3 +1,4 @@
+import { TelegramModelControls } from './telegram-model.js'
 import { createHash } from 'node:crypto'
 import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy'
 import { autoRetry } from '@grammyjs/auto-retry'
@@ -58,9 +59,22 @@ const TELEGRAM_RESUME_CHECK_INTERVAL_MS = 15_000
 const TELEGRAM_RESUME_GAP_MS = 45_000
 const MAX_FINISHED_DRAFTS = 128
 
+type TelegramStartupStage = 'bot_init' | 'webhook_cleanup' | 'polling'
+
+class TelegramStartupError extends Error {
+  readonly stage: TelegramStartupStage
+
+  constructor(stage: TelegramStartupStage, reason: string, cause?: unknown) {
+    super(`Telegram startup [${stage}] ${reason}`, cause === undefined ? undefined : { cause })
+    this.name = 'TelegramStartupError'
+    this.stage = stage
+  }
+}
+
 interface TelegramDraftSession {
   draftId: number
   markdown?: string
+  refreshedAt?: number
   typingFallback: boolean
   stopped: boolean
   pending: Promise<void>
@@ -183,16 +197,20 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
   }
 
   async deliverArtifact(delivery: ConnectorArtifactDelivery): Promise<void> {
+    return this.sendOwnerFile(delivery.attachment)
+  }
+
+  async sendOwnerFile(attachment: ConnectorArtifactDelivery['attachment'], presentation: import('../core/reply-directives.js').ReplyMedia = 'file'): Promise<void> {
     if (!this.bot || !this.sessionReady) throw new Error('Telegram bot is not ready')
     if (!this.chatId) throw new Error('Telegram private chat is not linked')
     this.tracker.attempt()
     try {
-      const file = decodeConnectorAttachment(delivery.attachment)
-      await this.bot.api.sendDocument(
-        this.chatId,
-        new InputFile(file.content, file.filename),
-        { caption: truncateTelegramText(`Current file: ${file.filename}`, 200) },
-      )
+      const file = decodeConnectorAttachment(attachment)
+      const input = new InputFile(file.content, file.filename)
+      if (presentation === 'sticker') await this.bot.api.sendSticker(this.chatId, input)
+      else if (presentation === 'image') await this.bot.api.sendPhoto(this.chatId, input)
+      else await this.bot.api.sendDocument(this.chatId, input,
+        { caption: truncateTelegramText(`Current file: ${file.filename}`, 200) })
       this.tracker.success(this.ownerUserId)
     } catch (error) {
       this.tracker.degraded(error)
@@ -284,13 +302,27 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
     this.sessionReady = false
     this.attachBot(bot, context)
 
+    // Run getMe separately so a hung Bot API initialization is distinguishable
+    // from grammY's webhook cleanup and the actual getUpdates loop below.
+    await runTelegramStartupStep(
+      'bot_init',
+      () => bot.init(),
+      this.attemptTimeoutMs,
+      'calling getMe',
+    )
+
     let ready = false
+    let startupStage: TelegramStartupStage = 'webhook_cleanup'
     let resolveReady!: () => void
     const becameReady = new Promise<void>((resolve) => { resolveReady = resolve })
+    // Telegram does not allow getUpdates while a webhook is configured, so
+    // grammY clears any old webhook before entering long polling. Keep queued
+    // updates: dropping them would silently discard owner messages.
     const polling = bot.start({
-      drop_pending_updates: true,
+      drop_pending_updates: false,
       onStart: () => {
         ready = true
+        startupStage = 'polling'
         resolveReady()
         this.sessionReady = true
         if (this.ownerUserId && this.chatId) this.tracker.healthy(this.ownerUserId)
@@ -306,12 +338,17 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
         })
         bot.api.config.use(autoRetry())
       },
+    }).catch((error) => {
+      throw new TelegramStartupError(ready ? 'polling' : startupStage, 'failed', error)
     })
 
     let attemptTimer: ReturnType<typeof setTimeout> | undefined
     const attemptExpired = new Promise<never>((_resolve, reject) => {
       attemptTimer = setTimeout(() => {
-        reject(new Error(`Telegram polling session did not become ready within ${this.attemptTimeoutMs}ms`))
+        reject(new TelegramStartupError(
+          startupStage,
+          `did not become ready within ${this.attemptTimeoutMs}ms`,
+        ))
       }, this.attemptTimeoutMs)
       attemptTimer.unref?.()
     })
@@ -319,7 +356,7 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
       await Promise.race([
         becameReady,
         polling.then(() => {
-          if (!ready) throw new Error('Telegram polling ended before it became ready')
+          if (!ready) throw new TelegramStartupError(startupStage, 'ended before onStart')
         }),
         attemptExpired,
       ])
@@ -340,7 +377,14 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
     await Promise.resolve(bot?.stop()).catch(() => undefined)
   }
 
+  private readonly modelControls = new TelegramModelControls()
+
   private attachBot(bot: Bot, context: ConnectorAdapterContext): void {
+    bot.command('model', async ctx => {
+      if (ctx.chat.type !== 'private' || !this.isOwner(String(ctx.from?.id ?? ''))) return
+      if (!context.sessionModel) { await ctx.reply('Model controls are unavailable. Update OpenAlice.'); return }
+      await this.modelControls.open(ctx, context.sessionModel, typeof ctx.match === 'string' ? ctx.match.trim() || undefined : undefined)
+    })
     bot.command('inbox', async (ctx) => {
       if (ctx.chat.type !== 'private' || !ctx.from) return
       await this.presentInbox(ctx, context, { stack: [], scope: 'unread' }).catch(async (error) => {
@@ -370,7 +414,7 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
     })
 
     for (const command of TELEGRAM_CONNECTOR_DEFINITION.commands) {
-      if (command.name === 'inbox' || command.name === 'settings' || command.name === 'uta') continue
+      if (command.name === 'model' || command.name === 'inbox' || command.name === 'settings' || command.name === 'uta') continue
       bot.command(command.name, async (ctx) => {
         if (ctx.chat.type !== 'private' || !ctx.from) return
         const handled = await context.commands.execute({
@@ -397,6 +441,7 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
           text,
           userId: String(ctx.from.id),
           chatId: String(ctx.chat.id),
+          eventId: String(ctx.message.message_id),
         })
       } catch (error) {
         this.tracker.degraded(error)
@@ -518,7 +563,7 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
     const sent = await this.presentForm(ctx, form, 'reply')
     if (!sent || !ctx.chat) return
     try {
-      const requestId = context.enqueueUtaRequest({ action: 'review' })
+      const requestId = await context.enqueueUtaRequest({ action: 'review' })
       session.requestId = requestId
       this.utaSessions.set(sessionKey(ctx.chat.id, sent), session)
       this.utaPending.set(requestId, { chatId: ctx.chat.id, messageId: sent, session })
@@ -542,6 +587,12 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
   private async handleControl(ctx: Context, context: ConnectorAdapterContext): Promise<void> {
     const data = ctx.callbackQuery?.data
     if (!data) return
+    if (data.startsWith('mdl:')) {
+      if (ctx.chat?.type !== 'private' || !this.isOwner(String(ctx.from?.id ?? '')) || !context.sessionModel) {
+        await ctx.answerCallbackQuery({ text: 'Only the linked owner can change settings.' }); return
+      }
+      await this.modelControls.handle(ctx, context.sessionModel); return
+    }
     const utaControl = parseTelegramUtaControl(data)
     if (utaControl) {
       await this.handleUtaControl(ctx, context, utaControl)
@@ -596,7 +647,7 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
     }
     if (resolution.kind === 'request-artifact') {
       try {
-        context.enqueueArtifactRequest({
+        await context.enqueueArtifactRequest({
           entryId: resolution.entryId,
           docIndex: resolution.docIndex,
         })
@@ -637,7 +688,7 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
     }
     if (resolution.kind === 'enqueue') {
       try {
-        const requestId = context.enqueueUtaRequest({
+        const requestId = await context.enqueueUtaRequest({
           action: resolution.action,
           ...(resolution.utaId ? { utaId: resolution.utaId } : {}),
           ...(resolution.pendingHash ? { pendingHash: resolution.pendingHash } : {}),
@@ -692,8 +743,14 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
     return Boolean(this.ownerUserId && this.ownerUserId === userId)
   }
 
+  async stopOwnerActivity(conversationId: string): Promise<void> {
+    this.stopDraft(conversationId)
+  }
+
   private async startDraft(conversationId: string): Promise<void> {
     if (this.finishedDrafts.has(conversationId)) return
+    const current = this.drafts.get(conversationId)
+    if (current) return // Alice's activity lease heartbeat must not erase draft text.
     this.stopDraft(conversationId)
     const session: TelegramDraftSession = {
       draftId: telegramDraftId(conversationId),
@@ -722,6 +779,7 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
       this.drafts.set(conversationId, session)
     }
     session.markdown = markdown
+    session.refreshedAt = undefined
     try {
       await this.queueDraftRefresh(conversationId, session)
     } finally {
@@ -741,10 +799,12 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
   private async refreshDraft(session: TelegramDraftSession): Promise<void> {
     if (!this.bot || !this.sessionReady) throw new Error('Telegram bot is not ready')
     const chatId = telegramNumericChatId(this.chatId)
-    if (session.typingFallback) {
-      await this.bot.api.sendChatAction(chatId, 'typing')
-      return
-    }
+    // A text draft is content, not a durable working indicator. Keep typing alive
+    // through tool calls and long pauses until the authoritative terminal event.
+    await this.bot.api.sendChatAction(chatId, 'typing')
+    if (session.refreshedAt !== undefined && Date.now() - session.refreshedAt < TELEGRAM_DRAFT_HEARTBEAT_MS) return
+    session.refreshedAt = Date.now()
+    if (session.typingFallback) return
     try {
       if (session.markdown) {
         await this.bot.api.sendRichMessageDraft(chatId, session.draftId, { markdown: session.markdown })
@@ -767,7 +827,6 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
       }
       console.warn('[connector] Telegram live draft fell back to typing:', formatAdapterError(error))
       session.typingFallback = true
-      await this.bot.api.sendChatAction(chatId, 'typing')
     }
   }
 
@@ -795,7 +854,7 @@ export class TelegramConnectorAdapter implements ConnectorAdapter {
   private armDraftHeartbeat(conversationId: string, session: TelegramDraftSession): void {
     if (session.stopped || this.drafts.get(conversationId) !== session) return
     if (session.timer) clearTimeout(session.timer)
-    const delay = session.typingFallback ? TELEGRAM_TYPING_HEARTBEAT_MS : TELEGRAM_DRAFT_HEARTBEAT_MS
+    const delay = TELEGRAM_TYPING_HEARTBEAT_MS
     session.timer = setTimeout(() => {
       void this.queueDraftRefresh(conversationId, session).catch((error) => {
         this.tracker.degraded(error)
@@ -883,6 +942,23 @@ export async function withTimeout<T>(operation: () => Promise<T>, timeoutMs: num
     ])
   } finally {
     if (timer) clearTimeout(timer)
+  }
+}
+
+async function runTelegramStartupStep<T>(
+  stage: TelegramStartupStage,
+  operation: () => Promise<T>,
+  timeoutMs: number,
+  detail: string,
+): Promise<T> {
+  const timeoutMessage = `timed out after ${timeoutMs}ms while ${detail}`
+  try {
+    return await withTimeout(operation, timeoutMs, timeoutMessage)
+  } catch (error) {
+    if (error instanceof Error && error.message === timeoutMessage) {
+      throw new TelegramStartupError(stage, timeoutMessage)
+    }
+    throw new TelegramStartupError(stage, 'failed', error)
   }
 }
 

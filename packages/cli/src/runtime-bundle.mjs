@@ -34,10 +34,10 @@ const SUPPORTED_ARCHITECTURES = new Set(['arm64', 'x64'])
 const REQUIRED_PATHS = [
   'dist/main.js',
   'ui/dist/index.html',
-  'src/workspaces/templates',
+  'templates',
   'src/workspaces/cli/bin/openalice-cli.cjs',
   'src/workspaces/cli/bin/pi-session-provider.ts',
-  'services/uta/dist/uta.js',
+  'default/brokers/_sdk.ts',
   'services/connector/dist/connector.cjs',
   'packages/guardian-runtime/dist/index.js',
   RUNTIME_BUNDLE_ENTRYPOINT,

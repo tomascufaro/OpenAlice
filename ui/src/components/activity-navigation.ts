@@ -1,18 +1,15 @@
 import {
   BarChart3,
   Building2,
-  Code2,
+  Compass,
   Inbox,
+  LayoutGrid,
   LineChart,
   ListChecks,
-  MessageSquare,
+  SquarePen,
   Microscope,
   Binary,
-  Plug,
-  Settings,
   Telescope,
-  TerminalSquare,
-  Zap,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -28,9 +25,11 @@ import {
 } from '../live/ui-layout'
 
 type NavItemKey =
+  | 'nav.quickStart'
+  | 'nav.item.commander'
   | 'nav.item.inbox' | 'nav.item.tracked' | 'nav.item.chat' | 'nav.item.autoQuant' | 'nav.item.autoPrediction' | 'nav.item.workspaces'
-  | 'nav.item.market' | 'nav.item.office' | 'nav.item.issue'
-  | 'nav.item.trading' | 'nav.item.connectors' | 'nav.item.automation' | 'nav.item.settings' | 'nav.item.dev'
+  | 'nav.item.market' | 'nav.item.canvas' | 'nav.item.office' | 'nav.item.issue'
+  | 'nav.item.trading' | 'nav.item.connectors' | 'nav.item.automation'
 
 interface NavLeaf {
   page: Page
@@ -68,41 +67,41 @@ export interface EditorNavGroup {
 
 export function filterNavSections(
   sections: readonly NavSection[],
-  flags: { office: boolean },
+  flags: { office: boolean; autoPrediction?: boolean; commander?: boolean },
 ): NavSection[] {
   return sections.flatMap((section) => {
-    const items = section.items.filter((item) => item.page !== 'office' || flags.office)
+    const items = section.items.filter((item) => {
+      if (item.page === 'office' && !flags.office) return false
+      if (item.page === 'prediction' && !flags.autoPrediction) return false
+      if (item.page === 'commander' && !flags.commander) return false
+      return true
+    })
     return items.length === 0 ? [] : [{ ...section, items }]
   })
 }
 
 export const NAV_SECTIONS: NavSection[] = [
-  // Ask Alice is the product front door. Workspaces is deliberately absent:
-  // it is the engineering container/debug surface beneath conversations.
+  // Canvas is the spatial trading front door, followed immediately by Quick Start
+  // for ad-hoc AI tasks and Market as the backing market & component library.
+  // Workspaces is deliberately absent: it is the engineering container/debug
+  // surface beneath conversations.
   {
     id: 'primary',
     sectionLabel: '',
     items: [
-      { page: 'chat',       labelKey: 'nav.item.chat',       icon: MessageSquare, defaultTab: { kind: 'chat-landing', params: {} } },
+      { page: 'canvas',     labelKey: 'nav.item.canvas',     icon: LayoutGrid, defaultTab: { kind: 'canvas', params: {} } },
+      { page: 'chat',       labelKey: 'nav.quickStart',      icon: SquarePen, defaultTab: { kind: 'quick-start', params: {} } },
+      // News is a Market navigator leaf, not a rail item.
+      { page: 'market',     labelKey: 'nav.item.market',     icon: BarChart3, defaultTab: { kind: 'market-list', params: {} } },
+      { page: 'commander',  labelKey: 'nav.item.commander',  icon: Compass, defaultTab: { kind: 'commander', params: {} } },
       { page: 'inbox',      labelKey: 'nav.item.inbox',      icon: Inbox, defaultTab: { kind: 'inbox', params: {} } },
       { page: 'issue',      labelKey: 'nav.item.issue',      icon: ListChecks, defaultTab: { kind: 'issue', params: {} } },
       { page: 'auto-quant', labelKey: 'nav.item.autoQuant',  icon: Microscope, defaultTab: { kind: 'auto-quant-landing', params: {} } },
       { page: 'tracked',    labelKey: 'nav.item.tracked',    icon: Telescope, defaultTab: { kind: 'tracked', params: {} } },
-      // News is a Market navigator leaf, not a rail item.
-      { page: 'market',     labelKey: 'nav.item.market',     icon: BarChart3, defaultTab: { kind: 'market-list', params: {} } },
-    ],
-  },
-  {
-    id: 'beta',
-    sectionLabel: 'Beta',
-    labelKey: 'nav.section.beta',
-    descriptionKey: 'nav.betaDescription',
-    items: [
       { page: 'prediction', labelKey: 'nav.item.autoPrediction', icon: Binary, defaultTab: { kind: 'auto-prediction-landing', params: {} } },
       { page: 'office',     labelKey: 'nav.item.office',     icon: Building2, defaultTab: { kind: 'office', params: {} } },
       // Trading as Git and broker accounts are Trading navigator leaves, not rail items.
       { page: 'portfolio',  labelKey: 'nav.item.trading',    icon: LineChart, defaultTab: { kind: 'portfolio', params: {} } },
-      { page: 'connectors', labelKey: 'nav.item.connectors', icon: Plug, defaultTab: { kind: 'connectors', params: {} } },
     ],
   },
   {
@@ -110,12 +109,6 @@ export const NAV_SECTIONS: NavSection[] = [
     sectionLabel: 'System',
     labelKey: 'nav.section.system',
     items: [
-      // Workspace management remains available for project/container control
-      // and provenance debugging; conversation continuation belongs to Chat.
-      { page: 'workspaces', labelKey: 'nav.item.workspaces', icon: TerminalSquare, defaultTab: { kind: 'workspace-list', params: {} } },
-      { page: 'automation', labelKey: 'nav.item.automation', icon: Zap, defaultTab: { kind: 'automation', params: { section: 'runs' } } },
-      { page: 'settings',   labelKey: 'nav.item.settings',   icon: Settings, defaultTab: { kind: 'settings', params: { category: 'general' } } },
-      { page: 'dev',        labelKey: 'nav.item.dev',        icon: Code2, defaultTab: { kind: 'dev', params: { tab: 'tools' } } },
     ],
   },
 ]
@@ -146,12 +139,12 @@ function pageAllowedForProduct(page: Page, product?: string | null): boolean {
 
 /**
  * Join the code catalog with a home-scoped overlay, then apply product and
- * Office-beta gates. Hidden items stay out of the rail.
+ * beta gates. Hidden items stay out of the rail.
  */
 export function joinNavLayout(
   catalog: readonly NavSection[],
   layout: UiLayout,
-  flags: { product?: string | null; office: boolean },
+  flags: { product?: string | null; office: boolean; autoPrediction?: boolean; commander?: boolean },
 ): NavSection[] {
   const catalogIndex = catalogByPage(catalog)
   const normalized = normalizeUiLayout(layout)
@@ -162,6 +155,8 @@ export function joinNavLayout(
       if (hidden.has(page)) return []
       if (!pageAllowedForProduct(page, flags.product)) return []
       if (page === 'office' && !flags.office) return []
+      if (page === 'prediction' && !flags.autoPrediction) return []
+      if (page === 'commander' && !flags.commander) return []
       const leaf = catalogIndex.get(page)
       return leaf ? [leaf] : []
     })

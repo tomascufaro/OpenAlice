@@ -14,3 +14,20 @@ Each row below corresponds to an active migration in `src/migrations/`. The runn
 | `0039_workspace_session_runtime_bindings` | 0.89.3-beta | 2026-08-11 | workspaces/state/resume-identities.json, workspaces/state/workspace-manager-sessions/*.json, workspaces/workspaces/*/.alice/sessions/*.json, workspaces/departed-workspaces/*/.alice/sessions/*.json | Move 0.89.2 Session AI bindings from the launcher identity registry into their owning Workspaces. |
 | `0040_unified_session_records` | 0.89.4-beta | 2026-08-15 | workspaces/state/resume-identities.json, workspaces/state/headless-tasks.json, workspaces/state/sessions/*.json | Give every non-purged resume identity one persistent Session roster record, including headless-born conversations. |
 | `0041_connector_desk_flag` | 0.89.5-beta | 2026-08-19 | workspaces/*/.alice/issues/*.md | Rewrite shipped telegramConnector: true Issue flags to connectorDesk: telegram. |
+| `0042_workspace_default_agent` | 0.92.1 | 2026-09-10 | workspaces/*/.alice/workspace.json, workspaces/*/.alice/settings.json | Move the legacy Workspace default Agent into interactive runtime settings, preserving pinned defaults and Session bindings. |
+| `0043_inbox_markdown_body` | 0.92.1 | 2026-09-10 | data/inbox/entries.jsonl | Unify Inbox comments and file pointers into Markdown bodies, preserving provenance and published file revisions. |
+| `0044_dispatch_communication` | 0.93.1-beta | 2026-09-18 | state/headless-tasks.json | Mark historical headless communication as unknown without inferring outbound delivery; preserve original records and a backup. |
+| `0045_auto_update_workspaces` | 0.95.0 | 2026-12-09 | data/update-preferences.json | Upgrade update-preferences.json to schemaVersion 2 and enable default-on Workspace auto-updates for existing users. |
+| `0046_market_first_activity_bar` | 0.95.0 | 2026-12-15 | data/ui-layout.json | Promote Market to the top of the primary Activity Bar group in existing default-ordered ui-layout.json files. |
+| `0047_retire_dead_yahoo_rss` | 0.95.0 | 2026-12-21 | data/config/news.json | Remove the dead shipped Yahoo Finance RSS URL (404) from existing news.json configs in favor of the built-in yfinance script newsfeed. |
+| `0048_canvas_front_door_activity_bar` | 0.95.0 | 2026-12-27 | data/ui-layout.json | Promote Canvas ahead of Chat and Market at the top of the primary Activity Bar group in existing default-ordered ui-layout.json files. |
+
+## Client Supervisor migrations
+
+These run under the Supervisor configuration lock. Their schema version is the
+durable idempotency marker; project backends must not apply them through a
+project's data/config journal. Existing files remain as backups.
+
+| ID | Schema | Date | Affects | Summary |
+|----|--------|------|---------|---------|
+| `supervisor_0001_unified_default_target` | 3 | 2026-09-30 | Supervisor/config.json | One client-owned Default; preserve legacy startup files and record ambiguous migration choices. |

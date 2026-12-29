@@ -140,7 +140,7 @@ export const marketApi = {
 
 // ==================== Federated bars (multi-source K-lines) ====================
 
-export type BarSource = 'vendor' | 'uta'
+export type BarSource = 'vendor' | 'uta' | 'custom'
 export type BarCapability = 'realtime' | 'iex' | 'delayed' | 'subscription' | 'free'
 
 /** A selectable K-line source for a symbol — the provider is always explicit
@@ -158,6 +158,32 @@ export interface BarSourceCandidate {
 
 /** Provenance of the bars currently shown — the explicit "who provided this". */
 export interface BarMeta {
+  quality?: {
+    scope: 'fetched_window_before_count'
+    inspectedRows: number
+    excludedRows: number
+    latestExcludedRecordAt: string | null
+    latestExcludedFields: string[]
+    reason: 'missing_or_non_finite_ohlc' | null
+  }
+  freshness?: {
+    earliestRecordAt?: string | null
+    earliestTimestampKind?: 'instant' | 'date' | 'unknown'
+    earliestTimezone?: string | null
+    latestTimezone?: string | null
+    timestampMeaning?: 'provider_bar_timestamp'
+    delay?: {
+      status: 'possible' | 'unknown'
+      estimatedSeconds: number | null
+      basis: 'source_classification' | 'insufficient_evidence' | 'historical_request' | 'no_records'
+      explanation: string
+    }
+    fetchedAt: string
+    latestRecordAt: string | null
+    timestampKind: 'instant' | 'date' | 'unknown'
+    recordAgeSeconds: number | null
+    historical: boolean
+  }
   symbol: string
   from: string
   to: string
@@ -167,12 +193,26 @@ export interface BarMeta {
   barId: string
   provider: string
   barCapability?: BarCapability
+  bound?: boolean
+}
+
+export interface ScriptBarDiagnostic {
+  sourceId?: string
+  workspaceId?: string
+  entry: string
+  method: string
+  command: string[]
+  exitCode: number | null
+  timedOut: boolean
+  durationMs: number
+  stderr: string
 }
 
 export interface BarsResponse {
   results: HistoricalBar[] | null
   meta: BarMeta | null
   error?: string
+  diagnostic?: ScriptBarDiagnostic
 }
 
 export const barsApi = {

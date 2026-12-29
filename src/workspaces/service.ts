@@ -1,3 +1,13 @@
+import { SessionTakeoverDeclinedError } from './session-takeover.js';
+import { randomUUID } from 'node:crypto';
+import { SessionExecutionManager, executionConfiguration, validateExecutionOrigin, type ExecutionOrigin, type ExecutionRequest } from './session-execution-manager.js';
+import type { PersistentSession } from './persistent-session.js';
+import { buildDispatchCommunication, dispatchReply } from './dispatch-communication.js';
+import { DispatchDelivery } from './dispatch-delivery.js';
+import { inboxFiles } from '@traderalice/connector-protocol'
+import { headlessFailureSummary } from './headless-failure.js';
+import { userDataHome } from '../core/paths.js';
+import { resolveAliceProjectIdentity } from '@traderalice/guardian-runtime';
 /**
  * Composition root for the Workspaces feature.
  *
@@ -8,26 +18,37 @@
  * Lifecycle: `createWorkspaceService()` at plugin start; `dispose()` at stop.
  */
 
-import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { basename, delimiter, join } from 'node:path';
 
+import type { ModelReasoningEffort } from '@/ai-providers/model-semantics.js';
 import { cliBinPath } from '@/core/paths.js';
-import { readIssueDefaultAgent, readWorkspaceDefaultAgent } from '@/core/config.js';
+import { readCredentials, readIssueDefaultAgent, readWorkspaceDefaultAgent } from '@/core/config.js';
 import {
   ACTIVITY_UPDATE_COALESCE_MS,
   ArtifactProvenanceStore,
   type ArtifactOrigin,
 } from '@/core/provenance-store.js';
 import {
+  readAutoPredictionPreferences,
+  readAutoQuantPreferences,
   readHarnessPreferences,
   readQuickChatPreferences,
   rememberRecentChatWorkspace,
 } from '@/core/preferences.js';
+import {
+  OrchestrationDelivery,
+  OrchestrationError,
+  OrchestrationManager,
+  OrchestrationStore,
+  type OrchestrationReplyRoute,
+  type OrchestrationReplySurface,
+} from './orchestration/index.js';
 
 import { createBuiltinAdapterRegistry } from './adapters/index.js';
 import { piAdapter } from './adapters/pi.js';
+import { mintAssignedSessionId, resolveWebLaunchResume } from './assigned-session-id.js';
 import {
   isAgentRuntime,
   prepareAgentRuntimeWorkspace,
@@ -39,6 +60,7 @@ import {
 import { loadConfig, type ServerConfig } from './config.js';
 import {
   createNativeSessionRuntimeBinding,
+  mergeSessionRuntimeSelection,
   createSessionRuntimeBinding,
   resolveSessionRuntimeBinding,
   type SessionRuntimeSelection,
@@ -62,9 +84,12 @@ import {
   notInstalledRuntimeReadinessRow,
   readyRuntimeReadinessRow,
   runtimeProbeSucceeded,
+  shareRuntimeReadinessProbe,
   snapshotRuntimeReadiness,
   RUNTIME_READINESS_PROMPT,
   RUNTIME_READINESS_TIMEOUT_MS,
+  type AgentRuntimeReadinessProbeAuthority,
+  type AgentRuntimeReadinessProbeInFlight,
   type AgentRuntimeReadinessRow,
   type AgentRuntimeReadinessSnapshot,
   type AgentRuntimeReadinessSource,
@@ -72,6 +97,7 @@ import {
 import { ScheduleMarkerStore } from './schedule/marker-store.js';
 import {
   ScheduleScanner,
+  ScheduleDispatchError,
   ScheduledIssueRunNowError,
   DEFAULT_INTERVAL_MS,
 } from './schedule/scanner.js';
@@ -90,6 +116,7 @@ import {
   issueProvenanceRecords,
   snapshotBoardIssue,
   type IssueDetail,
+  type IssueAssigneeSession,
   issueRunRecord,
   type IssueFiringMarkers,
   type IssuesSnapshot,
@@ -97,6 +124,7 @@ import {
   type IssuesSnapshotWorkspace,
   type WikilinkIssueRef,
 } from './issues/board.js';
+import { projectIssueAssigneeSession } from './issues/assignee-session.js';
 import {
   buildWorkspaceSessionDirectory,
   connectorDeskRosterExclusions,
@@ -112,10 +140,6 @@ import {
 } from './headless-progress.js';
 import { stampTelegramDeskScheduledFire } from './issues/telegram-desk-chat.js';
 import {
-  deskProgressScope,
-  projectWorkspaceDeskTurnProgress,
-} from './issues/telegram-desk-project.js';
-import {
   IssueChangeTracker,
   issueMutation,
   issueMutationFingerprint,
@@ -123,12 +147,14 @@ import {
 import { updateIssueFields } from './issues/mutate.js';
 import {
   issueAutomationHealth,
-  type IssueAutomationOwnerState,
+  issueAutomationOwnerState,
+  issueAutomationRuntime,
 } from './issues/automation-health.js';
 import {
   issueAssigneeClaimsFirstSession,
   issueAssigneeResumeId,
   isConnectorDeskIssue,
+  isTerminalStatus,
   type IssueRecord,
 } from './issues/declaration.js';
 import {
@@ -147,13 +173,15 @@ import {
 import { sessionSignature } from './session-signature.js';
 import { issueRunFailure } from './issues/run-failure.js';
 import type { IInboxStore } from '@/core/inbox-store.js';
+import { OfficeDayStore } from '@/core/office-day-store.js';
+import { RoutineFollowUpStore } from '@/core/routine-follow-up-store.js';
 import { toSafeInboxOrigin } from '@/core/workspace-tool-center.js';
 import {
   AgentConversationLog,
   type AgentConversationDispatch,
 } from './agent-conversation-log.js';
 import {
-  AgentRuntimeLog,
+  ProductActivityJournal,
   conversationCause,
   issueCause,
   type AgentRuntimeCause,
@@ -183,23 +211,20 @@ import { WorkspaceSessionRuntimeStore } from './session-runtime-store.js';
 import {
   AUTO_PREDICTION_WORKSPACE_TEMPLATE,
   AUTO_QUANT_WORKSPACE_TEMPLATE,
+  CHAT_WORKSPACE_TEMPLATE,
   ChatWorkspaceResolver,
   TemplateWorkspaceResolver,
   type ChatWorkspaceResolution,
   type TemplateWorkspaceResolution,
 } from './chat-workspace-resolver.js';
-
-/** Resolve only the operational facts automation health needs. Product APIs do
- * not expose the runtime-native session id itself. */
-function automationOwnerState(assignee: string, resumes: ResumeRegistry): IssueAutomationOwnerState {
-  const resumeId = issueAssigneeResumeId(assignee);
-  if (!resumeId) return 'workspace';
-  const identity = resumes.get(resumeId);
-  if (!identity) return 'missing';
-  if (identity.lifecycle === 'retired') return 'retired';
-  if (identity.presence === 'deleted') return 'deleted';
-  return identity.agentSessionId ? 'ready' : 'unbound';
-}
+import {
+  ActiveWorkspaceSlotManager,
+  createPreferenceWorkspaceSlotStore,
+  workspaceTemplateSlot,
+  type ActiveWorkspaceSlotStore,
+  type WorkspaceActivationState,
+} from './active-workspace-slots.js';
+import { invalidateBacklinks } from '@/core/entity-backlinks.js';
 
 function automationLatestRun(task: HeadlessTaskRecord) {
   const failure = issueRunFailure(task);
@@ -215,6 +240,7 @@ const MAX_CONCURRENT_HEADLESS = 8;
 
 /** Thrown by `dispatchHeadlessTask` when the concurrency cap is hit (→ HTTP 429). */
 export class HeadlessCapacityError extends Error {
+  readonly code = 'headless_capacity' as const;
   constructor(public readonly limit: number) {
     super(`headless capacity reached (${limit} tasks running)`);
     this.name = 'HeadlessCapacityError';
@@ -223,7 +249,7 @@ export class HeadlessCapacityError extends Error {
 
 export class HeadlessResumeError extends Error {
   constructor(
-    public readonly code: 'not_found' | 'wrong_workspace' | 'wrong_agent' | 'not_ready' | 'retired' | 'deleted' | 'busy',
+    public readonly code: 'not_found' | 'wrong_workspace' | 'wrong_agent' | 'not_ready' | 'retired' | 'deleted' | 'busy' | 'takeover_declined',
     message: string,
   ) {
     super(message);
@@ -235,6 +261,7 @@ export class IssueRetryError extends Error {
   constructor(
     public readonly code:
       | 'not_found'
+      | 'invalid'
       | 'not_scheduled'
       | 'not_fireable'
       | 'not_retryable'
@@ -244,6 +271,37 @@ export class IssueRetryError extends Error {
     super(message);
     this.name = 'IssueRetryError';
   }
+}
+
+export class WorkspaceActivationError extends Error {
+  constructor(
+    public readonly code: 'not_found' | 'departed',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'WorkspaceActivationError';
+  }
+}
+
+export interface WorkspaceActivationCurrentActive {
+  readonly id: string;
+  readonly tag: string;
+  readonly displayName?: string;
+  readonly openIssueCount: number;
+  readonly scheduledIssueCount: number;
+  readonly inFlightRunCount: number;
+}
+
+export interface WorkspaceActivationPreview {
+  readonly workspaceId: string;
+  readonly template: string;
+  readonly alreadyActive: boolean;
+  readonly currentActive: WorkspaceActivationCurrentActive | null;
+}
+
+export interface WorkspaceActivationResult {
+  readonly workspace: unknown;
+  readonly previousActiveId: string | null;
 }
 
 export type SpawnEnvironmentSource = 'terminal' | 'workspace' | 'tools' | 'adapter';
@@ -360,11 +418,13 @@ export function launchEnvironmentDisclosure(
   return out;
 }
 import { ScrollbackStore } from './scrollback-store.js';
-import { SessionPool, type SessionFactoryContext } from './session-pool.js';
+import { SessionPool, type SessionFactoryContext, type SessionPoolView, type SessionView } from './session-pool.js';
 import {
   SessionRegistry,
   type SessionRecord,
 } from './session-registry.js';
+import { SessionMailbox } from './session-mailbox.js';
+import { SessionWakeDelivery } from './session-wake-delivery.js';
 import { ProductSessionCoordinator } from './product-session-coordinator.js';
 import { projectPublicSession } from './public-session.js';
 import { NativeSessionTitleResolver } from './session-title-resolver.js';
@@ -384,15 +444,22 @@ import {
   WorkspaceHeadlessActivityTracker,
   type WorkspaceRuntimeActivity,
 } from './workspace-runtime-activity.js';
-import { WebPiSessionHost, type WebPiSnapshot } from './webpi-session-host.js';
+import { WebSessionHost, type WebSessionSnapshot } from './web-session-host.js';
 import { WorkspaceRegistry, type WorkspaceMeta } from './workspace-registry.js';
 import { readHarnessSource } from './harness-source.js';
 import { HarnessSourceUpgradeManager } from './harness-source-upgrade.js';
 import { HarnessSurfaceManager } from './harness-surface-manager.js';
 import {
-  createManagerWorkspaceMeta,
-  MANAGER_WORKSPACE_ID,
-} from './manager-workspace.js';
+  COMMANDER_SYSTEM_PROMPT,
+  COMMANDER_WORKSPACE_ID,
+  COMMANDER_WORKSPACE_TAG,
+  CommanderPointerStore,
+  LEGACY_MANAGER_WORKSPACE_ID,
+  commanderSkillPath,
+  commanderTerminalPrompt,
+  createCommanderWorkspaceMeta,
+  type CommanderPointer,
+} from './commander-workspace.js';
 
 /**
  * The fully-resolved spawn plan for a (workspace, adapter, resume-intent)
@@ -415,6 +482,26 @@ export interface SpawnPlan {
   readonly projectKey: string | null;
 }
 
+export interface EnsureCommanderIdentityOptions {
+  readonly agent?: string;
+  readonly credentialSource?: 'native';
+  readonly credentialSlug?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: ModelReasoningEffort;
+  readonly createdBy?: SessionCreatedBy;
+  readonly surface?: 'terminal' | 'webpi' | 'headless';
+  readonly fallbackTitle?: string;
+  /** When true (cold-start scheduled report), only select headless-capable runtimes and never throw on missing credentials. */
+  readonly requireHeadless?: boolean;
+}
+
+export interface EnsureCommanderIdentityResult {
+  readonly resumeId: string;
+  readonly sessionRecord: SessionRecord | null;
+  readonly initialized: boolean;
+  readonly created: boolean;
+}
+
 export interface WorkspaceService {
   readonly config: ServerConfig;
   readonly registry: WorkspaceRegistry;
@@ -423,21 +510,72 @@ export interface WorkspaceService {
   readonly catalog: WorkspaceCatalog;
   readonly lifecycle: WorkspaceLifecycleManager;
   readonly templateUpgrades: TemplateUpgradeManager;
+  readonly aliceHarnessUpgrades: TemplateUpgradeManager;
   readonly sourceUpgrades: HarnessSourceUpgradeManager;
   readonly workspaceAbsorbs: WorkspaceAbsorbManager;
   /** Coordinates runtime starts with directory-wide lifecycle operations. */
   readonly operationGuard: WorkspaceOperationGuard;
   readonly sessionRegistry: SessionRegistry;
+  readonly sessionMailbox: SessionMailbox;
+  readonly sessionWakeDelivery: SessionWakeDelivery;
+  readonly orchestration: OrchestrationManager;
   readonly sessionCoordinator: ProductSessionCoordinator;
   readonly scrollbackStore: ScrollbackStore;
   readonly templates: TemplateRegistry;
   readonly adapters: AdapterRegistry;
   readonly creator: WorkspaceCreator;
-  readonly pool: SessionPool;
-  readonly webPi: WebPiSessionHost;
-  /** Launcher-owned control plane. Not part of the business Workspace registry. */
-  readonly managerWorkspace: WorkspaceMeta;
-  /** Resolve a runtime target, including the special manager control plane. */
+  readonly pool: SessionPoolView;
+  /** Long-lived structured Agent processes presented in the browser (Web surface). */
+  readonly web: Omit<WebSessionHost, 'start' | 'stop' | 'stopAll'>;
+  readonly executions: {
+    terminal(wsId: string, context: SessionFactoryContext, origin: ExecutionOrigin): Promise<SessionView>;
+    web(meta: WorkspaceMeta, record: SessionRecord, origin: ExecutionOrigin, opts?: { appendSystemPrompt?: string; skills?: readonly string[]; approveProject?: boolean; runtimeSelection?: SessionRuntimeSelection }): Promise<WebSessionSnapshot>;
+    stop(resumeId: string, reason: string): Promise<boolean>;
+    dispatch(
+      meta: WorkspaceMeta,
+      adapter: CliAdapter,
+      prompt: string,
+      origin: ExecutionOrigin,
+      timeoutMs?: number,
+      /** Business source of the dispatch. Its Workspace may differ from `meta`
+       * when an Issue explicitly resumes a signed Session across Workspaces. */
+      trigger?: HeadlessTaskTrigger,
+      /** Continue this OpenAlice-owned conversation. Native runtime ids are
+       * resolved only inside the service. */
+      resumeId?: string,
+      /** Optional Inbox/Issue reverse link for a user-initiated inquiry. */
+      inquiry?: HeadlessTaskInquiry,
+      /** Optional selection. Fresh Sessions inherit Workspace defaults; exact resumes patch their own binding under the execution lock. */
+      selection?: SessionRuntimeSelection,
+      /** Cross-Agent message metadata for the independent conversation log. */
+      conversation?: AgentConversationDispatch,
+      /** Birth stamp when this dispatch allocates a new product Session. */
+      createdBy?: SessionCreatedBy,
+    ): Promise<{ taskId: string; resumeId: string }>;
+    probe(
+      meta: WorkspaceMeta,
+      adapter: CliAdapter,
+      resume: SessionFactoryContext['resume'],
+      prompt: string,
+      timeoutMs: number,
+      origin: ExecutionOrigin,
+    ): Promise<HeadlessProbeResult>;
+    list: SessionExecutionManager['list'];
+    current: SessionExecutionManager['current'];
+    interrupt: SessionExecutionManager['interrupt'];
+    admission: SessionExecutionManager['admission'];
+    takeovers: SessionExecutionManager['takeovers'];
+    wait(meta: WorkspaceMeta, adapter: CliAdapter, prompt: string, origin: ExecutionOrigin, timeoutMs?: number): Promise<HeadlessTaskResult>;
+  };
+  /** Launcher-owned global Commander control plane. Not part of the business Workspace registry. */
+  readonly commanderWorkspace: WorkspaceMeta;
+  /** Shared mailbox backing Commander's incoming scheduled/task reports. */
+  readonly commanderMailbox: SessionMailbox;
+  /** Read the canonical Commander pointer (`state/commander.json`), or null if never allocated. */
+  getCommanderPointer(): Promise<CommanderPointer | null>;
+  /** Serialized ensure for the single canonical Commander identity in this AliceProject. */
+  ensureCommanderIdentity(opts?: EnsureCommanderIdentityOptions): Promise<EnsureCommanderIdentityResult | null>;
+  /** Resolve a runtime target, including the global Commander control plane. */
   resolveRuntimeWorkspace(workspaceId: string): WorkspaceMeta | undefined;
   readonly transcriptWatcher: TranscriptWatcher;
   /** Process-backed activity used by Upgrade, Offboarding, and Absorb guards. */
@@ -456,20 +594,19 @@ export interface WorkspaceService {
   ): Promise<TemplateWorkspaceResolution>;
   /** Resolve the Workspace default, installation fallback, then first registered runtime. */
   resolveDefaultAgentId(meta: WorkspaceMeta): Promise<string | undefined>;
+  resolveHeadlessDefaultAgentId(meta: WorkspaceMeta): Promise<string | undefined>;
   resolveAdapter(meta: WorkspaceMeta, agentId?: string): CliAdapter;
-  /** Open the same persisted Pi Session through Pi RPC instead of its PTY. */
-  startWebPiSession(
-    meta: WorkspaceMeta,
-    record: SessionRecord,
-    opts?: {
-      appendSystemPrompt?: string;
-      skills?: readonly string[];
-      approveProject?: boolean;
-    },
-  ): Promise<WebPiSnapshot>;
   /** Best-effort background reconciliation of native runtime Session titles. */
   refreshSessionTitles?(meta: WorkspaceMeta): Promise<void>;
   publicMeta(w: WorkspaceMeta): Promise<unknown>;
+  /** Canonical active Workspaces (at most one per template slot). */
+  listActiveWorkspaces(): Promise<WorkspaceMeta[]>;
+  /** Synchronous snapshot of active Workspaces for background polling hooks. */
+  listActiveWorkspacesSync(): WorkspaceMeta[];
+  /** Preview switching a template's active Workspace slot to `workspaceId`. */
+  previewWorkspaceActivation(workspaceId: string): Promise<WorkspaceActivationPreview | null>;
+  /** Activate `workspaceId` in its template slot (stops previous Studio, refreshes scanner). */
+  activateWorkspace(workspaceId: string): Promise<WorkspaceActivationResult>;
   /**
    * Probe the host PATH for each registered adapter's CLI binary. Keyed by
    * adapter id. Adapters without a `binary` (shell) report installed:true.
@@ -494,13 +631,6 @@ export interface WorkspaceService {
    * the SessionRegistry, never registers with the transcript watcher, never
    * affects state visible to other clients. Pure observation tool.
    */
-  runHeadlessProbe(
-    meta: WorkspaceMeta,
-    adapter: CliAdapter,
-    resume: SessionFactoryContext['resume'],
-    prompt: string,
-    timeoutMs: number,
-  ): Promise<HeadlessProbeResult>;
   /**
    * Dispatch a one-shot HEADLESS task: spawn the adapter's
    * `composeHeadlessCommand` (prompt placed) on a plain pipe, run to natural
@@ -509,12 +639,6 @@ export interface WorkspaceService {
    * spawn (same CLI injection), but is NOT pooled (one-shot, no respawn).
    * Throws if the adapter has no headless mode.
    */
-  runHeadlessTask(
-    meta: WorkspaceMeta,
-    adapter: CliAdapter,
-    prompt: string,
-    timeoutMs?: number,
-  ): Promise<HeadlessTaskResult>;
   /** Cached install/ready snapshot for global first-run runtime gating. */
   getAgentRuntimeReadiness(): AgentRuntimeReadinessSnapshot;
   /**
@@ -536,26 +660,6 @@ export interface WorkspaceService {
    * taskId immediately (the automation path). Throws `HeadlessCapacityError`
    * when the concurrency cap is hit.
    */
-  dispatchHeadlessTask(
-    meta: WorkspaceMeta,
-    adapter: CliAdapter,
-    prompt: string,
-    timeoutMs?: number,
-    /** Business source of the dispatch. Its Workspace may differ from `meta`
-     * when an Issue explicitly resumes a signed Session across Workspaces. */
-    trigger?: HeadlessTaskTrigger,
-    /** Continue this OpenAlice-owned conversation. Native runtime ids are
-     * resolved only inside the service. */
-    resumeId?: string,
-    /** Optional Inbox/Issue reverse link for a user-initiated inquiry. */
-    inquiry?: HeadlessTaskInquiry,
-    /** Fresh-Session runtime selection. Ignored on exact resume, which replays its binding. */
-    selection?: SessionRuntimeSelection,
-    /** Cross-Agent message metadata for the independent conversation log. */
-    conversation?: AgentConversationDispatch,
-    /** Birth stamp when this dispatch allocates a new product Session. */
-    createdBy?: SessionCreatedBy,
-  ): Promise<{ taskId: string; resumeId: string }>;
   /** Read-only scheduling projection of every workspace's `.alice/issues/`
    *  directory (scheduled issues only) + each task's dispatch cursor and
    *  computed next-due. Powers GET /api/schedule. */
@@ -568,12 +672,14 @@ export interface WorkspaceService {
    *  headless run history, newest first). `null` when the workspace or the issue
    *  id is absent. Powers GET /api/issues/:wsId/:id. */
   issueDetail(wsId: string, id: string): Promise<IssueDetail | null>;
-  /** Retry the latest unsuccessful scheduled execution now. Reuses the live
-   * Issue prompt/owner/runtime and never advances its schedule marker. */
+  /** Start a manual run or retry an exact failed occurrence; return its task id. */
+  startIssueRun(wsId: string, id: string, retryRunId?: string): Promise<{ taskId: string }>;
+  /** Retry the latest unsuccessful scheduled execution without moving its marker. */
   retryIssue(wsId: string, id: string): Promise<IssueDetail>;
   /** Dispatch a scheduled Issue immediately without requiring a failed last
    * run and without advancing its next-fire marker. */
   runIssueNow(wsId: string, id: string): Promise<IssueDetail>;
+  replyToIssue(input: import('./dispatch-communication.js').IssueCommentRequest): Promise<{ taskId: string; resumeId: string }>;
   connectorDesk(connectorId: string): Promise<ConnectorDesk | null>;
   createConnectorDesk(connectorId: string, wsId: string): Promise<ConnectorDesk>;
   updateConnectorDesk(connectorId: string, patch: {
@@ -589,7 +695,7 @@ export interface WorkspaceService {
   }): Promise<ConnectorDesk>;
   disableTelegramConnectorDesk(): Promise<ConnectorDesk | null>;
   /** Safe Workspace Session index. resumeId is the only public conversation handle. */
-  sessionDirectory(wsId: string, limit?: number): Promise<WorkspaceSessionDirectory | null>;
+  sessionDirectory(wsId: string, limit?: number, resumeId?: string): Promise<WorkspaceSessionDirectory | null>;
   /** Change in-desk floor presence. Does not retire or delete the coworker. */
   setSessionPresence(input: {
     wsId: string
@@ -619,10 +725,18 @@ export interface WorkspaceService {
   resumeRegistry: ResumeRegistry;
   /** Durable product Session -> business artifact attribution index. */
   provenanceStore: ArtifactProvenanceStore;
+  /** Global Inbox delivery source used to prove Office routine-report identity. */
+  inboxStore?: IInboxStore;
+  /** AliceProject-owned daily Office patrol and exact evidence receipts. */
+  officeDayStore: OfficeDayStore;
+  /** Durable human-carried queue for scheduled reports that need a decision. */
+  routineFollowUpStore: RoutineFollowUpStore;
   /** Append-only analysis/audit projection of cross-Agent messages. */
   agentConversationLog: AgentConversationLog;
-  /** Append-only desk/employee occupancy journal. Never a dispatch authority. */
-  agentRuntimeLog: AgentRuntimeLog;
+  /** Standard append-only product activity journal. Never a dispatch authority. */
+  activityJournal: ProductActivityJournal;
+  /** Compatibility alias for older Agent-runtime routes and callers. */
+  agentRuntimeLog: ProductActivityJournal;
   recordAgentRuntime(
     type: AgentRuntimeEventType,
     payload: AgentRuntimePayload,
@@ -654,11 +768,18 @@ export interface CreateWorkspaceServiceOptions {
   readonly mcpBaseUrl?: string;
   /** Internal test seam. Production omits this and keeps the 60-second scan. */
   readonly scheduleScannerIntervalMs?: number;
+  /**
+   * Internal test seam. Production omits this and keeps the real process
+   * runner. Issue/handoff specs inject a fake so they do not spawn Node.
+   */
+  readonly runHeadlessTask?: typeof runHeadlessTask;
   /** The global inbox store, so `issueDetail` can join the inbox reports an
    *  issue produced (entries stamped `origin.issueId`) in the domain layer —
    *  every surface (HTTP / CLI / MCP) gets the join, not just the route.
    *  Optional: when absent, `issueDetail` returns `inboxReports: []`. */
   readonly inboxStore?: IInboxStore;
+  /** Internal test seam for active Workspace slot persistence. */
+  readonly activeWorkspaceSlotStore?: ActiveWorkspaceSlotStore;
 }
 
 /**
@@ -679,12 +800,30 @@ export function resumeFromRecord(
 
 export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions): Promise<WorkspaceService> {
   const config = loadConfig({ webPort: opts.webPort });
+  const executeHeadlessTask = opts.runHeadlessTask ?? runHeadlessTask;
   const inboxStore = opts.inboxStore;
+  const officeDayStore = await OfficeDayStore.loadOrUnavailable();
+  if (!officeDayStore.available) {
+    launcherLogger.error('office_day_store.load_failed', {
+      error: officeDayStore.loadError,
+    });
+  }
+  const routineFollowUpStore = await RoutineFollowUpStore.loadOrUnavailable();
+  if (!routineFollowUpStore.available) {
+    launcherLogger.error('routine_follow_up_store.load_failed', {
+      error: routineFollowUpStore.loadError,
+    });
+  }
   const registry = await WorkspaceRegistry.load(
     `${config.launcherRoot}/workspaces.json`,
     launcherLogger.child({ scope: 'registry' }),
   );
   const harnessSurfaces = new HarnessSurfaceManager(registry);
+  const activeSlots = new ActiveWorkspaceSlotManager(
+    registry,
+    opts.activeWorkspaceSlotStore ?? createPreferenceWorkspaceSlotStore(),
+  );
+  let refreshScheduleScanner: (() => Promise<void>) | null = null;
   const catalog = await WorkspaceCatalog.load(
     join(config.launcherRoot, 'state', 'workspace-catalog.json'),
     registry.list(),
@@ -695,6 +834,9 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     join(config.launcherRoot, 'state'),
     launcherLogger.child({ scope: 'session-registry' }),
   );
+  const sessionMailbox = await SessionMailbox.load(
+    join(config.launcherRoot, 'state', 'session-mailbox.json'),
+  );
 
   // The headless-task management plane. load() reconciles leftover `running`
   // records (zombies from a previous Alice life) → `interrupted`. Each task's
@@ -704,8 +846,37 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     join(config.launcherRoot, 'state', 'headless-tasks.json'),
     launcherLogger.child({ scope: 'headless-registry' }),
   );
+  const orchestrationStore = await OrchestrationStore.load(
+    join(config.launcherRoot, 'state', 'orchestration-state.json'),
+    { logger: launcherLogger.child({ scope: 'orchestration-store' }) },
+  );
+  const startupOrchestrationReconcile = await orchestrationStore.reconcileOnStartup(
+    (headlessTaskId) => headlessTasks.get(headlessTaskId)?.status === 'running',
+  );
+  if (startupOrchestrationReconcile.lostTasks.length > 0) {
+    launcherLogger.warn('orchestration.reconciled_lost_workers', {
+      count: startupOrchestrationReconcile.lostTasks.length,
+      dispatchIds: startupOrchestrationReconcile.lostTasks.map((task) => task.dispatchId),
+    });
+  }
+  let orchestration!: OrchestrationManager;
+  const dispatchDelivery = new DispatchDelivery(headlessTasks, (message, detail) => launcherLogger.warn(message, detail));
+  let reconcilingDelivery = false;
+  const reconcileDelivery = async () => {
+    if (reconcilingDelivery) return;
+    reconcilingDelivery = true;
+    try { await dispatchDelivery.reconcile(); }
+    catch (err) { launcherLogger.warn('dispatch.delivery_reconcile_failed', { err }); }
+    finally { reconcilingDelivery = false; }
+  };
+  const deliveryTimer = setInterval(() => void reconcileDelivery(), 20_000);
+  deliveryTimer.unref();
+  void reconcileDelivery();
   const sessionRuntimeStore = new WorkspaceSessionRuntimeStore((wsId) => {
-    if (wsId === MANAGER_WORKSPACE_ID) {
+    if (wsId === COMMANDER_WORKSPACE_ID) {
+      return [join(config.launcherRoot, 'state', 'commander-sessions')];
+    }
+    if (wsId === LEGACY_MANAGER_WORKSPACE_ID) {
       return [join(config.launcherRoot, 'state', 'workspace-manager-sessions')];
     }
     const directories: string[] = [];
@@ -729,10 +900,29 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     join(config.launcherRoot, 'state', 'agent-conversations.jsonl'),
     launcherLogger.child({ scope: 'agent-conversation-log' }),
   );
-  const agentRuntimeLog = await AgentRuntimeLog.open(
+  const agentRuntimeLog = await ProductActivityJournal.open(
     join(config.launcherRoot, 'state', 'agent-runtime.jsonl'),
     launcherLogger.child({ scope: 'agent-runtime-log' }),
   );
+  const inboxActivity = agentRuntimeLog.registerFamily({
+    family: 'inbox',
+    types: ['inbox.received'] as const,
+  });
+  const stopInboxActivity = inboxStore?.onAppended((entry) => {
+    const summary = entry.body?.replace(/\s+/g, ' ').trim().slice(0, 240);
+    void inboxActivity.record('inbox.received', {
+      workspaceId: entry.workspaceId,
+      inboxEntryId: entry.id,
+      ...(entry.workspaceLabel ? { workspaceLabel: entry.workspaceLabel } : {}),
+      ...(entry.origin?.agent ? { agent: entry.origin.agent } : {}),
+      ...(entry.origin?.resumeId ? { resumeId: entry.origin.resumeId } : {}),
+      ...(entry.origin?.sessionId ? { sessionRecordId: entry.origin.sessionId } : {}),
+      ...(entry.origin?.runId ? { taskId: entry.origin.runId } : {}),
+      ...(entry.origin?.kind ? { originKind: entry.origin.kind } : {}),
+      ...(summary ? { summary } : {}),
+      documentCount: inboxFiles(entry).length ?? 0,
+    });
+  });
   const recordAgentRuntime = async (
     type: AgentRuntimeEventType,
     payload: AgentRuntimePayload,
@@ -770,6 +960,10 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     launcherLogger.child({ scope: 'issue-change-tracker' }),
   );
   const activeResumeIds = new Set<string>();
+  let shuttingDown = false;
+  const headlessDispatchAdmissions = new Set<Promise<unknown>>();
+  const headlessDispatchCompletions = new Set<Promise<void>>();
+  const headlessDispatchCompletionErrors: unknown[] = [];
   // Settings owns the one-per-AliceProject phone desk. Serialize its
   // read-check-write lifecycle so two browser tabs cannot both pass the
   // uniqueness check before either Issue file reaches disk.
@@ -868,8 +1062,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     assistantText?: string | null;
     error?: string;
   }): Promise<void> => {
-    const subject = input.task.inquiry?.subject;
-    if (subject?.kind !== 'issue' || !subject.commentId) return;
+    const subject = input.task.communication?.reply;
+    if (subject?.kind !== 'issue-comment') return;
     const issueWorkspace = registry.get(subject.workspaceId);
     if (!issueWorkspace) {
       launcherLogger.warn('issue.comment_reply_workspace_missing', {
@@ -904,7 +1098,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
   };
 
   const telegramDeskChatHost = {
-    listWorkspaces: () => registry.list().map((workspace) => ({ id: workspace.id, dir: workspace.dir })),
+    listWorkspaces: () => activeSlots.listActiveWorkspacesSync().map((workspace) => ({ id: workspace.id, dir: workspace.dir })),
     getWorkspace: (id: string) => {
       const workspace = registry.get(id);
       return workspace ? { id: workspace.id, dir: workspace.dir } : undefined;
@@ -984,6 +1178,23 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       return lifecycle !== 'purging' && lifecycle !== 'purged';
     },
   });
+  const executionManager = await SessionExecutionManager.open(
+    join(config.launcherRoot, 'state', 'session-executions.json'),
+    execution => sessionRegistry.projectExecution(execution),
+  );
+  await executionManager.recoverOrphans(sessionRegistry.listAll());
+  const probeExecutionRequest = (ws: WorkspaceMeta, adapter: CliAdapter, origin: ExecutionOrigin, runtime?: ResolvedSessionRuntimeBinding, resume?: SessionFactoryContext['resume']): ExecutionRequest => {
+    if (resume === 'last') throw new Error('A diagnostic probe must identify its exact Session');
+    const identity = resume ? resumeRegistry.list({ wsId: ws.id }).find(row => row.agent === adapter.id && row.agentSessionId === resume.sessionId) : undefined;
+    if (resume && !identity) throw new Error('Diagnostic resume is not owned by a product Session');
+    const record = identity ? sessionRegistry.findByResumeId(ws.id, identity.resumeId) : undefined;
+    const id = `probe-${randomUUID()}`;
+    return {
+      workspaceId: ws.id, resumeId: record?.resumeId ?? id, recordId: record?.id ?? id,
+      agent: adapter.id, surface: 'headless', intent: 'probe', origin,
+      configuration: executionConfiguration(runtime?.binding),
+    };
+  };
   const sessionTitleResolver = new NativeSessionTitleResolver({
     sessionRegistry,
     resumeRegistry,
@@ -992,11 +1203,14 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
   });
   const refreshSessionTitles = (meta: WorkspaceMeta): Promise<void> =>
     sessionTitleResolver.refreshWorkspace(meta);
-  const managerWorkspace = createManagerWorkspaceMeta(config.launcherRoot);
-  await mkdir(managerWorkspace.dir, { recursive: true });
+  const commanderPointerStore = CommanderPointerStore.forLauncherRoot(config.launcherRoot);
+  const commanderWorkspace = createCommanderWorkspaceMeta(config.launcherRoot);
+  await mkdir(commanderWorkspace.dir, { recursive: true });
   const resolveRuntimeWorkspace = (workspaceId: string): WorkspaceMeta | undefined =>
-    workspaceId === managerWorkspace.id ? managerWorkspace : registry.get(workspaceId);
+    workspaceId === commanderWorkspace.id ? commanderWorkspace : registry.get(workspaceId);
   const runtimeReadinessCache = new Map<string, AgentRuntimeReadinessRow>();
+  const runtimeReadinessProbeInFlight = new Map<string, AgentRuntimeReadinessProbeInFlight>();
+  const runtimeReadinessProbeAuthority = new Map<string, AgentRuntimeReadinessProbeAuthority>();
 
   const creator = new WorkspaceCreator({
     workspacesRoot: `${config.launcherRoot}/workspaces`,
@@ -1009,7 +1223,14 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     bootstrapTimeoutMs: config.bootstrapTimeoutMs,
     registry,
     isWorkspaceIdReserved: (id) => catalog.hasId(id),
-    onWorkspaceCreated: (workspace) => catalog.recordCreated(workspace),
+    onWorkspaceCreated: async (workspace) => {
+      await catalog.recordCreated(workspace);
+      const state = await activeSlots.handleWorkspaceCreated(workspace);
+      if (state === 'active') {
+        invalidateBacklinks(registry);
+        await refreshScheduleScanner?.();
+      }
+    },
     logger: launcherLogger.child({ scope: 'creator' }),
   });
   const chatWorkspaceResolver = new ChatWorkspaceResolver({
@@ -1061,30 +1282,203 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
 
   /** Default for fresh interactive Sessions without an explicit runtime. */
   const resolveDefaultAgentId = async (wsMeta: WorkspaceMeta): Promise<string | undefined> => {
-    const metadata = await readWorkspaceMetadata(wsMeta.dir);
-    const workspaceDefault = metadata.ok
-      ? validRegisteredRuntime(metadata.metadata.defaultAgent ?? null)
-      : undefined;
+    const settings = await readWorkspaceRuntimeSettings(wsMeta.dir);
+    if (!settings.ok && settings.reason === 'invalid') {
+      throw new ScheduleDispatchError('invalid_runtime_settings', `invalid Workspace runtime settings: ${settings.error}`);
+    }
+    const workspaceDefault = validRegisteredRuntime(settings.ok
+      ? resolveWorkspaceRuntimeAgent(settings.settings, 'interactive') ?? null
+      : null);
     return workspaceDefault ??
       validRegisteredRuntime(await readWorkspaceDefaultAgent().catch(() => null)) ??
       firstRegisteredRuntime();
   };
 
   /**
-   * Default for scheduled issues with no frontmatter `agent`: the Workspace's
-   * headless recent runtime first, then the legacy installation Issue default,
+   * Default for fresh headless work without an explicit Agent: the Workspace's
+   * headless fixed default, then recent runtime, then the installation Issue default,
    * its Session default, and finally the first registered runtime.
    */
-  const resolveIssueDefaultAgentId = async (wsMeta: WorkspaceMeta): Promise<string | undefined> => {
+  const resolveHeadlessDefaultAgentId = async (wsMeta: WorkspaceMeta): Promise<string | undefined> => {
     const runtimeSettings = await readWorkspaceRuntimeSettings(wsMeta.dir);
     if (!runtimeSettings.ok && runtimeSettings.reason === 'invalid') {
-      throw new Error(`invalid Workspace runtime settings: ${runtimeSettings.error}`);
+      throw new ScheduleDispatchError('invalid_runtime_settings', `invalid Workspace runtime settings: ${runtimeSettings.error}`);
     }
     return validRegisteredRuntime(runtimeSettings.ok
         ? resolveWorkspaceRuntimeAgent(runtimeSettings.settings, 'headless') ?? null
         : null) ??
       validRegisteredRuntime(await readIssueDefaultAgent().catch(() => null)) ??
       await resolveDefaultAgentId(wsMeta);
+  };
+
+  let commanderEnsureChain: Promise<unknown> = Promise.resolve();
+  const getCommanderPointer = (): Promise<CommanderPointer | null> =>
+    commanderPointerStore.read();
+
+  const ensureCommanderIdentity = (
+    opts: EnsureCommanderIdentityOptions = {},
+  ): Promise<EnsureCommanderIdentityResult | null> => {
+    const run = async (): Promise<EnsureCommanderIdentityResult | null> => {
+      await sessionRegistry.ensureLoaded(COMMANDER_WORKSPACE_ID);
+      const existingPointer = await commanderPointerStore.read();
+      let reservedResumeId: string | undefined;
+      if (existingPointer) {
+        const existingIdentity = resumeRegistry.get(existingPointer.resumeId);
+        const existingRecord = sessionRegistry.findByResumeId(
+          COMMANDER_WORKSPACE_ID,
+          existingPointer.resumeId,
+        );
+        if (
+          existingRecord
+          && existingIdentity
+          && existingIdentity.lifecycle !== 'retired'
+          && sessionPresence(existingIdentity) !== 'deleted'
+        ) {
+          return {
+            resumeId: existingPointer.resumeId,
+            sessionRecord: existingRecord,
+            initialized: true,
+            created: false,
+          };
+        }
+        if (!existingIdentity) {
+          // Reserved pointer created before an AI runtime was configured: bind onto it now.
+          reservedResumeId = existingPointer.resumeId;
+        }
+      }
+
+      const pickAdapter = async (): Promise<CliAdapter | undefined> => {
+        if (opts.agent) {
+          const explicit = adapters.get(opts.agent);
+          if (!explicit || !isAgentRuntime(explicit)) return undefined;
+          if (opts.requireHeadless && (!explicit.capabilities.headless || !explicit.composeHeadlessCommand)) {
+            return undefined;
+          }
+          return explicit;
+        }
+        if (opts.requireHeadless) {
+          const preferredId = await resolveHeadlessDefaultAgentId(commanderWorkspace).catch(() => undefined);
+          const preferred = preferredId ? adapters.get(preferredId) : undefined;
+          if (preferred && isAgentRuntime(preferred) && preferred.capabilities.headless && preferred.composeHeadlessCommand) {
+            return preferred;
+          }
+          return adapters.list().find(
+            (candidate) =>
+              isAgentRuntime(candidate)
+              && candidate.capabilities.headless
+              && Boolean(candidate.composeHeadlessCommand),
+          );
+        }
+        const preferredId = await resolveDefaultAgentId(commanderWorkspace).catch(() => undefined);
+        const preferred = preferredId ? adapters.get(preferredId) : undefined;
+        return preferred && isAgentRuntime(preferred) ? preferred : undefined;
+      };
+
+      const reserveUninitialized = async (): Promise<EnsureCommanderIdentityResult> => {
+        const ensured = await commanderPointerStore.ensure(
+          () => `resume-commander-${randomUUID().slice(0, 8)}`,
+        );
+        return {
+          resumeId: ensured.pointer.resumeId,
+          sessionRecord: null,
+          initialized: false,
+          created: ensured.created,
+        };
+      };
+
+      const adapter = await pickAdapter();
+      if (!adapter) {
+        if (opts.requireHeadless) return reserveUninitialized();
+        return null;
+      }
+
+      const selection: SessionRuntimeSelection = {
+        ...(opts.credentialSource ? { credentialSource: opts.credentialSource } : {}),
+        ...(opts.credentialSlug ? { credentialSlug: opts.credentialSlug } : {}),
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
+      };
+      let sessionRuntime: ResolvedSessionRuntimeBinding;
+      try {
+        sessionRuntime = await createSessionRuntimeBinding({
+          adapter,
+          cwd: commanderWorkspace.dir,
+          selection,
+          ...(selection.credentialSlug ? { credentials: await readCredentials() } : {}),
+        });
+      } catch (err) {
+        if (opts.requireHeadless) {
+          launcherLogger.warn('commander.cold_start_runtime_unavailable', {
+            agent: adapter.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return reserveUninitialized();
+        }
+        throw err;
+      }
+
+      const productSession = await sessionCoordinator.ensure({
+        ...(reservedResumeId ? { resumeId: reservedResumeId } : {}),
+        wsId: COMMANDER_WORKSPACE_ID,
+        agent: adapter.id,
+        namePrefix: adapter.namePrefix ?? adapter.id[0] ?? 'c',
+        runtimeBinding: sessionRuntime.binding,
+        metadata: sessionMetadata(opts.createdBy ?? { kind: 'commander' }),
+        surface: opts.surface ?? (adapter.capabilities.web && adapter.composeWebCommand ? 'webpi' : 'terminal'),
+        fallbackTitle: opts.fallbackTitle ?? COMMANDER_WORKSPACE_TAG,
+      });
+      await commanderPointerStore.write(productSession.identity.resumeId);
+      if (productSession.created) {
+        await agentRuntimeLog.record('session.born', {
+          workspaceId: COMMANDER_WORKSPACE_ID,
+          resumeId: productSession.identity.resumeId,
+          agent: adapter.id,
+          sessionRecordId: productSession.session.id,
+        });
+      }
+      return {
+        resumeId: productSession.identity.resumeId,
+        sessionRecord: productSession.session,
+        initialized: true,
+        created: productSession.created,
+      };
+    };
+
+    const next = commanderEnsureChain.catch(() => undefined).then(run);
+    commanderEnsureChain = next;
+    return next;
+  };
+
+  const resolveIssueAssigneeSession = (assignee: string): IssueAssigneeSession | undefined => {
+    const resumeId = issueAssigneeResumeId(assignee);
+    if (!resumeId) return undefined;
+    const identity = resumeRegistry.get(resumeId);
+    const workspace = identity ? registry.get(identity.wsId) : undefined;
+    return projectIssueAssigneeSession({
+      assignee,
+      ...(identity ? { identity } : {}),
+      ...(workspace ? { workspace: { id: workspace.id, tag: workspace.tag } } : {}),
+      ...(identity
+        ? { interactive: sessionRegistry.findByResumeId(identity.wsId, resumeId) }
+        : {}),
+      headlessActive: activeResumeIds.has(resumeId),
+    });
+  };
+
+  const issueRuntimeAvailability = (
+    issue: IssueRecord,
+    defaultAgent: string | undefined,
+    availability: Record<string, AgentAvailability>,
+  ): { agent: string; displayName: string; installed: boolean } | undefined => {
+    const resumeId = issueAssigneeResumeId(issue.assignee);
+    const sessionAgent = resumeId ? resumeRegistry.get(resumeId)?.agent : undefined;
+    return issueAutomationRuntime({
+      ...(sessionAgent ? { sessionAgent } : {}),
+      ...(issue.agent ? { issueAgent: issue.agent } : {}),
+      ...(defaultAgent ? { defaultAgent } : {}),
+      availability,
+      displayNameFor: (agent) => adapters.get(agent)?.displayName,
+    });
   };
 
   /**
@@ -1124,6 +1518,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
   } => {
     const baseEnv = buildSpawnEnv(process.env, {
       AQ_WS_ID: ws.id,
+      OPENALICE_HOME: userDataHome,
+      OPENALICE_PROJECT_ID: resolveAliceProjectIdentity({ home: userDataHome }).id,
       AQ_LAUNCHER_REPO_ROOT: config.launcherRepoRoot,
       // Local tool gateway for the injected `alice*` CLI shims. Electron/dev
       // can point this at the web listener's `/cli`; Docker/public-web can keep
@@ -1215,7 +1611,12 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
   const getRuntimeAdapters = () => adapters.list().filter(isAgentRuntime);
 
   const getAgentRuntimeReadinessMethod = (): AgentRuntimeReadinessSnapshot =>
-    snapshotRuntimeReadiness(getRuntimeAdapters(), detectAgents(), runtimeReadinessCache);
+    snapshotRuntimeReadiness(
+      getRuntimeAdapters(),
+      detectAgents(),
+      runtimeReadinessCache,
+      runtimeReadinessProbeAuthority,
+    );
 
   const runtimeReadinessSourceFor = (
     adapter: CliAdapter,
@@ -1234,20 +1635,32 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     return 'global-config';
   };
 
-  const resolveOrCreateChatWorkspaceMethod = (
+  const resolveOrCreateChatWorkspaceMethod = async (
     preferredWorkspaceId?: string | null,
-  ): Promise<ChatWorkspaceResolution> =>
-    chatWorkspaceResolver.resolveOrCreate(preferredWorkspaceId);
-  const resolveOrCreateAutoQuantWorkspaceMethod = (
+  ): Promise<ChatWorkspaceResolution> => {
+    const targetId = preferredWorkspaceId
+      ?? (await activeSlots.activeWorkspaceForTemplate(CHAT_WORKSPACE_TEMPLATE))?.id
+      ?? null;
+    return chatWorkspaceResolver.resolveOrCreate(targetId);
+  };
+  const resolveOrCreateAutoQuantWorkspaceMethod = async (
     preferredWorkspaceId?: string | null,
     sourceVersion?: string,
-  ): Promise<TemplateWorkspaceResolution> =>
-    autoQuantWorkspaceResolver.resolveOrCreate(preferredWorkspaceId, sourceVersion);
-  const resolveOrCreateAutoPredictionWorkspaceMethod = (
+  ): Promise<TemplateWorkspaceResolution> => {
+    const targetId = preferredWorkspaceId
+      ?? (await activeSlots.activeWorkspaceForTemplate(AUTO_QUANT_WORKSPACE_TEMPLATE))?.id
+      ?? null;
+    return autoQuantWorkspaceResolver.resolveOrCreate(targetId, sourceVersion);
+  };
+  const resolveOrCreateAutoPredictionWorkspaceMethod = async (
     preferredWorkspaceId?: string | null,
     sourceVersion?: string,
-  ): Promise<TemplateWorkspaceResolution> =>
-    autoPredictionWorkspaceResolver.resolveOrCreate(preferredWorkspaceId, sourceVersion);
+  ): Promise<TemplateWorkspaceResolution> => {
+    const targetId = preferredWorkspaceId
+      ?? (await activeSlots.activeWorkspaceForTemplate(AUTO_PREDICTION_WORKSPACE_TEMPLATE))?.id
+      ?? null;
+    return autoPredictionWorkspaceResolver.resolveOrCreate(targetId, sourceVersion);
+  };
 
   let runtimeReadinessWorkspaceInFlight: Promise<WorkspaceMeta> | null = null;
 
@@ -1328,7 +1741,9 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       RUNTIME_READINESS_PROMPT,
     );
     if (!command) return null;
-    const result = await runHeadlessTask({
+    const result = await executionManager.run(probeExecutionRequest(ws, adapter, { kind: 'system', entry: 'runtime-readiness' }, sessionRuntime), (ready, signal) => executeHeadlessTask({
+      abortSignal: signal,
+      onChildSpawned: child => ready(child.pid),
       command,
       cwd,
       env,
@@ -1347,7 +1762,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       ...(adapter.keepHeadlessDiagnosticLine
         ? { keepDiagnosticLine: adapter.keepHeadlessDiagnosticLine.bind(adapter) }
         : {}),
-    });
+    }), value => ({ reason: value.interruptionReason ?? (value.killed ? 'probe-timeout' : `child-exit:${value.exitCode}`), interrupted: !!value.interruptionReason, failed: headlessTaskStatus(value) !== 'done' }));
     return { result, source: effectiveSource };
   };
 
@@ -1374,16 +1789,18 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     },
   });
 
-  const runtimeReadinessProbeInFlight = new Map<string, Promise<AgentRuntimeReadinessRow>>();
-
   const executeSingleAgentRuntimeReadinessProbe = async (
     adapter: CliAdapter,
-    availability?: AgentAvailability,
+    availability: AgentAvailability | undefined,
+    mayPublish: () => boolean,
   ): Promise<AgentRuntimeReadinessRow> => {
+    const publish = (row: AgentRuntimeReadinessRow): AgentRuntimeReadinessRow => {
+      if (mayPublish()) runtimeReadinessCache.set(adapter.id, row);
+      return row;
+    };
     if (!availability?.installed) {
       const row = notInstalledRuntimeReadinessRow(adapter, availability);
-      runtimeReadinessCache.set(adapter.id, row);
-      return row;
+      return publish(row);
     }
     if (!adapter.capabilities.headless || !adapter.composeHeadlessCommand) {
       const row = failedRuntimeReadinessRow({
@@ -1391,13 +1808,10 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         availability,
         result: syntheticRuntimeReadinessFailure('Agent does not support headless probes.'),
       });
-      runtimeReadinessCache.set(adapter.id, row);
-      return row;
+      return publish(row);
     }
 
-    const existing =
-      runtimeReadinessCache.get(adapter.id) ?? initialRuntimeReadinessRow(adapter, availability);
-    runtimeReadinessCache.set(adapter.id, checkingRuntimeReadinessRow(existing));
+    publish(checkingRuntimeReadinessRow(initialRuntimeReadinessRow(adapter, availability)));
 
     const globalSource = runtimeReadinessSourceFor(adapter, availability);
     let lastAttempt: Awaited<ReturnType<typeof runRuntimeReadinessProbeAttempt>> | null = null;
@@ -1411,8 +1825,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           source: lastAttempt.source,
           durationMs: lastAttempt.result.durationMs,
         });
-        runtimeReadinessCache.set(adapter.id, row);
-        return row;
+        return publish(row);
       }
 
       const row = failedRuntimeReadinessRow({
@@ -1423,8 +1836,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           syntheticRuntimeReadinessFailure('The native runtime login or Workspace provider config is not ready.'),
         source: lastAttempt?.source ?? globalSource,
       });
-      runtimeReadinessCache.set(adapter.id, row);
-      return row;
+      return publish(row);
     } catch (err) {
       const row = failedRuntimeReadinessRow({
         adapter,
@@ -1432,26 +1844,21 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         result: syntheticRuntimeReadinessFailure(err instanceof Error ? err.message : String(err)),
         source: lastAttempt?.source ?? globalSource,
       });
-      runtimeReadinessCache.set(adapter.id, row);
-      return row;
+      return publish(row);
     }
   };
 
   const probeSingleAgentRuntimeReadiness = (
     adapter: CliAdapter,
     availability?: AgentAvailability,
-  ): Promise<AgentRuntimeReadinessRow> => {
-    const existing = runtimeReadinessProbeInFlight.get(adapter.id);
-    if (existing) return existing;
-    const probe = executeSingleAgentRuntimeReadinessProbe(adapter, availability);
-    runtimeReadinessProbeInFlight.set(adapter.id, probe);
-    void probe.finally(() => {
-      if (runtimeReadinessProbeInFlight.get(adapter.id) === probe) {
-        runtimeReadinessProbeInFlight.delete(adapter.id);
-      }
-    });
-    return probe;
-  };
+  ): Promise<AgentRuntimeReadinessRow> =>
+    shareRuntimeReadinessProbe(
+      runtimeReadinessProbeInFlight,
+      runtimeReadinessProbeAuthority,
+      adapter.id,
+      availability,
+      (mayPublish) => executeSingleAgentRuntimeReadinessProbe(adapter, availability, mayPublish),
+    );
 
   const readinessTargets = (agentId?: string): CliAdapter[] => {
     const runtimeAdapters = getRuntimeAdapters();
@@ -1485,7 +1892,12 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     await Promise.all(
       targets.map((adapter) => probeSingleAgentRuntimeReadiness(adapter, availability[adapter.id])),
     );
-    return snapshotRuntimeReadiness(getRuntimeAdapters(), detectAgents(), runtimeReadinessCache);
+    return snapshotRuntimeReadiness(
+      getRuntimeAdapters(),
+      detectAgents(),
+      runtimeReadinessCache,
+      runtimeReadinessProbeAuthority,
+    );
   };
 
   const computeSpawnPlan = (
@@ -1525,8 +1937,9 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     resume: SessionFactoryContext['resume'],
     prompt: string,
     timeoutMs: number,
+    origin: ExecutionOrigin,
   ): Promise<HeadlessProbeResult> => {
-    const operationLease = workspaceOperationGuard.acquire(ws.id, 'headless-probe');
+    const operationLease = workspaceOperationGuard.acquireShared(ws.id, 'headless-probe');
     if (!operationLease) throw new Error(`workspace is busy with ${workspaceOperationGuard.current(ws.id)}`);
     const activityLease = headlessActivity.begin({ workspaceId: ws.id, agent: adapter.id });
     let startLeaseReleased = false;
@@ -1565,7 +1978,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         undefined,
         sessionRuntime,
       );
-      return await runHeadlessProbe({
+      return await executionManager.run(probeExecutionRequest(ws, adapter, origin, sessionRuntime, resume), (ready, signal) => runHeadlessProbe({
+        abortSignal: signal,
         command,
         cwd,
         env,
@@ -1574,8 +1988,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         prompt,
         timeoutMs,
         logger: launcherLogger.child({ scope: 'probe', wsId: ws.id, agent: adapter.id }),
-        onSpawned: releaseStartLease,
-      });
+        onSpawned: pid => { ready(pid); releaseStartLease(); },
+      }), value => ({ reason: value.interruptionReason ?? (value.killed ? 'probe-timeout' : `child-exit:${value.exitCode}`), interrupted: !!value.interruptionReason, failed: !value.killed && value.exitCode !== 0 }));
     } finally {
       activityLease.release();
       releaseStartLease();
@@ -1586,11 +2000,12 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     ws: WorkspaceMeta,
     adapter: CliAdapter,
     prompt: string,
-    timeoutMs?: number,
+    timeoutMs: number | undefined,
     // Dispatch-path extras: a taskId keys the on-disk task log; onSessionId
     // fires when the adapter's stdout scanner captures the agent's own session
     // id (recorded WHILE running, so the panel can offer "open as session").
     opts: {
+      origin: ExecutionOrigin;
       taskId?: string;
       resumeId?: string;
       resume?: SessionFactoryContext['resume'];
@@ -1600,9 +2015,9 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       /** Record this supplied binding only after a fresh child actually spawns. */
       rememberRuntime?: boolean;
       onProgress?: (snapshot: HeadlessStructuredOutput) => void;
-    } = {},
+    },
   ): Promise<HeadlessTaskResult> => {
-    const operationLease = workspaceOperationGuard.acquire(ws.id, 'headless-run');
+    const operationLease = workspaceOperationGuard.acquireShared(ws.id, 'headless-run');
     if (!operationLease) throw new Error(`workspace is busy with ${workspaceOperationGuard.current(ws.id)}`);
     let startLeaseReleased = false;
     const releaseStartLease = () => {
@@ -1611,37 +2026,44 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       operationLease.release();
     };
     try {
-      if (catalog.get(ws.id)?.lifecycle !== 'active') {
+      const isCommander = ws.id === COMMANDER_WORKSPACE_ID;
+      if (!isCommander && catalog.get(ws.id)?.lifecycle !== 'active') {
         throw new Error(`workspace is not active: ${ws.id}`);
       }
       if (!adapter.capabilities.headless || !adapter.composeHeadlessCommand) {
         throw new Error(`adapter "${adapter.id}" has no headless mode`);
       }
       let sessionRuntime = opts.sessionRuntime;
-      let rememberRuntime = opts.rememberRuntime === true;
+      let rememberRuntime = opts.rememberRuntime === true && !isCommander;
       if (!sessionRuntime) {
-        const read = await readWorkspaceRuntimeSettings(ws.dir);
-        if (!read.ok && read.reason === 'invalid') {
+        const read = isCommander ? null : await readWorkspaceRuntimeSettings(ws.dir);
+        if (read && !read.ok && read.reason === 'invalid') {
           throw new Error(`invalid Workspace runtime settings: ${read.error}`);
         }
         sessionRuntime = await createSessionRuntimeBinding({
           adapter,
           cwd: ws.dir,
           selection: resolveWorkspaceRuntimeSelection(
-            read.ok ? read.settings : null,
+            read?.ok ? read.settings : null,
             'headless',
             adapter.id,
             opts.selection,
           ),
         });
-        rememberRuntime = true;
+        rememberRuntime = !isCommander;
       }
+      const product = await sessionCoordinator.ensure({
+        ...(opts.resumeId ? { resumeId: opts.resumeId } : {}),
+        wsId: ws.id, agent: adapter.id, namePrefix: adapter.namePrefix ?? adapter.id[0] ?? 's',
+        runtimeBinding: sessionRuntime.binding, surface: 'headless', fallbackTitle: prompt,
+      });
+      opts.resumeId = product.identity.resumeId;
       await prepareAgentRuntimeWorkspace(adapter, {
         wsId: ws.id,
         cwd: ws.dir,
         launcherRepoRoot: config.launcherRepoRoot,
       });
-      if (catalog.get(ws.id)?.lifecycle !== 'active') {
+      if (!isCommander && catalog.get(ws.id)?.lifecycle !== 'active') {
         throw new Error(`workspace stopped accepting work before spawn: ${ws.id}`);
       }
       // Reuse a fresh interactive spawn's env/cwd (identical MCP injection),
@@ -1664,6 +2086,11 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         } : undefined,
         sessionRuntime,
       );
+      const nativeHeadlessSystemPromptAdapters = new Set(['pi', 'claude', 'omp', 'grok']);
+      const headlessPrompt =
+        isCommander && !opts.resume && !nativeHeadlessSystemPromptAdapters.has(adapter.id)
+          ? commanderTerminalPrompt(prompt)
+          : prompt;
       const command = adapter.composeHeadlessCommand(
         config.command,
         {
@@ -1671,8 +2098,15 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           env,
           ...(sessionRuntimeProjection ? { sessionRuntime: sessionRuntimeProjection } : {}),
           ...(opts.resume !== undefined ? { resume: opts.resume } : {}),
+          ...(isCommander
+            ? {
+                appendSystemPrompt: COMMANDER_SYSTEM_PROMPT,
+                skills: [commanderSkillPath(config.launcherRepoRoot)],
+                approveProject: true,
+              }
+            : {}),
         },
-        prompt,
+        headlessPrompt,
       );
       const logPaths = opts.taskId ? headlessLogPaths(headlessLogsDir, opts.taskId) : null;
       const activityLease = headlessActivity.begin({
@@ -1681,7 +2115,13 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         ...(opts.taskId ? { taskId: opts.taskId } : {}),
       });
       try {
-        return await runHeadlessTask({
+        return await executionManager.run({
+          workspaceId: ws.id, resumeId: product.identity.resumeId, recordId: product.session.id,
+          agent: adapter.id, surface: 'headless', origin: opts.origin, taskId: opts.taskId,
+          intent: opts.resume ? 'resume' : 'fresh',
+          configuration: executionConfiguration(sessionRuntime.binding),
+        }, (ready, signal) => executeHeadlessTask({
+          abortSignal: signal,
           command,
           cwd,
           env,
@@ -1711,6 +2151,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
           onChildSpawned: (child) => {
             activityLease.attach(child);
+            ready(child.pid);
             if (rememberRuntime && existsSync(ws.dir)) {
               rememberRuntime = false;
               void rememberWorkspaceRuntimeBinding({
@@ -1729,7 +2170,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
             // reviews may proceed and explain this exact run as the blocker.
             releaseStartLease();
           },
-        });
+        }), value => ({ reason: value.interruptionReason ?? (value.killed ? 'timeout' : `child-exit:${value.exitCode}`), interrupted: !!value.interruptionReason, failed: headlessTaskStatus(value) !== 'done' }));
       } finally {
         activityLease.release();
       }
@@ -1742,13 +2183,14 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
    * ASYNC dispatch: record the task, spawn it in the background, return the
    * taskId immediately. The record fills in on exit. This is the automation
    * path (a trigger doesn't wait minutes for the run); the sync
-   * `runHeadlessTask` stays for the `wait:true` API mode + direct callers.
+   * `executions.wait` provides the synchronous return mode through the same manager.
    * Throws `HeadlessCapacityError` when too many tasks are already in flight.
    */
-  const dispatchHeadlessTaskMethod = async (
+  const dispatchHeadlessTaskImpl = async (
     ws: WorkspaceMeta,
     adapter: CliAdapter,
     prompt: string,
+    origin: ExecutionOrigin,
     timeoutMs?: number,
     // Composite Issue source when dispatched by ScheduleScanner. Manual and
     // external runs leave it undefined.
@@ -1759,12 +2201,15 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     conversation?: AgentConversationDispatch,
     /** Birth stamp when this dispatch allocates a new product Session. */
     createdBy?: SessionCreatedBy,
+    releaseTakeover: () => void = () => {},
   ): Promise<{ taskId: string; resumeId: string }> => {
-    if (catalog.get(ws.id)?.lifecycle !== 'active') {
-      throw new Error(`workspace is not active: ${ws.id}`);
+    origin = validateExecutionOrigin(origin);
+    const isCommander = ws.id === COMMANDER_WORKSPACE_ID;
+    if (!isCommander && catalog.get(ws.id)?.lifecycle !== 'active') {
+      throw new ScheduleDispatchError('workspace_not_active', `workspace is not active: ${ws.id}`);
     }
     if (!adapter.capabilities.headless || !adapter.composeHeadlessCommand) {
-      throw new Error(`adapter "${adapter.id}" has no headless mode`);
+      throw new ScheduleDispatchError('adapter_no_headless', `adapter "${adapter.id}" has no headless mode`);
     }
     if (headlessTasks.runningCount() >= MAX_CONCURRENT_HEADLESS) {
       throw new HeadlessCapacityError(MAX_CONCURRENT_HEADLESS);
@@ -1787,37 +2232,54 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       if (identity.agent !== adapter.id) {
         throw new HeadlessResumeError('wrong_agent', `resume conversation belongs to ${identity.agent}`);
       }
-      if (!identity.agentSessionId) {
-        throw new HeadlessResumeError('not_ready', 'runtime session id has not been captured yet');
-      }
+      // A birth run can fail before capturing a native CLI session id (spawn
+      // error, busy guard). Resuming such a conversation starts the native
+      // session fresh for the existing resumeId instead of stranding it: no
+      // nativeResume -> adapter spawns without --resume and onSessionId binds
+      // the captured id below.
       await sessionRegistry.ensureLoaded(ws.id);
-      const productSession = sessionRegistry.findByResumeId(ws.id, resumeId);
-      if (productSession?.state === 'running') {
-        throw new HeadlessResumeError('busy', 'this conversation already has a running execution');
-      }
-      // Reserve before the first await below. Without this, two HTTP requests
-      // can both pass the check and mutate one native transcript concurrently.
+      // Claim before stopping an interactive owner: no UI launch or second
+      // dispatch may enter the transcript during the handoff.
       if (!claimResume(resumeId)) {
         throw new HeadlessResumeError('busy', 'this conversation already has a running turn');
       }
-      nativeResume = { sessionId: identity.agentSessionId };
-      parentTaskId = identity.latestTaskId ?? headlessTasks.latestForResumeId(resumeId)?.taskId;
-      if (selection?.credentialSlug || selection?.model || selection?.reasoningEffort) {
-        throw new HeadlessResumeError('not_ready', 'a resumed Session reuses its persisted credential, model, and effort');
+      try {
+        const productSession = sessionRegistry.findByResumeId(ws.id, resumeId);
+        if (productSession?.state === 'running') {
+          throw new HeadlessResumeError('busy', 'interactive execution must pass takeover admission');
+        }
+        if (identity.agentSessionId) {
+          nativeResume = { sessionId: identity.agentSessionId };
+        }
+        parentTaskId = identity.latestTaskId ?? headlessTasks.latestForResumeId(resumeId)?.taskId;
+        const previous = identity.runtimeBinding ?? createNativeSessionRuntimeBinding({ adapter }).binding;
+        if (conversation && selection && Object.values(selection).some(value => value !== undefined)) {
+          sessionRuntime = await createSessionRuntimeBinding({
+            adapter, cwd: ws.dir, selection: mergeSessionRuntimeSelection(previous, selection),
+          });
+          await resumeRegistry.replaceRuntimeBinding({
+            resumeId, wsId: ws.id, agent: adapter.id, runtimeBinding: sessionRuntime.binding,
+          });
+        } else {
+          if (selection?.credentialSlug || selection?.model || selection?.reasoningEffort) {
+            throw new HeadlessResumeError('not_ready', 'a resumed Session reuses its persisted credential, model, and effort; edit it through Session settings or conversation ask');
+          }
+          sessionRuntime = await resolveSessionRuntimeBinding({ adapter, cwd: ws.dir, binding: previous });
+        }
+      } catch (error) {
+        activeResumeIds.delete(resumeId);
+        throw error;
       }
-      sessionRuntime = identity.runtimeBinding
-        ? await resolveSessionRuntimeBinding({ adapter, cwd: ws.dir, binding: identity.runtimeBinding })
-        : createNativeSessionRuntimeBinding({ adapter });
     } else {
-      const read = await readWorkspaceRuntimeSettings(ws.dir);
-      if (!read.ok && read.reason === 'invalid') {
-        throw new Error(`invalid Workspace runtime settings: ${read.error}`);
+      const read = isCommander ? null : await readWorkspaceRuntimeSettings(ws.dir);
+      if (read && !read.ok && read.reason === 'invalid') {
+        throw new ScheduleDispatchError('invalid_runtime_settings', `invalid Workspace runtime settings: ${read.error}`);
       }
       sessionRuntime = await createSessionRuntimeBinding({
         adapter,
         cwd: ws.dir,
         selection: resolveWorkspaceRuntimeSelection(
-          read.ok ? read.settings : null,
+          read?.ok ? read.settings : null,
           'headless',
           adapter.id,
           selection,
@@ -1825,7 +2287,6 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       });
     }
     let rec: HeadlessTaskRecord;
-    let productSessionResumeId: string | undefined;
     let occupancySessionId: string | undefined;
     try {
       // ResumeRegistry remains the sole product-id allocator, while the
@@ -1838,15 +2299,13 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         namePrefix: adapter.namePrefix ?? adapter.id[0] ?? 's',
         runtimeBinding: sessionRuntime.binding,
         ...(!resumeId && createdBy ? { metadata: sessionMetadata(createdBy) } : {}),
-        state: 'running',
         surface: 'headless',
         fallbackTitle: prompt,
       });
       const identity = productSession.identity;
-      productSessionResumeId = identity.resumeId;
       occupancySessionId = productSession.session.id;
-      if (catalog.get(ws.id)?.lifecycle !== 'active') {
-        throw new Error(`workspace stopped accepting work during dispatch: ${ws.id}`);
+      if (!isCommander && catalog.get(ws.id)?.lifecycle !== 'active') {
+        throw new ScheduleDispatchError('workspace_not_active', `workspace stopped accepting work during dispatch: ${ws.id}`);
       }
       let occupancyCauseSeq: number | undefined;
       if (productSession.created) {
@@ -1858,7 +2317,30 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         });
         occupancyCauseSeq = born?.seq;
       }
+      const reply = dispatchReply({ inquiry, trigger, conversation });
+      let desk: { connectorId: string; inboundConnectorId?: string } | undefined;
+      if (reply.kind === 'issue-comment' || reply.kind === 'issue-run') {
+        const issueWorkspace = registry.get(reply.workspaceId);
+        if (issueWorkspace) {
+          const issues = await readWorkspaceIssues(issueWorkspace.dir);
+          const issue = issues.ok ? issues.issues.find(row => row.id === reply.issueId) : undefined;
+          if (issue?.connectorDesk && issue.status !== 'canceled') {
+            if (reply.kind === 'issue-comment') {
+              const comments = await readIssueComments(issueWorkspace.dir, reply.issueId);
+              const comment = comments.ok ? comments.comments.find(row => row.id === reply.commentId) : undefined;
+              if (comment) desk = { connectorId: issue.connectorDesk, ...(comment.via ? { inboundConnectorId: comment.via } : {}) };
+            } else if (trigger?.metadata?.connectorId === issue.connectorDesk) {
+              desk = { connectorId: issue.connectorDesk };
+            }
+          }
+        }
+      }
+      const communication = buildDispatchCommunication({
+        target: { workspaceId: ws.id, resumeId: identity.resumeId, agent: adapter.id },
+        inquiry, trigger, conversation, desk,
+      });
       rec = await headlessTasks.create({
+        communication,
         wsId: ws.id,
         agent: adapter.id,
         ...(sessionRuntime.binding.model ? { model: sessionRuntime.binding.model } : {}),
@@ -1877,13 +2359,6 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         agent: adapter.id,
         latestTaskId: rec.taskId,
       });
-      await sessionCoordinator.transition({
-        wsId: ws.id,
-        resumeId: identity.resumeId,
-        state: 'running',
-        surface: 'headless',
-        sourceRunId: rec.taskId,
-      });
       if (conversation) {
         await agentConversationLog.recordDispatch({
           taskId: rec.taskId,
@@ -1893,6 +2368,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           agent: adapter.id,
           startedAt: rec.startedAt,
           conversation,
+          communication: rec.communication,
         });
       }
       await agentRuntimeLog.record('runtime.started', {
@@ -1905,18 +2381,6 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         cause: runtimeCauseFromDispatch(conversation, trigger),
       }, occupancyCauseSeq !== undefined ? { causedBy: occupancyCauseSeq } : undefined);
     } catch (err) {
-      if (productSessionResumeId) {
-        await sessionCoordinator.transition({
-          wsId: ws.id,
-          resumeId: productSessionResumeId,
-          state: 'paused',
-          surface: 'headless',
-        }).catch((transitionErr) => launcherLogger.warn('product_session.dispatch_rollback_failed', {
-          wsId: ws.id,
-          resumeId: productSessionResumeId,
-          err: transitionErr,
-        }));
-      }
       if (resumeId) activeResumeIds.delete(resumeId);
       throw err;
     }
@@ -1936,8 +2400,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     const progressPublisher = createProgressPublisher({
       publish: async (progress) => {
         await headlessTasks.setProgress(rec.taskId, progress);
-        const subject = rec.inquiry?.subject;
-        if (subject?.kind === 'issue' && subject.commentId) {
+        const subject = rec.communication?.reply;
+        if (subject?.kind === 'issue-comment') {
           const issueWorkspace = registry.get(subject.workspaceId);
           if (issueWorkspace) {
             const updated = await updateIssueCommentProgress(
@@ -1957,30 +2421,82 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
             }
           }
         }
-        const desk = deskProgressScope(rec);
-        if (!desk) return;
-        const deskWorkspace = registry.get(desk.workspaceId);
-        if (!deskWorkspace) return;
-        await projectWorkspaceDeskTurnProgress({
-          wsDir: deskWorkspace.dir,
-          issueId: desk.issueId,
-          scopeId: desk.scopeId,
-          progress,
-          triggerMetadata: rec.trigger?.metadata,
-        }).catch((err) => launcherLogger.warn('telegram.desk_progress_failed', {
-          taskId: rec.taskId,
-          wsId: desk.workspaceId,
-          issueId: desk.issueId,
-          scopeId: desk.scopeId,
-          err,
-        }));
+        await dispatchDelivery.offer(rec, progress);
+
       },
     });
+    await dispatchDelivery.accepted(rec);
     // Fire-and-forget: run to natural exit, then fill the record. Process
     // failures and terminal in-band runtime errors fail the task; retryable
     // errors followed by a later assistant reply remain visible in Activity
     // without turning a recovered run into a false failure.
-    void runHeadlessTaskMethod(ws, adapter, prompt, timeoutMs, {
+    let settledForOrchestration:
+      | { status: 'done' | 'failed' | 'interrupted'; assistantPreview: string | null; error?: string }
+      | null = null;
+    const notifyCommanderScheduledOutcome = async (input: {
+      status: 'done' | 'failed' | 'interrupted';
+      assistantPreview: string | null;
+      error?: string;
+      durationMs?: number;
+    }): Promise<void> => {
+      if (trigger?.kind !== 'issue' || inquiry || ws.id === COMMANDER_WORKSPACE_ID) return;
+      try {
+        const ensured = await ensureCommanderIdentity({
+          requireHeadless: true,
+          createdBy: { kind: 'commander' },
+        });
+        if (!ensured) return;
+        const issueWorkspace = registry.get(trigger.workspaceId);
+        let issueTitle: string | undefined;
+        try {
+          const read = await readWorkspaceIssues(issueWorkspace?.dir ?? ws.dir);
+          if (read.ok) {
+            issueTitle = read.issues.find((item) => item.id === trigger.issueId)?.title;
+          }
+        } catch {
+          // Best-effort metadata lookup; never block wake delivery.
+        }
+        const fire: 'schedule' | 'manual' | 'retry' =
+          origin.entry === 'issue-retry' || trigger.retryOfTaskId
+            ? 'retry'
+            : origin.entry === 'issue-manual'
+              ? 'manual'
+              : 'schedule';
+        await sessionWakeDelivery.notifyTaskCompleted({
+          recipientResumeId: ensured.resumeId,
+          recipientWorkspaceId: COMMANDER_WORKSPACE_ID,
+          taskId: rec.taskId,
+          childResumeId: rec.resumeId,
+          childWorkspaceId: ws.id,
+          childAgent: adapter.id,
+          taskStatus: input.status,
+          assistantPreview: input.assistantPreview,
+          ...(input.error ? { error: input.error } : {}),
+          ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+          reportSource: {
+            kind: 'scheduled-issue',
+            workspaceId: trigger.workspaceId,
+            ...(issueWorkspace?.tag
+              ? { workspaceTag: issueWorkspace.tag }
+              : ws.tag
+                ? { workspaceTag: ws.tag }
+                : {}),
+            issueId: trigger.issueId,
+            ...(issueTitle ? { issueTitle } : {}),
+            fire,
+          },
+        });
+      } catch (notifyErr) {
+        launcherLogger.warn('commander.scheduled_report_notify_failed', {
+          taskId: rec.taskId,
+          wsId: trigger.workspaceId,
+          issueId: trigger.issueId,
+          err: notifyErr,
+        });
+      }
+    };
+    const completion = runHeadlessTaskMethod(ws, adapter, prompt, timeoutMs, {
+      origin,
       taskId: rec.taskId,
       resumeId: rec.resumeId,
       ...(nativeResume ? { resume: nativeResume } : {}),
@@ -2006,6 +2522,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         progressPublisher.offer(projectTurnProgress(r.structured));
         await Promise.all([turnJournal.flush(), progressPublisher.flush()]);
         const status = headlessTaskStatus(r);
+        const failure = headlessFailureSummary({ ...r, status });
         await headlessTasks.complete(rec.taskId, {
           status,
           finishedAt: Date.now(),
@@ -2015,7 +2532,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           exitCode: r.exitCode,
           signal: r.signal,
           killed: r.killed,
-          ...(r.error ? { error: r.error } : {}),
+          interruptionReason: r.interruptionReason,
+          ...(failure ? { error: failure } : {}),
           output: {
             hasAssistantReply: r.structured.assistantText !== null,
             ...(r.structured.assistantText
@@ -2026,6 +2544,32 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
             toolFailures: r.structured.metrics.toolFailures,
           },
         });
+        settledForOrchestration = {
+          status,
+          assistantPreview: r.structured.assistantText?.slice(0, 2000) ?? null,
+          ...(failure ? { error: failure } : {}),
+        };
+        if (conversation?.source.kind === 'session') {
+          await sessionWakeDelivery.notifyTaskCompleted({
+            recipientResumeId: conversation.source.resumeId,
+            recipientWorkspaceId: conversation.source.workspaceId,
+            taskId: rec.taskId,
+            childResumeId: rec.resumeId,
+            childWorkspaceId: ws.id,
+            childAgent: adapter.id,
+            taskStatus: status,
+            assistantPreview: r.structured.assistantText?.slice(0, 2000) ?? null,
+            ...(failure ? { error: failure } : {}),
+            ...(r.durationMs !== undefined ? { durationMs: r.durationMs } : {}),
+          }).catch((err) => launcherLogger.warn('session_wake.notify_failed', { taskId: rec.taskId, err }));
+        }
+        await notifyCommanderScheduledOutcome({
+          status,
+          assistantPreview: r.structured.assistantText?.slice(0, 2000) ?? null,
+          ...(failure ? { error: failure } : {}),
+          ...(r.durationMs !== undefined ? { durationMs: r.durationMs } : {}),
+        });
+        await dispatchDelivery.finish(rec, r.structured.assistantText);
         if (conversation) {
           await agentConversationLog.recordCompletion({
             taskId: rec.taskId,
@@ -2033,21 +2577,21 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
             finishedAt: rec.finishedAt ?? Date.now(),
             assistantText: r.structured.assistantText,
             durationMs: r.durationMs,
-            ...(status !== 'done' && r.stderrTail ? { error: r.stderrTail.slice(-1000) } : {}),
+            ...(failure ? { error: failure } : {}),
           });
         }
         if (r.processStarted === false) {
           await agentRuntimeLog.record('runtime.spawn_failed', {
             ...occupancySubject,
             ...(r.launchErrorCode ? { launchErrorCode: r.launchErrorCode } : {}),
-            ...(r.error ? { error: r.error } : {}),
+            ...(failure ? { error: failure } : {}),
           });
         } else {
           await agentRuntimeLog.record('runtime.stopped', {
             ...occupancySubject,
             status,
             exitCode: r.exitCode,
-            ...(r.error ? { error: r.error } : {}),
+            ...(failure ? { error: failure } : {}),
             ...headlessCompletionAssets(r.structured),
           });
         }
@@ -2055,7 +2599,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           task: rec,
           status,
           assistantText: r.structured.assistantText,
-          ...(status !== 'done' && r.stderrTail ? { error: r.stderrTail.slice(-1000) } : {}),
+          ...(failure ? { error: failure } : {}),
         });
         await stampTelegramDeskFire(rec, r.structured.assistantText);
         // Scheduled one-shot issues are the only board items whose lifecycle can
@@ -2106,17 +2650,48 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         );
       })
       .catch(async (err) => {
+        if (rec.status !== 'running') {
+          launcherLogger.warn('dispatch.post_execution_failed', { taskId: rec.taskId, err });
+          return;
+        }
         await Promise.all([turnJournal.flush(), progressPublisher.flush()]);
-        const message = err instanceof Error ? err.message : String(err);
+        if (executionManager.current(rec.resumeId)?.phase === 'stopping') return;
+        const interrupted = executionManager.list(rec.resumeId).find(run => run.taskId === rec.taskId)?.interruption;
+        const status = interrupted ? 'interrupted' as const : 'failed' as const;
+        const message = interrupted?.reason ?? (err instanceof Error ? err.message : String(err));
         await headlessTasks.complete(rec.taskId, {
-          status: 'failed',
+          status,
+          ...(interrupted ? { interruptionReason: interrupted.reason } : {}),
           finishedAt: Date.now(),
+          error: message,
+        });
+        settledForOrchestration = {
+          status,
+          assistantPreview: null,
+          error: message,
+        };
+        if (conversation?.source.kind === 'session') {
+          await sessionWakeDelivery.notifyTaskCompleted({
+            recipientResumeId: conversation.source.resumeId,
+            recipientWorkspaceId: conversation.source.workspaceId,
+            taskId: rec.taskId,
+            childResumeId: rec.resumeId,
+            childWorkspaceId: ws.id,
+            childAgent: adapter.id,
+            taskStatus: status,
+            assistantPreview: null,
+            error: message,
+          }).catch((notifyErr) => launcherLogger.warn('session_wake.notify_failed', { taskId: rec.taskId, err: notifyErr }));
+        }
+        await notifyCommanderScheduledOutcome({
+          status,
+          assistantPreview: null,
           error: message,
         });
         if (conversation) {
           await agentConversationLog.recordCompletion({
             taskId: rec.taskId,
-            status: 'failed',
+            status,
             finishedAt: rec.finishedAt ?? Date.now(),
             assistantText: null,
             error: message,
@@ -2129,12 +2704,12 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           ...(occupancySessionId ? { sessionRecordId: occupancySessionId } : {}),
           taskId: rec.taskId,
           surface: 'headless',
-          status: 'failed',
+          status,
           error: message,
         });
         await completeIssueCommentInquiry({
           task: rec,
-          status: 'failed',
+          status,
           error: message,
         });
         await observeHeadlessIssueChanges(rec, ws).catch((observeErr) =>
@@ -2146,20 +2721,116 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         );
       })
       .finally(async () => {
-        await sessionCoordinator.transition({
-          wsId: ws.id,
-          resumeId: rec.resumeId,
-          state: 'paused',
-          surface: 'headless',
-        }).catch((err) => launcherLogger.warn('product_session.headless_pause_failed', {
-          wsId: ws.id,
-          resumeId: rec.resumeId,
-          taskId: rec.taskId,
-          err,
-        }));
+        await dispatchDelivery.finish(rec).catch(err => launcherLogger.warn('dispatch.delivery_finish_failed', { taskId: rec.taskId, err }));
         activeResumeIds.delete(rec.resumeId);
+        // A `@new-then-resume` birth run that never captured a native session
+        // id (spawn error, busy guard) must not strand the Issue on
+        // `@resume-<id>` forever: roll the assignee back so the next scheduled
+        // tick claims a fresh Session instead of failing `not_ready`.
+        if (!resumeId && createdBy?.kind === 'issue' && createdBy.policy === 'new-then-resume'
+          && !resumeRegistry.get(rec.resumeId)?.agentSessionId) {
+          try {
+            const issueWorkspace = registry.get(createdBy.workspaceId);
+            if (issueWorkspace) {
+              const live = await readWorkspaceIssues(issueWorkspace.dir);
+              const issue = live.ok ? live.issues.find((row) => row.id === createdBy.issueId) : undefined;
+              if (issue && issue.assignee === sessionSignature(rec.resumeId)) {
+                await updateIssueFields(issueWorkspace.dir, createdBy.issueId, {
+                  assignee: '@new-then-resume',
+                  agent: adapter.id,
+                  ...(sessionRuntime.binding.credential.source === 'vault'
+                    ? { credential: sessionRuntime.binding.credential.credentialSlug }
+                    : {}),
+                  ...(sessionRuntime.binding.model ? { model: sessionRuntime.binding.model } : {}),
+                  ...(sessionRuntime.binding.reasoningEffort ? { effort: sessionRuntime.binding.reasoningEffort } : {}),
+                });
+                launcherLogger.info('issue.new_then_resume_rolled_back', {
+                  wsId: createdBy.workspaceId, issueId: createdBy.issueId,
+                  taskId: rec.taskId, resumeId: rec.resumeId,
+                });
+              }
+            }
+          } catch (err) {
+            launcherLogger.warn('issue.new_then_resume_rollback_failed', {
+              wsId: createdBy.workspaceId, issueId: createdBy.issueId,
+              taskId: rec.taskId, err,
+            });
+          }
+        }
+        releaseTakeover();
+        void sessionWakeDelivery.onSessionSettled(rec.resumeId).catch((err) =>
+          launcherLogger.warn('session_wake.headless_settlement_failed', { resumeId: rec.resumeId, err }),
+        );
+        const settled = settledForOrchestration;
+        void (async () => {
+          if (settled) {
+            await orchestration.onWorkerHeadlessSettled({
+              headlessTaskId: rec.taskId,
+              workerResumeId: rec.resumeId,
+              status: settled.status,
+              assistantPreview: settled.assistantPreview,
+              ...(settled.error ? { error: settled.error } : {}),
+            });
+          }
+          await orchestration.onSessionSettled(rec.resumeId);
+        })().catch((err) =>
+          launcherLogger.warn('orchestration.headless_settlement_failed', {
+            taskId: rec.taskId,
+            resumeId: rec.resumeId,
+            err,
+          }),
+        );
       });
+    headlessDispatchCompletions.add(completion);
+    void completion.then(
+      () => headlessDispatchCompletions.delete(completion),
+      (error) => { headlessDispatchCompletions.delete(completion); headlessDispatchCompletionErrors.push(error); },
+    );
     return { taskId: rec.taskId, resumeId: rec.resumeId };
+  };
+
+  const dispatchHeadlessTaskAdmission: WorkspaceService['executions']['dispatch'] = async (...args) => {
+    if (shuttingDown) throw new ScheduleDispatchError('service_shutting_down', 'Workspace service is shutting down');
+    const [ws, , , origin, , trigger, resumeId, inquiry] = args;
+    let release = () => {};
+    if (resumeId) {
+      executionManager.admission.assertAllowed(resumeId);
+      await sessionRegistry.ensureLoaded(ws.id);
+      const record = sessionRegistry.findByResumeId(ws.id, resumeId);
+      if (record) {
+        const identity = resumeRegistry.get(resumeId);
+        if (!identity || identity.wsId !== ws.id || identity.agent !== args[1].id || identity.lifecycle === 'retired' || sessionPresence(identity) === 'deleted') {
+          throw new HeadlessResumeError('not_ready', 'Session is not eligible for background takeover');
+        }
+        if (!args[1].capabilities.headless || !args[1].composeHeadlessCommand) {
+          throw new ScheduleDispatchError('adapter_no_headless', 'Runtime does not support background execution');
+        }
+        // Without a captured native session id there is no interactive child to
+        // take over: the impl spawns fresh for this resumeId and captures the id.
+        if (identity.agentSessionId) {
+          const source = trigger?.kind === 'issue' ? trigger : inquiry?.subject.kind === 'issue' ? inquiry.subject : undefined;
+          try { release = await executionManager.takeovers.acquire({ workspaceId: ws.id, recordId: record.id, resumeId },
+            validateExecutionOrigin({ ...origin, ...(source ? { workspaceId: source.workspaceId, issueId: source.issueId } : {}) }),
+            executionManager.takeovers.idleSeconds); }
+          catch (error) {
+            if (error instanceof SessionTakeoverDeclinedError) throw new HeadlessResumeError('takeover_declined', error.message);
+            throw error;
+          }
+        }
+      }
+    }
+    try { if (resumeId) executionManager.admission.assertAllowed(resumeId); return await dispatchHeadlessTaskImpl(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10], release); }
+    catch (error) { release(); throw error; }
+  };
+
+  const dispatchHeadlessTaskMethod: WorkspaceService['executions']['dispatch'] = (...args) => {
+    const admission = dispatchHeadlessTaskAdmission(...args);
+    headlessDispatchAdmissions.add(admission);
+    void admission.then(
+      () => headlessDispatchAdmissions.delete(admission),
+      () => headlessDispatchAdmissions.delete(admission),
+    );
+    return admission;
   };
 
   // ── Workspace self-scheduling. Scan each workspace's own `.alice/issues/*.md`
@@ -2173,7 +2844,14 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     launcherLogger.child({ scope: 'schedule-markers' }),
   );
   const scheduleScanner = new ScheduleScanner({
+    canRetryIssueRun: (workspaceId, issueId, runId) => {
+      const latest = headlessTasks.list({ issue: { workspaceId, issueId } })[0];
+      return latest?.taskId === runId && (latest.status === 'failed' || latest.status === 'interrupted');
+    },
+    isIssueRunning: (workspaceId, issueId) => headlessTasks.list({ issue: { workspaceId, issueId } }).some((run) => run.status === 'running'),
+    isSessionBlocked: (resumeId, nowMs) => executionManager.admission.blocks(resumeId, nowMs).length > 0,
     registry,
+    listActiveWorkspaces: () => activeSlots.listActiveWorkspaces(),
     resolveResumeWorkspace: (resumeId) => {
       const identity = resumeRegistry.get(resumeId);
       return identity && identity.lifecycle !== 'retired' && sessionPresence(identity) !== 'deleted'
@@ -2183,14 +2861,14 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     resolveAdapter: async (ws, agentId, resumeId) => {
       if (resumeId) {
         const identity = resumeRegistry.get(resumeId);
-        if (!identity) throw new Error(`unknown resume conversation: ${resumeId}`);
-        if (identity.lifecycle === 'retired') throw new Error(`retired resume conversation: ${resumeId}`);
-        if (sessionPresence(identity) === 'deleted') throw new Error(`deleted resume conversation: ${resumeId}`);
-        if (identity.wsId !== ws.id) throw new Error(`resume conversation workspace resolution drifted`);
+        if (!identity) throw new HeadlessResumeError('not_found', `unknown resume conversation: ${resumeId}`);
+        if (identity.lifecycle === 'retired') throw new HeadlessResumeError('retired', `retired resume conversation: ${resumeId}`);
+        if (sessionPresence(identity) === 'deleted') throw new HeadlessResumeError('deleted', `deleted resume conversation: ${resumeId}`);
+        if (identity.wsId !== ws.id) throw new HeadlessResumeError('wrong_workspace', 'resume conversation workspace resolution drifted');
         return resolveAdapter(ws, identity.agent);
       }
       if (agentId) return resolveAdapter(ws, agentId);
-      return resolveAdapter(ws, await resolveIssueDefaultAgentId(ws));
+      return resolveAdapter(ws, await resolveHeadlessDefaultAgentId(ws));
     },
     dispatch: dispatchHeadlessTaskMethod,
     claimFreshSession: async ({ issueWorkspace, issueId, taskId, resumeId, agent }) => {
@@ -2243,14 +2921,28 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       });
     },
     observeIssues: (workspace, issues) => observeIssueRecords(workspace, issues),
+    reconcileSessionRuntimeBindings: async () => {
+      try {
+        const changed = await resumeRegistry.reconcileRuntimeBindings()
+        if (changed > 0) {
+          launcherLogger.info('resume_registry.runtime_bindings_reconciled', { changed })
+        }
+      } catch (err) {
+        launcherLogger.warn('resume_registry.runtime_binding_reconcile_failed', { err })
+      }
+      await orchestration.tick(Date.now()).catch((err) =>
+        launcherLogger.warn('orchestration.watchdog_tick_failed', { err }),
+      )
+    },
     markers: scheduleMarkers,
     logger: launcherLogger.child({ scope: 'schedule' }),
     ...(opts.scheduleScannerIntervalMs !== undefined
       ? { intervalMs: opts.scheduleScannerIntervalMs }
       : {}),
   });
+  refreshScheduleScanner = () => scheduleScanner.refresh();
   // Read-only aggregation for the Schedules dashboard (GET /api/schedule).
-  // Walks each workspace's live declaration + the scanner's marker; the route
+  // Walks each active workspace's live declaration + the scanner's marker; the route
   // layer stays a thin adapter and the marker store stays private.
   const scheduleSnapshot = async (): Promise<ScheduleSnapshot> => {
     // Warm path: the scanner rebuilds this every tick (it already reads every
@@ -2260,8 +2952,9 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     // Cold path: only before the scanner's first tick (delayed to stay
     // test-safe). One live read-only build — no firing.
     const nowMs = Date.now();
+    const activeWorkspaces = await activeSlots.listActiveWorkspaces();
     const workspaces = await Promise.all(
-      registry.list().map(async (ws): Promise<ScheduleSnapshotWorkspace> => {
+      activeWorkspaces.map(async (ws): Promise<ScheduleSnapshotWorkspace> => {
         const res = await readWorkspaceIssues(ws.dir);
         if (!res.ok) {
           return {
@@ -2301,8 +2994,10 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
   // board's unscheduled work items — and the board is a low-frequency poll.
   const issuesSnapshot = async (): Promise<IssuesSnapshot> => {
     const nowMs = Date.now();
+    const availability = detectAgents();
+    const activeWorkspaces = await activeSlots.listActiveWorkspaces();
     const workspaces = await Promise.all(
-      registry.list().map(async (ws): Promise<IssuesSnapshotWorkspace> => {
+      activeWorkspaces.map(async (ws): Promise<IssuesSnapshotWorkspace> => {
         const res = await readWorkspaceIssues(ws.dir);
         if (!res.ok) {
           // 'absent' (no issues dir) is an empty board for that workspace, not an
@@ -2313,7 +3008,20 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           }
           return { wsId: ws.id, tag: ws.tag, status: 'invalid', error: res.error, issues: [] };
         }
+        const ownerWorkspaceIds = new Set(
+          res.issues
+            .map((issue) => issueAssigneeResumeId(issue.assignee))
+            .map((resumeId) => resumeId ? resumeRegistry.get(resumeId)?.wsId : undefined)
+            .filter((wsId): wsId is string => Boolean(wsId)),
+        );
+        await Promise.all([...ownerWorkspaceIds].map((wsId) => sessionRegistry.ensureLoaded(wsId)));
         await observeIssueRecords(ws, res.issues);
+        const needsDefaultAgent = res.issues.some((issue) =>
+          Boolean(issue.when) && !issueAssigneeResumeId(issue.assignee) && !issue.agent,
+        );
+        const defaultIssueAgent = needsDefaultAgent
+          ? await resolveHeadlessDefaultAgentId(ws)
+          : undefined;
         const issues: IssuesSnapshotIssue[] = res.issues.filter((issue) => !isConnectorDeskIssue(issue)).map((issue) => {
           // Unscheduled ⇒ pure board work item, no firing markers.
           if (!issue.when) return snapshotBoardIssue(issue, null);
@@ -2328,6 +3036,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
             scheduleMarkers.getHeld(ws.id, issue.id) ?? null,
           );
           const latestRun = headlessTasks.list({ issue: { workspaceId: ws.id, issueId: issue.id } })[0];
+          const assigneeSession = resolveIssueAssigneeSession(issue.assignee);
           return snapshotBoardIssue(
             issue,
             {
@@ -2337,7 +3046,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
                 status: issue.status,
                 nowMs,
                 nextDueAtMs: fired.nextDueAtMs,
-                ownerState: automationOwnerState(issue.assignee, resumeRegistry),
+                ownerState: issueAutomationOwnerState(issue.assignee, assigneeSession),
+                runtime: issueRuntimeAvailability(issue, defaultIssueAgent, availability),
                 ...(latestRun ? { latestRun: automationLatestRun(latestRun) } : {}),
               }),
             },
@@ -2366,6 +3076,16 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     await observeIssueRecords(ws, res.issues);
     const issue = res.issues.find((i) => i.id === id);
     if (!issue) return null;
+    const ownerResumeId = issueAssigneeResumeId(issue.assignee);
+    const ownerIdentity = ownerResumeId ? resumeRegistry.get(ownerResumeId) : undefined;
+    if (ownerIdentity) await sessionRegistry.ensureLoaded(ownerIdentity.wsId);
+    const assigneeSession = resolveIssueAssigneeSession(issue.assignee);
+    const defaultIssueAgent = issue.when && !issueAssigneeResumeId(issue.assignee) && !issue.agent
+      ? await resolveHeadlessDefaultAgentId(ws)
+      : undefined;
+    const runtimeAvailability = issue.when
+      ? issueRuntimeAvailability(issue, defaultIssueAgent, detectAgents())
+      : undefined;
     const commentsResult = await readIssueComments(ws.dir, issue.id);
     const comments = commentsResult.ok ? commentsResult.comments : [];
     if (!commentsResult.ok) {
@@ -2395,7 +3115,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         status: issue.status,
         nowMs: Date.now(),
         nextDueAtMs: scheduledSnapshot.nextDueAtMs,
-        ownerState: automationOwnerState(issue.assignee, resumeRegistry),
+        ownerState: issueAutomationOwnerState(issue.assignee, assigneeSession),
+        runtime: runtimeAvailability,
         ...(runs[0] ? {
           latestRun: {
             taskId: runs[0].taskId,
@@ -2428,7 +3149,15 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       artifact: { kind: 'issue', workspaceId: ws.id, issueId: issue.id },
     }));
     const activity = issueActivityRecords(provenance, comments);
-    return { issue: detailIssue(issue, markers), comments, runs, inboxReports, provenance, activity };
+    return {
+      issue: detailIssue(issue, markers),
+      ...(assigneeSession ? { assigneeSession } : {}),
+      comments,
+      runs,
+      inboxReports,
+      provenance,
+      activity,
+    };
   };
 
   const retryingIssueKeys = new Set<string>();
@@ -2436,15 +3165,26 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     wsId: string,
     id: string,
     kind: 'retry' | 'manual',
-  ): Promise<IssueDetail> => {
+    retryRunId?: string,
+  ): Promise<{ taskId: string }> => {
     const key = `${wsId}:${id}`;
     const ws = registry.get(wsId);
     if (!ws) throw new IssueRetryError('not_found', 'Workspace not found.');
     const issueResult = await readWorkspaceIssues(ws.dir);
-    const issue = issueResult.ok
-      ? issueResult.issues.find((candidate) => candidate.id === id)
-      : undefined;
-    if (!issue) throw new IssueRetryError('not_found', 'Issue not found.');
+    if (!issueResult.ok) {
+      if (issueResult.reason === 'invalid') {
+        throw new IssueRetryError('invalid', `Issue declaration is invalid: ${issueResult.error}`);
+      }
+      throw new IssueRetryError('not_found', 'Issue not found.');
+    }
+    const issue = issueResult.issues.find((candidate) => candidate.id === id);
+    if (!issue) {
+      const invalid = issueResult.invalid.find((candidate) => candidate.id === id);
+      if (invalid) {
+        throw new IssueRetryError('invalid', `Issue "${id}" is invalid: ${invalid.error}`);
+      }
+      throw new IssueRetryError('not_found', 'Issue not found.');
+    }
     if (!issue.when) {
       throw new IssueRetryError('not_scheduled', 'Only scheduled Issues can be run now.');
     }
@@ -2454,8 +3194,12 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         `This Issue is ${issue.status}; reopen it before running.`,
       );
     }
-    const latest = headlessTasks.list({ issue: { workspaceId: wsId, issueId: id } })[0];
-    if (latest?.status === 'running' || retryingIssueKeys.has(key)) {
+    const runs = headlessTasks.list({ issue: { workspaceId: wsId, issueId: id } });
+    const latest = runs[0];
+    if (retryRunId && latest?.taskId !== retryRunId) {
+      throw new IssueRetryError('not_retryable', 'Retry must target this Issue’s latest failed or interrupted run.');
+    }
+    if (runs.some((run) => run.status === 'running') || retryingIssueKeys.has(key)) {
       throw new IssueRetryError('already_running', 'This Issue already has a run in progress.');
     }
     if (kind === 'retry' && (!latest || (latest.status !== 'failed' && latest.status !== 'interrupted'))) {
@@ -2467,13 +3211,14 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
 
     retryingIssueKeys.add(key);
     try {
-      const { taskId } = await scheduleScanner.runIssueNow(wsId, id);
+      const { taskId } = await scheduleScanner.runIssueNow(wsId, id, kind === 'retry' ? latest?.taskId : undefined);
       launcherLogger.info(kind === 'retry' ? 'issue.retry_dispatched' : 'issue.manual_run_dispatched', {
         wsId,
         issueId: id,
         previousTaskId: latest?.taskId,
         taskId,
       });
+      return { taskId };
     } catch (err) {
       if (err instanceof ScheduledIssueRunNowError) {
         throw new IssueRetryError(err.code, err.message);
@@ -2483,14 +3228,17 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       retryingIssueKeys.delete(key);
     }
 
+  };
+  const startIssueRun = (wsId: string, id: string, retryRunId?: string) =>
+    dispatchScheduledIssueNow(wsId, id, retryRunId ? 'retry' : 'manual', retryRunId);
+  const issueRunDetail = async (wsId: string, id: string, kind: 'retry' | 'manual'): Promise<IssueDetail> => {
+    await dispatchScheduledIssueNow(wsId, id, kind);
     const detail = await issueDetail(wsId, id);
     if (!detail) throw new IssueRetryError('not_found', 'Issue not found.');
     return detail;
   };
-  const retryIssue = async (wsId: string, id: string): Promise<IssueDetail> =>
-    dispatchScheduledIssueNow(wsId, id, 'retry');
-  const runIssueNow = async (wsId: string, id: string): Promise<IssueDetail> =>
-    dispatchScheduledIssueNow(wsId, id, 'manual');
+  const retryIssue = (wsId: string, id: string) => issueRunDetail(wsId, id, 'retry');
+  const runIssueNow = (wsId: string, id: string) => issueRunDetail(wsId, id, 'manual');
 
   const setSessionPresence = async (input: {
     wsId: string
@@ -2573,6 +3321,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
   const sessionDirectory = async (
     wsId: string,
     limit = 50,
+    resumeId?: string,
   ): Promise<WorkspaceSessionDirectory | null> => {
     const ws = registry.get(wsId);
     if (!ws) return null;
@@ -2599,14 +3348,34 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
           }),
         })
       : new Set<string>();
+    // Activation reads target one identity, including assignments whose Issue
+    // lives in another Workspace. Ordinary roster polling remains local.
+    if (resumeId && !issueAttachments.has(resumeId)) {
+      for (const other of registry.list()) {
+        if (other.id === wsId) continue;
+        const read = await readWorkspaceIssues(other.dir);
+        if (read.ok && read.issues.some((issue) => issueAssigneeResumeId(issue.assignee) === resumeId)) {
+          issueAttachments.add(resumeId);
+          break;
+        }
+      }
+    }
+    const issueTitles = issueRead.ok
+      ? new Map(issueRead.issues.map((issue) => [issue.id, issue.title] as const))
+      : new Map<string, string>();
     return buildWorkspaceSessionDirectory({
       workspace: { id: ws.id, tag: ws.tag },
-      identities: resumeRegistry.list({ wsId, limit }),
+      identities: resumeId
+        ? [resumeRegistry.get(resumeId)].filter((entry): entry is ResumeIdentityRecord => entry?.wsId === wsId)
+        : resumeRegistry.list({ wsId, limit }),
       interactiveFor: (resumeId) => sessionRegistry.findByResumeId(wsId, resumeId),
       latestExecutionFor: (resumeId) => headlessTasks.latestForResumeId(resumeId),
       isActive: (resumeId) => activeResumeIds.has(resumeId),
       rosterVisibilityFor: (resumeId) => rosterExclusions.has(resumeId) ? 'hidden' : undefined,
       issueAttachedFor: (resumeId) => issueAttachments.has(resumeId) ? true : undefined,
+      issueTitleFor: (workspaceId, issueId) => workspaceId === wsId
+        ? issueTitles.get(issueId)
+        : undefined,
     });
   };
 
@@ -2619,8 +3388,9 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     const token = name.trim().toLowerCase();
     if (!token) return [];
     const out: WikilinkIssueRef[] = [];
+    const activeWorkspaces = await activeSlots.listActiveWorkspaces();
     await Promise.all(
-      registry.list().map(async (ws) => {
+      activeWorkspaces.map(async (ws) => {
         const res = await readWorkspaceIssues(ws.dir);
         if (!res.ok) return;
         for (const issue of res.issues) {
@@ -2651,8 +3421,9 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       // pass it down — the quick-chat seed must key off the ORIGINAL intent.
       const isFresh = ctx.resume === undefined;
       let resume = ctx.resume;
-      if (isFresh && adapter.capabilities.assignsSessionId) {
-        const sessionId = randomUUID();
+      const assignedSessionId = isFresh ? mintAssignedSessionId(adapter) : null;
+      if (assignedSessionId) {
+        const sessionId = assignedSessionId;
         resume = { sessionId };
         void sessionRegistry
           .update(wsId, ctx.recordId, { resumeHint: { kind: 'agent-session-id', value: sessionId } })
@@ -2737,53 +3508,159 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     },
     launcherLogger.child({ scope: 'pool' }),
     transcriptWatcher,
+    (session) => {
+      const productSession = sessionRegistry.get(session.wsId, session.recordId);
+      if (!productSession?.resumeId) return;
+      void sessionWakeDelivery.onSessionSettled(productSession.resumeId).catch((err) =>
+        launcherLogger.warn('session_wake.pty_settlement_failed', { resumeId: productSession.resumeId, err }),
+      );
+      void orchestration.onSessionSettled(productSession.resumeId).catch((err) =>
+        launcherLogger.warn('orchestration.pty_settlement_failed', { resumeId: productSession.resumeId, err }),
+      );
+    },
   );
 
-  const webPi = new WebPiSessionHost(
-    launcherLogger.child({ scope: 'webpi-host' }),
+  const web = new WebSessionHost(
+    launcherLogger.child({ scope: 'web-session-host' }),
     {
-      onExit: (recordId, reason) => {
-        // Intentional handoffs are followed by an explicit caller-owned state
-        // update (paused, terminal-running, or deleted). Letting this async
-        // callback also write `paused` would race a WebPi -> TUI switch.
-        if (reason.intentional) return;
+      onNativeSessionId: (recordId, nativeSessionId) => {
+        // Runtimes that create sessions in-band (ACP, Codex, fresh omp/Claude)
+        // announce their id after spawn; bind it exactly like PTY discovery so
+        // the TUI can resume the same conversation later.
         const record = sessionRegistry.findById(recordId);
         if (!record) return;
-        void sessionRegistry.update(record.wsId, record.id, {
-          state: 'paused',
-          lastActiveAt: new Date().toISOString(),
-        }).catch((err) => launcherLogger.warn('webpi.pause_update_failed', { recordId, err }));
-        void agentRuntimeLog.record('runtime.stopped', {
-          workspaceId: record.wsId,
-          resumeId: record.resumeId,
-          agent: record.agent,
-          sessionRecordId: record.id,
-          surface: 'webpi',
-          status: 'paused',
-        });
+        void resumeRegistry.bindAgentSessionId(record.resumeId, nativeSessionId).catch((err) =>
+          launcherLogger.warn('web_session.native_id_bind_failed', { recordId, resumeId: record.resumeId, err }),
+        );
+        if (record.resumeHint?.value !== nativeSessionId) {
+          void sessionRegistry.update(record.wsId, record.id, {
+            resumeHint: { kind: 'agent-session-id', value: nativeSessionId },
+          }).catch((err) => launcherLogger.warn('web_session.resume_hint_update_failed', { recordId, err }));
+        }
       },
     },
   );
 
-  const startWebPiSession = async (
+  const sessionWakeDelivery = new SessionWakeDelivery({
+    mailbox: sessionMailbox,
+    deliverToWeb: async (resumeId, pointerText) => {
+      const identity = resumeRegistry.get(resumeId);
+      if (!identity) return 'absent';
+      await sessionRegistry.ensureLoaded(identity.wsId);
+      const record = sessionRegistry.findByResumeId(identity.wsId, resumeId);
+      if (!record || !web.has(record.id)) return 'absent';
+      if (web.get(record.id)?.phase !== 'idle') return 'busy';
+      await web.prompt(record.id, pointerText);
+      return 'delivered';
+    },
+    deliverToPty: async (resumeId, pointerText) => {
+      const identity = resumeRegistry.get(resumeId);
+      if (!identity) return 'absent';
+      await sessionRegistry.ensureLoaded(identity.wsId);
+      const record = sessionRegistry.findByResumeId(identity.wsId, resumeId);
+      if (!record) return 'absent';
+      const pty = pool.get(record.id);
+      if (!pty) return 'absent';
+      if (!pty.isTuiSettledForDelivery()) return 'busy';
+      const sent = await pty.sendPointerPrompt(pointerText);
+      return sent.ok ? 'delivered' : 'busy';
+    },
+    deliverToHeadless: async (resumeId, pointerText) => {
+      if (activeResumeIds.has(resumeId)) return 'busy';
+      const identity = resumeRegistry.get(resumeId);
+      if (!identity || identity.lifecycle === 'retired' || sessionPresence(identity) === 'deleted') {
+        return 'unavailable';
+      }
+      const isCommander = identity.wsId === COMMANDER_WORKSPACE_ID;
+      const latestTask = headlessTasks.latestForResumeId(resumeId);
+      if (!isCommander && (!identity.agentSessionId || !latestTask)) return 'unavailable';
+      await sessionRegistry.ensureLoaded(identity.wsId);
+      const record = sessionRegistry.findByResumeId(identity.wsId, resumeId);
+      if (record && (pool.get(record.id) || web.has(record.id))) return 'unavailable';
+      const meta = resolveRuntimeWorkspace(identity.wsId);
+      const adapter = adapters.get(identity.agent);
+      if (!meta || !adapter || !adapter.capabilities.headless || !adapter.composeHeadlessCommand) {
+        return 'unavailable';
+      }
+      await dispatchHeadlessTaskMethod(
+        meta,
+        adapter,
+        pointerText,
+        { kind: 'system', entry: 'session-wake-mailbox', workspaceId: identity.wsId },
+        undefined,
+        latestTask?.trigger,
+        resumeId,
+        latestTask?.inquiry,
+      );
+      return 'delivered';
+    },
+    warn: (event, detail) => launcherLogger.warn(event, detail),
+  });
+
+  const executeWebSession = async (
     meta: WorkspaceMeta,
     record: SessionRecord,
+    origin: ExecutionOrigin,
     opts: {
       appendSystemPrompt?: string;
       skills?: readonly string[];
       approveProject?: boolean;
+      runtimeSelection?: SessionRuntimeSelection;
     } = {},
-  ): Promise<WebPiSnapshot> => {
-    const operationLease = workspaceOperationGuard.acquire(meta.id, 'webpi-start');
-    if (!operationLease) throw new Error(`workspace is busy with ${workspaceOperationGuard.current(meta.id)}`);
+  ): Promise<WebSessionSnapshot> => {
+    origin = validateExecutionOrigin(origin);
+    executionManager.admission.assertAllowed(record.resumeId);
+    if (!claimResume(record.resumeId)) throw new HeadlessResumeError('busy', 'this conversation already has a running turn');
+    const operationLease = workspaceOperationGuard.acquireShared(meta.id, 'web-session-start');
+    if (!operationLease) {
+      activeResumeIds.delete(record.resumeId);
+      throw new Error(`workspace is busy with ${workspaceOperationGuard.current(meta.id)}`);
+    }
     try {
-    if (record.agent !== 'pi') throw new Error('WebPi is available only for Pi Sessions');
-    const adapter = adapters.get('pi');
-    if (!adapter?.composeWebCommand) throw new Error('installed Pi adapter has no WebPi surface');
-    const nativeSessionId = resumeRegistry.get(record.resumeId)?.agentSessionId
+    const adapter = adapters.get(record.agent);
+    if (!adapter) throw new Error(`unknown agent runtime: ${record.agent}`);
+    const webCapability = adapter.capabilities.web;
+    if (!webCapability || !adapter.composeWebCommand) {
+      throw new Error(`${adapter.displayName} has no Web conversation surface; open it in the terminal instead`);
+    }
+    if (opts.runtimeSelection) {
+      const identity = resumeRegistry.get(record.resumeId);
+      if (!identity || identity.lifecycle === 'retired') throw new Error('Session identity is unavailable');
+      // Resolve before stopping: invalid credentials must leave the current child intact.
+      const replacement = await createSessionRuntimeBinding({ adapter, cwd: meta.dir, selection: opts.runtimeSelection });
+      const phase = web.get(record.id)?.phase;
+      if (phase && !['idle', 'failed', 'stopped'].includes(phase)) {
+        throw new HeadlessResumeError('busy', 'Wait for the current response before changing AI configuration');
+      }
+      await executionManager.stop(record.resumeId, 'AI configuration changed');
+      await resumeRegistry.replaceRuntimeBinding({
+        resumeId: record.resumeId, wsId: record.wsId, agent: record.agent,
+        runtimeBinding: replacement.binding,
+      });
+    }
+    const recordedNativeId = resumeRegistry.get(record.resumeId)?.agentSessionId
       ?? record.resumeHint?.value;
-    if (!nativeSessionId) throw new Error('Pi Session has no resumable native session id');
-    const resume = { sessionId: nativeSessionId } as const;
+    const launchIdentity = resolveWebLaunchResume({
+      adapter,
+      nativeSessionId: recordedNativeId,
+    });
+    const nativeSessionId = launchIdentity.nativeSessionId;
+    if (!nativeSessionId && !webCapability.freshSession) {
+      throw new Error(`${adapter.displayName} Session has no resumable native session id`);
+    }
+    const resume = launchIdentity.resume;
+    if (launchIdentity.assigned && nativeSessionId) {
+      void sessionRegistry.update(record.wsId, record.id, {
+        resumeHint: { kind: 'agent-session-id', value: nativeSessionId },
+      }).catch((err) => launcherLogger.warn('assigned_session_id.persist_failed', {
+        wsId: record.wsId, recordId: record.id, err,
+      }));
+      void resumeRegistry.bindAgentSessionId(record.resumeId, nativeSessionId).catch((err) =>
+        launcherLogger.warn('assigned_session_id.resume_map_failed', {
+          wsId: record.wsId, recordId: record.id, resumeId: record.resumeId, err,
+        }),
+      );
+    }
     const identity = resumeRegistry.get(record.resumeId);
     const sessionRuntime = identity?.runtimeBinding
       ? await resolveSessionRuntimeBinding({
@@ -2815,45 +3692,291 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       ...(opts.approveProject ? { approveProject: true } : {}),
     });
     launcherLogger.event('path.trace', {
-      where: 'webpi.spawn',
+      where: 'web_session.spawn',
       wsId: meta.id,
       recordId: record.id,
       resumeId: record.resumeId,
-      nativeSessionId,
+      agent: record.agent,
+      wire: webCapability.wire,
+      nativeSessionId: nativeSessionId ?? null,
       spawnCwd: cwd,
       composedCommand: command,
     });
-    const snapshot = await webPi.start({
-      recordId: record.id,
-      wsId: record.wsId,
-      resumeId: record.resumeId,
-      command,
-      cwd,
-      env,
+    const existing = web.get(record.id);
+    if (existing) return existing;
+    await executionManager.stop(record.resumeId, 'switch to Web');
+    return await executionManager.start({
+      workspaceId: record.wsId, resumeId: record.resumeId, recordId: record.id,
+      agent: record.agent, surface: 'webpi', origin,
+      intent: opts.runtimeSelection ? 'reconfigure' : recordedNativeId ? 'resume' : 'fresh',
+      configuration: executionConfiguration(sessionRuntime.binding),
+    }, {
+      start: async report => {
+        let completed!: Promise<{ reason: string; failed?: boolean }>;
+        const snapshot = await web.start({
+          onActivity: phase => {
+            void report(phase).catch(() => launcherLogger.error('session_execution.activity_failed', { recordId: record.id }));
+            if (phase === 'idle') {
+              void sessionWakeDelivery.onSessionSettled(record.resumeId).catch((err) =>
+                launcherLogger.warn('session_wake.web_settlement_failed', { resumeId: record.resumeId, err }),
+              );
+              void orchestration.onSessionSettled(record.resumeId).catch((err) =>
+                launcherLogger.warn('orchestration.web_settlement_failed', { resumeId: record.resumeId, err }),
+              );
+            }
+          },
+          recordId: record.id,
+          wsId: record.wsId,
+          resumeId: record.resumeId,
+          agent: record.agent,
+          wire: webCapability.wire,
+          command,
+          cwd,
+          env,
+          ...(nativeSessionId ? { nativeSessionId } : {}),
+          ...(sessionRuntime.binding.model ? { model: sessionRuntime.binding.model } : {}),
+          ...(sessionRuntime.binding.reasoningEffort ? { reasoningEffort: sessionRuntime.binding.reasoningEffort } : {}),
+        }, completion => { completed = completion; });
+        await report(snapshot.phase);
+        return { value: snapshot, pid: snapshot.pid ?? undefined, completed };
+      },
+      stop: async reason => { await web.stop(record.id, reason); },
     });
-    await sessionRegistry.update(record.wsId, record.id, {
-      state: 'running',
-      surface: 'webpi',
-      lastActiveAt: new Date().toISOString(),
-    });
-    await agentRuntimeLog.record('runtime.started', {
-      workspaceId: record.wsId,
-      resumeId: record.resumeId,
-      agent: record.agent,
-      sessionRecordId: record.id,
-      surface: 'webpi',
-      cause: { kind: 'ui' },
-    });
-    return snapshot;
     } finally {
+      activeResumeIds.delete(record.resumeId);
       operationLease.release();
     }
   };
 
+  const executeTerminalSession = async (wsId: string, context: SessionFactoryContext, origin: ExecutionOrigin): Promise<PersistentSession> => {
+    origin = validateExecutionOrigin(origin);
+    const record = sessionRegistry.get(wsId, context.recordId);
+    if (!record) throw new Error('Session record is required before execution');
+    executionManager.admission.assertAllowed(record.resumeId);
+    if (executionManager.takeovers.isHandingOff(record.resumeId)) throw new HeadlessResumeError('busy', 'Session handoff is in progress');
+    await executionManager.stop(record.resumeId, 'switch to terminal');
+    let child: PersistentSession | undefined;
+    return executionManager.start({
+      workspaceId: wsId, resumeId: record.resumeId, recordId: record.id,
+      agent: record.agent, surface: 'terminal', origin,
+      intent: context.resume ? 'resume' : 'fresh',
+      configuration: executionConfiguration(context.sessionRuntime?.binding),
+    }, {
+      start: async () => {
+        child = pool.spawn(wsId, context);
+        const earlyExit = await child.waitForFirstExit(800);
+        if (earlyExit) throw new Error(`agent exited during startup (code=${earlyExit.code})`);
+        return { value: child, pid: child.pid, completed: child.completed };
+      },
+      stop: async reason => { await child?.disposeAndWait(reason); },
+    });
+  };
+  const executions = {
+    wait: (meta: WorkspaceMeta, adapter: CliAdapter, prompt: string, origin: ExecutionOrigin, timeoutMs?: number) => runHeadlessTaskMethod(meta, adapter, prompt, timeoutMs, { origin }),
+    probe: runHeadlessProbeMethod,
+    dispatch: dispatchHeadlessTaskMethod,
+    terminal: executeTerminalSession,
+    web: executeWebSession,
+    stop: (resumeId: string, reason: string) => executionManager.stop(resumeId, reason),
+    list: (resumeId?: string) => executionManager.list(resumeId),
+    current: (resumeId: string) => executionManager.current(resumeId),
+    interrupt: async (resumeId: string, executionId: string, actor: ExecutionOrigin) => {
+      const stopped = await executionManager.interrupt(resumeId, executionId, actor);
+      const execution = executionManager.list(resumeId).find(row => row.executionId === executionId);
+      const task = execution?.taskId ? headlessTasks.get(execution.taskId) : undefined;
+      if (stopped && task?.status === 'running') {
+        await headlessTasks.complete(task.taskId, { status: 'interrupted', finishedAt: Date.now(),
+          interruptionReason: execution?.reason ?? 'interrupted', error: 'Session execution was interrupted.' });
+        await dispatchDelivery.finish(task, null);
+        await completeIssueCommentInquiry({ task, status: 'interrupted', error: task.error });
+        await orchestration.onWorkerHeadlessSettled({
+          headlessTaskId: task.taskId,
+          workerResumeId: resumeId,
+          status: 'interrupted',
+          assistantPreview: null,
+          ...(task.error ? { error: task.error } : {}),
+        }).catch((err) => launcherLogger.warn('orchestration.interrupt_settlement_failed', { taskId: task.taskId, err }));
+      }
+      return stopped;
+    },
+    admission: executionManager.admission,
+    takeovers: executionManager.takeovers,
+  };
+
+  const orchestrationDelivery = new OrchestrationDelivery({
+    store: orchestrationStore,
+    deliverToWeb: async (resumeId, prompt) => {
+      const identity = resumeRegistry.get(resumeId);
+      if (!identity) return 'absent';
+      await sessionRegistry.ensureLoaded(identity.wsId);
+      const record = sessionRegistry.findByResumeId(identity.wsId, resumeId);
+      if (!record || !web.has(record.id)) return 'absent';
+      if (web.get(record.id)?.phase !== 'idle') return 'busy';
+      await web.prompt(record.id, prompt);
+      return 'delivered';
+    },
+    deliverToPty: async (resumeId, pointerText) => {
+      const identity = resumeRegistry.get(resumeId);
+      if (!identity) return 'absent';
+      await sessionRegistry.ensureLoaded(identity.wsId);
+      const record = sessionRegistry.findByResumeId(identity.wsId, resumeId);
+      if (!record) return 'absent';
+      const pty = pool.get(record.id);
+      if (!pty) return 'absent';
+      if (!pty.isTuiSettledForDelivery()) return 'busy';
+      const sent = await pty.sendPointerPrompt(pointerText);
+      return sent.ok ? 'delivered' : 'busy';
+    },
+    deliverToHeadless: async (resumeId, prompt, replyRoute) => {
+      if (activeResumeIds.has(resumeId)) return 'busy';
+      const identity = resumeRegistry.get(resumeId);
+      if (!identity || identity.lifecycle === 'retired' || sessionPresence(identity) === 'deleted') {
+        return 'unavailable';
+      }
+      await sessionRegistry.ensureLoaded(identity.wsId);
+      const record = sessionRegistry.findByResumeId(identity.wsId, resumeId);
+      if (record && (pool.get(record.id) || web.has(record.id))) return 'busy';
+      const meta = resolveRuntimeWorkspace(identity.wsId);
+      const adapter = adapters.get(identity.agent);
+      if (!meta || !adapter || !adapter.capabilities.headless || !adapter.composeHeadlessCommand) {
+        return 'unavailable';
+      }
+      // NEVER set origin.resumeId = resumeId — SessionTakeovers forbids self-takeover.
+      const origin: ExecutionOrigin = {
+        kind: 'system',
+        entry: 'orchestration-wake',
+        workspaceId: replyRoute?.workspaceId ?? identity.wsId,
+        ...(replyRoute?.connectorId ? { connectorId: replyRoute.connectorId } : {}),
+        ...(replyRoute?.issueId ? { issueId: replyRoute.issueId } : {}),
+      };
+      const dispatched = await dispatchHeadlessTaskMethod(
+        meta,
+        adapter,
+        prompt,
+        origin,
+        undefined,
+        replyRoute?.trigger,
+        resumeId,
+        replyRoute?.inquiry,
+      );
+      return { status: 'delivered', headlessTaskId: dispatched.taskId };
+    },
+    stopStalledWorker: async (task) => {
+      await executionManager.stop(task.workerResumeId, 'orchestration:stalled');
+    },
+    warn: (event, detail) => launcherLogger.warn(event, detail),
+  });
+
+  orchestration = new OrchestrationManager({
+    store: orchestrationStore,
+    delivery: orchestrationDelivery,
+    resolveWorkspace: (workspaceId) => resolveRuntimeWorkspace(workspaceId),
+    resolveHarnessWorkspace: async (harness) => {
+      if (harness === 'chat') {
+        const preferences = await readQuickChatPreferences().catch(() => ({ recentChatWorkspaceId: null }));
+        const target = await resolveOrCreateChatWorkspaceMethod(preferences.recentChatWorkspaceId);
+        if (!target.ok) return undefined;
+        await rememberRecentChatWorkspace(target.workspace.id).catch(() => undefined);
+        return target.workspace;
+      }
+      const prediction = harness === 'prediction';
+      const preferences = await (prediction
+        ? readAutoPredictionPreferences()
+        : readAutoQuantPreferences()
+      ).catch(() => ({ defaultWorkspaceId: null }));
+      const workspace = preferences.defaultWorkspaceId
+        ? registry.get(preferences.defaultWorkspaceId)
+        : undefined;
+      const expectedTemplate = prediction
+        ? AUTO_PREDICTION_WORKSPACE_TEMPLATE
+        : AUTO_QUANT_WORKSPACE_TEMPLATE;
+      if (!workspace || workspace.template !== expectedTemplate) return undefined;
+      return workspace;
+    },
+    captureReplyRoute: async (parentResumeId, parentWorkspaceId): Promise<OrchestrationReplyRoute> => {
+      const identity = resumeRegistry.get(parentResumeId);
+      const wsId = identity?.wsId ?? parentWorkspaceId;
+      await sessionRegistry.ensureLoaded(wsId);
+      const record = sessionRegistry.findByResumeId(wsId, parentResumeId);
+      const latestTask = headlessTasks.latestForResumeId(parentResumeId);
+      const trigger = latestTask?.trigger;
+      const inquiry = latestTask?.inquiry;
+      const connectorId =
+        latestTask?.communication?.delivery?.connectorId ??
+        (trigger?.metadata?.kind === 'connector-cron-issue'
+          ? trigger.metadata.connectorId
+          : undefined);
+      const issueId =
+        trigger?.kind === 'issue'
+          ? trigger.issueId
+          : inquiry?.subject.kind === 'issue'
+            ? inquiry.subject.issueId
+            : undefined;
+      let surface: OrchestrationReplySurface = 'headless';
+      if (connectorId) {
+        surface = 'connector';
+      } else if (record && web.has(record.id)) {
+        surface = 'web';
+      } else if (record && pool.get(record.id)) {
+        surface = 'pty';
+      }
+      return {
+        workspaceId: wsId,
+        resumeId: parentResumeId,
+        ...(trigger ? { trigger: structuredClone(trigger) } : {}),
+        ...(inquiry ? { inquiry: structuredClone(inquiry) } : {}),
+        ...(connectorId ? { connectorId } : {}),
+        ...(issueId ? { issueId } : {}),
+        surface,
+      };
+    },
+    dispatchWorker: async (request) => {
+      const agentId = request.agent ?? await resolveHeadlessDefaultAgentId(request.workspace);
+      if (!agentId) {
+        throw new OrchestrationError(
+          'adapter_unavailable',
+          `Workspace "${request.workspace.tag}" has no default agent runtime.`,
+        );
+      }
+      const adapter = adapters.get(agentId);
+      if (!adapter || !isAgentRuntime(adapter)) {
+        throw new OrchestrationError('adapter_unavailable', `Unknown agent runtime: ${agentId}`);
+      }
+      if (!adapter.capabilities.headless || !adapter.composeHeadlessCommand) {
+        throw new OrchestrationError(
+          'adapter_unavailable',
+          `Agent runtime "${agentId}" does not support headless execution.`,
+        );
+      }
+      const dispatched = await dispatchHeadlessTaskMethod(
+        request.workspace,
+        adapter,
+        request.prompt,
+        request.origin,
+        request.timeoutMs,
+        undefined,
+        undefined,
+        undefined,
+        request.selection,
+        undefined,
+        request.createdBy,
+      );
+      return {
+        taskId: dispatched.taskId,
+        resumeId: dispatched.resumeId,
+        agent: adapter.id,
+      };
+    },
+    stopWorkerExecution: (workerResumeId, reason) =>
+      executionManager.stop(workerResumeId, reason),
+    isSessionRunning: (resumeId) =>
+      activeResumeIds.has(resumeId) || Boolean(executionManager.current(resumeId)),
+  });
+
   const workspaceRuntimeActivityMethod = (workspaceId: string): WorkspaceRuntimeActivity => {
     const sessions = sessionRegistry.listFor(workspaceId).flatMap((record) => {
       const terminal = pool.get(record.id);
-      const browser = webPi.get(record.id);
+      const browser = web.get(record.id);
       if (!terminal && !browser) return [];
       return [{
         sessionId: record.id,
@@ -2880,12 +4003,25 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     scrollbackStore,
     headlessTasks,
     pool,
-    webPi,
+    web,
+    executions,
     isWorkspaceHeadlessActive: (id) => headlessActivity.has(id),
     operationGuard: workspaceOperationGuard,
     cleanupWorkspaceState: async (_record, cwd) => {
       if (!existsSync(join(cwd, '.pi', 'openalice-provider.json')) && !existsSync(join(cwd, '.pi-agent'))) return;
       await piAdapter.writeAiConfig?.(cwd, {});
+    },
+    onWorkspaceOffboarded: async () => {
+      await activeSlots.converge();
+      invalidateBacklinks(registry);
+      await refreshScheduleScanner?.();
+    },
+    onWorkspaceRestored: async (workspace) => {
+      const state = await activeSlots.handleWorkspaceCreated(workspace);
+      if (state === 'active') {
+        invalidateBacklinks(registry);
+        await refreshScheduleScanner?.();
+      }
     },
     logger: launcherLogger.child({ scope: 'workspace-lifecycle' }),
   });
@@ -2898,6 +4034,13 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     logger: launcherLogger.child({ scope: 'template-upgrade' }),
   });
   await templateUpgrades.recover();
+  const aliceHarnessUpgrades = new TemplateUpgradeManager({
+    aliceHarness: true, registry, templates,
+    workspaceRuntimeActivity: workspaceRuntimeActivityMethod,
+    operationGuard: workspaceOperationGuard,
+    logger: launcherLogger.child({ scope: 'alice-harness-upgrade' }),
+  });
+  await aliceHarnessUpgrades.recover();
   const sourceUpgrades = new HarnessSourceUpgradeManager({
     registry,
     templates,
@@ -2915,6 +4058,9 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     logger: launcherLogger.child({ scope: 'workspace-absorb' }),
   });
   await workspaceAbsorbs.recover();
+  // Converge per-template active Workspace slots after recovery and before
+  // starting the scanner so missing/offboarded pointers fall back cleanly.
+  await activeSlots.converge();
   // Recovery owns the active/departed boundary. Scheduled work must not see an
   // interrupted offboarding/upgrade row between registry load and repair.
   scheduleScanner.start();
@@ -2934,7 +4080,6 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     return out;
   };
 
-  let shuttingDown = false;
 
   const publicMeta = async (w: WorkspaceMeta): Promise<unknown> => {
     const metadata = await readWorkspaceMetadata(w.dir);
@@ -2947,11 +4092,13 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       if (!identity || identity.lifecycle === 'retired' || sessionPresence(identity) === 'deleted') return [];
       return [projectPublicSession(record, {
         terminal: pool.get(record.id),
-        webPi: webPi.get(record.id),
+        web: web.get(record.id),
         headless: activeResumeIds.has(record.resumeId),
         runtimeBinding: identity.runtimeBinding,
         displayName: identity.displayName,
         presence: sessionPresence(identity),
+        ...(identity.metadata?.createdBy ? { createdBy: identity.metadata.createdBy } : {}),
+        latestExecution: headlessTasks.latestForResumeId(record.resumeId),
       })];
     });
     // Deprecated native-project compatibility-export signals. Retained in the
@@ -2977,14 +4124,11 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     if (w.template) {
       const tpl = templates.get(w.template);
       if (tpl) {
-        currentVersion = await templateUpgrades.currentVersion(w);
-        if (
-          tpl.upgradeStrategy === 'managed-context'
-          && currentVersion
-          && compareVersions(tpl.version, currentVersion) > 0
-        ) {
-          upgradeAvailable = { from: currentVersion, to: tpl.version };
-        }
+        if (tpl.upgradeStrategy === 'managed-context') {
+          const { decision, fromVersion, toVersion } = await templateUpgrades.check(w);
+          currentVersion = fromVersion;
+          if (decision.status === 'available' && fromVersion && toVersion) upgradeAvailable = { from: fromVersion, to: toVersion };
+        } else currentVersion = await templateUpgrades.currentVersion(w);
         if (harnessSource && tpl.source) {
           const harnessPreferences = await readHarnessPreferences();
           const latest = await sourceUpgrades.latest(
@@ -3010,11 +4154,16 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
         }
       }
     }
+    const activationState: WorkspaceActivationState = await activeSlots.activationState(w.id);
     return {
       ...w,
+      activationState,
       ...(metadata.ok ? metadata.metadata : {}),
       ...(!metadata.ok && metadata.reason === 'invalid' ? { metadataError: metadata.error } : {}),
-      ...(runtimeSettings.ok ? { runtimeSettings: runtimeSettings.settings } : {}),
+      ...(runtimeSettings.ok ? {
+        runtimeSettings: runtimeSettings.settings,
+        defaultAgent: resolveWorkspaceRuntimeAgent(runtimeSettings.settings, 'interactive'),
+      } : {}),
       ...(!runtimeSettings.ok && runtimeSettings.reason === 'invalid'
         ? { runtimeSettingsError: runtimeSettings.error }
         : {}),
@@ -3026,26 +4175,128 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     };
   };
 
-  const dispose = async (reason: string): Promise<void> => {
-    if (shuttingDown) return;
+  let disposal: Promise<void> | undefined;
+  const dispose = (reason: string): Promise<void> => {
+    if (disposal) return disposal;
+    clearInterval(deliveryTimer);
     shuttingDown = true;
     launcherLogger.info('workspaces.dispose', { reason, activeSessions: pool.size() });
     scheduleScanner.stop();
-    await harnessSurfaces.dispose();
-    pool.disposeAll('plugin shutdown');
-    await webPi.stopAll('plugin shutdown');
-    transcriptWatcher.disposeAll();
+    stopInboxActivity?.();
+    disposal = (async () => {
+      try {
+        await harnessSurfaces.dispose();
+        await executionManager.stopAll('plugin-shutdown');
+        await scheduleScanner.waitForDispatches();
+        await Promise.allSettled(headlessDispatchAdmissions);
+        // A stopped child is not a settled dispatch: task/Issue/conversation and
+        // delivery journals finish in the continuation after process exit.
+        await Promise.allSettled(headlessDispatchCompletions);
+        if (headlessDispatchCompletionErrors.length) throw new AggregateError(headlessDispatchCompletionErrors, 'Headless dispatch persistence failed during shutdown');
+      } finally {
+        transcriptWatcher.disposeAll();
+      }
+    })();
+    return disposal;
+  };
+
+  const previewWorkspaceActivation = async (
+    workspaceId: string,
+  ): Promise<WorkspaceActivationPreview | null> => {
+    const target = registry.get(workspaceId);
+    if (!target) return null;
+    const catalogEntry = catalog.get(workspaceId);
+    if (catalogEntry && catalogEntry.lifecycle !== 'active') return null;
+
+    const template = workspaceTemplateSlot(target.template);
+    const currentActiveWs = await activeSlots.activeWorkspaceForTemplate(template);
+    const alreadyActive = currentActiveWs?.id === target.id;
+    let currentActive: WorkspaceActivationCurrentActive | null = null;
+    if (currentActiveWs) {
+      const [metadata, issues] = await Promise.all([
+        readWorkspaceMetadata(currentActiveWs.dir).catch(() => null),
+        readWorkspaceIssues(currentActiveWs.dir).catch(() => null),
+      ]);
+      const displayName = metadata?.ok ? metadata.metadata.displayName : undefined;
+      const openIssueCount = issues?.ok
+        ? issues.issues.filter((issue) => !isTerminalStatus(issue.status)).length
+        : 0;
+      const scheduledIssueCount = issues?.ok
+        ? issues.issues.filter((issue) => Boolean(issue.when) && !isTerminalStatus(issue.status)).length
+        : 0;
+      const runningTasks = headlessTasks.list({ status: 'running' }).filter((task) =>
+        task.wsId === currentActiveWs.id
+        || (task.trigger?.kind === 'issue' && task.trigger.workspaceId === currentActiveWs.id),
+      );
+      const inFlightRunCount = Math.max(
+        runningTasks.length,
+        headlessActivity.list(currentActiveWs.id).length,
+      );
+      currentActive = {
+        id: currentActiveWs.id,
+        tag: currentActiveWs.tag,
+        ...(displayName ? { displayName } : {}),
+        openIssueCount,
+        scheduledIssueCount,
+        inFlightRunCount,
+      };
+    }
+    return {
+      workspaceId: target.id,
+      template,
+      alreadyActive,
+      currentActive,
+    };
+  };
+
+  const activateWorkspace = async (workspaceId: string): Promise<WorkspaceActivationResult> => {
+    const catalogEntry = catalog.get(workspaceId);
+    if (catalogEntry && catalogEntry.lifecycle !== 'active') {
+      throw new WorkspaceActivationError('departed', `workspace is ${catalogEntry.lifecycle}: ${workspaceId}`);
+    }
+    const target = registry.get(workspaceId);
+    if (!target) {
+      throw new WorkspaceActivationError('not_found', `workspace not found: ${workspaceId}`);
+    }
+
+    const template = workspaceTemplateSlot(target.template);
+    const previousActive = await activeSlots.activeWorkspaceForTemplate(template);
+    const previousActiveId = previousActive?.id ?? null;
+
+    await activeSlots.setActive(template, target.id);
+
+    // Immediately stop any managed Harness Studio process for the previously
+    // active Workspace, while letting any in-flight headless session/issue runs
+    // finish naturally.
+    if (previousActiveId && previousActiveId !== target.id) {
+      await harnessSurfaces.stopWorkspace(previousActiveId);
+    }
+
+    invalidateBacklinks(registry);
+    await scheduleScanner.refresh();
+
+    launcherLogger.info('workspace.activated', {
+      workspaceId: target.id,
+      template,
+      previousActiveId,
+    });
+
+    return {
+      workspace: await publicMeta(target),
+      previousActiveId,
+    };
   };
 
   const connectorDeskOp = async (connectorId: string): Promise<ConnectorDesk | null> => {
-    const desks = await findConnectorDesks(registry.list().map((ws) => ({ id: ws.id, dir: ws.dir })), connectorId);
+    const active = await activeSlots.listActiveWorkspaces();
+    const desks = await findConnectorDesks(active.map((ws) => ({ id: ws.id, dir: ws.dir })), connectorId);
     return desks[0] ?? null;
   };
   const createConnectorDeskOp = async (connectorId: string, wsId: string): Promise<ConnectorDesk> => (
     serializeTelegramDeskMutation(async () => {
       const definition = BUILTIN_CONNECTOR_DEFINITIONS.find((item) => item.id === connectorId);
       if (!definition || !connectorDefinitionHasCapability(definition, 'desk')) {
-        const err = new Error(`Connector ${connectorId} does not advertise a phone desk`);
+        const err = new Error(`Connector ${connectorId} does not support chat`);
         err.name = 'ConnectorDeskUnsupported';
         throw err;
       }
@@ -3053,7 +4304,8 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       if (!workspace) {
         throw new Error(`workspace not found: ${wsId}`);
       }
-      const workspaces = registry.list().map((ws) => ({ id: ws.id, dir: ws.dir }));
+      const active = await activeSlots.listActiveWorkspaces();
+      const workspaces = active.map((ws) => ({ id: ws.id, dir: ws.dir }));
       const created = await createConnectorDeskFile(
         connectorId,
         definition.label,
@@ -3062,7 +4314,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       );
       if (!created.ok) {
         if (created.reason === 'conflict') {
-          const err = new Error(`${definition.label} phone desk already exists as ${created.wsId}/${created.id}`);
+          const err = new Error(`Chat on ${definition.label} already exists as ${created.wsId}/${created.id}`);
           err.name = 'ConnectorDeskConflict';
           throw err;
         }
@@ -3076,13 +4328,13 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     patch: { what?: string; when?: { kind: 'every'; every: ConnectorDeskCadence } },
   ): Promise<ConnectorDesk> => serializeTelegramDeskMutation(async () => {
     if (patch.when && !isConnectorDeskCadence(patch.when.every)) {
-      const err = new Error(`Unsupported phone-desk cadence: ${patch.when.every}`);
+      const err = new Error(`Unsupported heartbeat: ${patch.when.every}`);
       err.name = 'ConnectorDeskInvalid';
       throw err;
     }
     const desk = await connectorDeskOp(connectorId);
     if (!desk) {
-      const err = new Error('Phone desk not found');
+      const err = new Error('Chat not found');
       err.name = 'ConnectorDeskNotFound';
       throw err;
     }
@@ -3094,7 +4346,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     }
     const updated = await updateConnectorDeskFile(workspace.dir, desk.issue.id, patch);
     if (!updated.ok) {
-      const err = new Error(updated.reason === 'invalid' ? updated.error : 'Phone desk not found');
+      const err = new Error(updated.reason === 'invalid' ? updated.error : 'Chat not found');
       err.name = updated.reason === 'not_found' ? 'ConnectorDeskNotFound' : 'ConnectorDeskInvalid';
       throw err;
     }
@@ -3108,7 +4360,7 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
       if (!workspace) return null;
       const disabled = await disableConnectorDeskFile(workspace.dir, desk.issue.id);
       if (!disabled.ok) {
-        throw new Error(disabled.reason === 'invalid' ? disabled.error : 'Phone desk could not be disabled');
+        throw new Error(disabled.reason === 'invalid' ? disabled.error : 'Chat could not be turned off');
       }
       return { ...desk, issue: disabled.issue };
     })
@@ -3121,18 +4373,48 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     catalog,
     lifecycle,
     templateUpgrades,
+    aliceHarnessUpgrades,
     sourceUpgrades,
     workspaceAbsorbs,
     operationGuard: workspaceOperationGuard,
     sessionRegistry,
+    sessionMailbox,
+    sessionWakeDelivery,
+    orchestration,
     sessionCoordinator,
     scrollbackStore,
     templates,
     adapters,
     creator,
-    pool,
-    webPi,
-    managerWorkspace,
+    pool: {
+      get: pool.get.bind(pool), attachById: pool.attachById.bind(pool),
+      liveSessionsFor: pool.liveSessionsFor.bind(pool), liveSessionCount: pool.liveSessionCount.bind(pool),
+      size: pool.size.bind(pool), setTerminalViewAttributes: pool.setTerminalViewAttributes.bind(pool),
+    },
+    web: {
+      get: web.get.bind(web), has: web.has.bind(web),
+      prompt: async (recordId, message) => {
+        const snapshot = web.get(recordId);
+        if (snapshot) {
+          if (executionManager.takeovers.isHandingOff(snapshot.resumeId)) throw new HeadlessResumeError('busy', 'Session handoff is in progress');
+          executionManager.takeovers.activity(snapshot.resumeId);
+        }
+        return web.prompt(recordId, message);
+      },
+      abort: web.abort.bind(web),
+      respond: async (recordId, requestId, optionId, text) => {
+        const snapshot = web.get(recordId);
+        if (snapshot) {
+          if (executionManager.takeovers.isHandingOff(snapshot.resumeId)) throw new HeadlessResumeError('busy', 'Session handoff is in progress');
+          executionManager.takeovers.activity(snapshot.resumeId);
+        }
+        return web.respond(recordId, requestId, optionId, text);
+      },
+    },
+    commanderWorkspace,
+    commanderMailbox: sessionMailbox,
+    getCommanderPointer,
+    ensureCommanderIdentity,
     resolveRuntimeWorkspace,
     transcriptWatcher,
     workspaceRuntimeActivity: workspaceRuntimeActivityMethod,
@@ -3140,18 +4422,23 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     resolveOrCreateAutoQuantWorkspace: resolveOrCreateAutoQuantWorkspaceMethod,
     resolveOrCreateAutoPredictionWorkspace: resolveOrCreateAutoPredictionWorkspaceMethod,
     resolveDefaultAgentId,
+    resolveHeadlessDefaultAgentId,
     resolveAdapter,
-    startWebPiSession,
+    executions,
     refreshSessionTitles,
     publicMeta,
+    listActiveWorkspaces: () => activeSlots.listActiveWorkspaces(),
+    listActiveWorkspacesSync: () => activeSlots.listActiveWorkspacesSync(),
+    previewWorkspaceActivation,
+    activateWorkspace,
     detectAgents,
     getAgentRuntimeReadiness: getAgentRuntimeReadinessMethod,
     beginAgentRuntimeReadinessProbe: beginAgentRuntimeReadinessProbeMethod,
     probeAgentRuntimeReadiness: probeAgentRuntimeReadinessMethod,
     computeSpawnPlan,
-    runHeadlessProbe: runHeadlessProbeMethod,
-    runHeadlessTask: runHeadlessTaskMethod,
-    dispatchHeadlessTask: dispatchHeadlessTaskMethod,
+
+
+
     scheduleSnapshot,
     issuesSnapshot,
     issueDetail,
@@ -3163,8 +4450,10 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     createTelegramConnectorDesk: async (wsId: string) => createConnectorDeskOp('telegram', wsId),
     updateTelegramConnectorDesk: async (patch) => updateConnectorDeskOp('telegram', patch),
     disableTelegramConnectorDesk: async () => disableConnectorDeskOp('telegram'),
+    startIssueRun,
     retryIssue,
     runIssueNow,
+    replyToIssue: (input) => scheduleScanner.runIssueComment(input),
     sessionDirectory,
     setSessionPresence,
     setSessionDisplayName,
@@ -3173,7 +4462,11 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
     headlessTasks,
     resumeRegistry,
     provenanceStore,
+    inboxStore,
+    officeDayStore,
+    routineFollowUpStore,
     agentConversationLog,
+    activityJournal: agentRuntimeLog,
     agentRuntimeLog,
     recordAgentRuntime,
     isResumeActive: (resumeId) => activeResumeIds.has(resumeId),
@@ -3187,28 +4480,3 @@ export async function createWorkspaceService(opts: CreateWorkspaceServiceOptions
 }
 
 export type { SessionFactoryContext };
-
-/**
- * Compare two dotted-version strings (e.g. "1.0.0" vs "1.2.3"). Returns
- * 1 if a > b, -1 if a < b, 0 if equal. Non-numeric segments fall back to
- * lexical comparison so a template author who writes `version: 1.0.0-rc1`
- * still gets sensible ordering. Deliberately not pulling in semver — the
- * field is convention, not contract; this is enough to drive a badge.
- */
-function compareVersions(a: string, b: string): number {
-  const pa = a.split('.');
-  const pb = b.split('.');
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const sa = pa[i] ?? '0';
-    const sb = pb[i] ?? '0';
-    const na = Number(sa);
-    const nb = Number(sb);
-    if (Number.isFinite(na) && Number.isFinite(nb)) {
-      if (na !== nb) return na > nb ? 1 : -1;
-    } else {
-      if (sa !== sb) return sa > sb ? 1 : -1;
-    }
-  }
-  return 0;
-}

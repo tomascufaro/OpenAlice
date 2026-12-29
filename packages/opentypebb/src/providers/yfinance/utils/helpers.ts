@@ -35,12 +35,18 @@ function httpStatusOf(err: unknown): number | undefined {
   return typeof code === 'number' && code >= 100 && code < 600 ? code : undefined
 }
 
-/** Flatten an error (name + message + `.cause` chain) into one searchable string. */
+/** Flatten an error (name + code + message + `.cause` chain) into one searchable string. */
 function errorHaystack(err: unknown, depth = 0): string {
   if (err == null || depth > 4) return ''
   if (err instanceof Error) {
+    const code = (err as Error & { code?: unknown }).code
     const cause = (err as Error & { cause?: unknown }).cause
-    return [err.name, err.message, errorHaystack(cause, depth + 1)].filter(Boolean).join(' ')
+    return [
+      err.name,
+      typeof code === 'string' ? code : '',
+      err.message,
+      errorHaystack(cause, depth + 1),
+    ].filter(Boolean).join(' ')
   }
   return String(err)
 }
@@ -63,7 +69,11 @@ function errorHaystack(err: unknown, depth = 0): string {
 export function classifyYahooFetchError(symbol: string, err: unknown): Error {
   const status = httpStatusOf(err)
   const hay = errorHaystack(err)
-  const detail = err instanceof Error ? (err.message || err.name) : String(err)
+  const errCode = err instanceof Error && typeof (err as Error & { code?: unknown }).code === 'string'
+    ? (err as Error & { code: string }).code
+    : undefined
+  const baseDetail = err instanceof Error ? (err.message || err.name) : String(err)
+  const detail = errCode && !baseDetail.includes(errCode) ? `${errCode}: ${baseDetail}` : baseDetail
 
   if (status === 429 || /too many requests|rate.?limit(ed)?/i.test(hay)) {
     return new RateLimitedError('Yahoo Finance', detail, { symbol, status: status ?? 429, original: err })
@@ -71,7 +81,7 @@ export function classifyYahooFetchError(symbol: string, err: unknown): Error {
   if (status === 401 || status === 403 || /\bcrumb\b|invalid cookie|consent|unauthorized|forbidden/i.test(hay)) {
     return new RateLimitedError('Yahoo Finance', detail, { symbol, status, original: err })
   }
-  if (/fetch failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|socket hang up|UNABLE_TO_VERIFY|SELF_SIGNED/i.test(hay)) {
+  if (/fetch failed|unable to connect|connectionrefused|failedtoopensocket|econnaborted|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|socket hang up|UNABLE_TO_VERIFY|SELF_SIGNED/i.test(hay)) {
     return new NetworkUnreachableError('finance.yahoo.com', detail, err)
   }
   return err instanceof Error ? err : new Error(detail)
@@ -164,7 +174,7 @@ export async function getPredefinedScreener(
         await new Promise(r => setTimeout(r, 1000))
         continue
       }
-      throw err
+      throw classifyYahooFetchError(scrId, err)
     }
   }
 
@@ -245,7 +255,7 @@ export async function getQuoteSummary(
     recordYFSuccess()
   } catch (err) {
     recordYFFailure()
-    throw err
+    throw classifyYahooFetchError(symbol, err)
   }
 
   if (!result) {
@@ -285,6 +295,8 @@ export async function getHistoricalData(
     startDate?: string | null
     endDate?: string | null
     interval?: string
+    extendedHours?: boolean
+    preserveIncomplete?: boolean
   } = {},
 ): Promise<Record<string, unknown>[]> {
   const yf = getYF()
@@ -294,14 +306,17 @@ export async function getHistoricalData(
     ? new Date(options.startDate)
     : new Date(Date.now() - 365 * 24 * 60 * 60 * 1000)
 
-  const period2 = options.endDate
-    ? new Date(options.endDate)
-    : new Date()
+  // Public date bounds include the entire requested day; Yahoo period2 is
+  // exclusive. Never request a future instant for today's/live bars.
+  const end = options.endDate ? new Date(options.endDate) : new Date()
+  if (options.endDate && /^\d{4}-\d{2}-\d{2}$/.test(options.endDate)) end.setUTCDate(end.getUTCDate() + 1)
+  const period2 = new Date(Math.min(end.getTime(), Date.now()))
 
   const chartResult = await withRetry(() => yf.chart(symbol, {
     period1,
     period2,
     interval: interval as any,
+    includePrePost: options.extendedHours ?? false,
   })).catch((err: unknown) => {
     // A failed K-line fetch is almost always Yahoo throttling / blocking the
     // unofficial client (HTTP 429 / crumb auth), NOT a symbol with no history.
@@ -320,21 +335,35 @@ export async function getHistoricalData(
 
   const isIntraday = ['1m', '2m', '5m', '15m', '30m', '60m', '90m', '1h'].includes(interval)
 
+  // Yahoo appends a live price tick after the last intraday candle. It is
+  // flat, zero-volume, stamped at regularMarketTime and inside that candle.
+  // Returning it as another bar changes count, indicators and chart spacing.
+  const quotes = [...chartResult.quotes]
+  const last = quotes.at(-1)
+  const previous = quotes.at(-2)
+  const intervalMs = interval.endsWith('h') ? Number.parseInt(interval) * 3600000 : Number.parseInt(interval) * 60000
+  if (isIntraday && last && previous && last.volume === 0 && last.open === last.high && last.high === last.low && last.low === last.close) {
+    const time = new Date(last.date).getTime()
+    const gap = time - new Date(previous.date).getTime()
+    if (time === new Date(chartResult.meta?.regularMarketTime).getTime() && gap > 0 && gap < intervalMs) quotes.pop()
+  }
   const records: Record<string, unknown>[] = []
-  for (const q of chartResult.quotes) {
-    if (q.open == null || q.open <= 0) continue
+  for (const q of quotes) {
+    if (!options.preserveIncomplete && ![q.open, q.high, q.low, q.close].every(value => typeof value === 'number' && Number.isFinite(value))) continue
+    // Preserve incomplete OHLC as null in the nullable provider model. The bar
+    // service excludes these records and reports quality diagnostics to callers.
 
     const date = q.date instanceof Date ? q.date : new Date(q.date as any)
     const dateStr = isIntraday
-      ? date.toISOString().replace('T', ' ').slice(0, 19)
+      ? date.toISOString()
       : date.toISOString().slice(0, 10)
 
     records.push({
       date: dateStr,
-      open: q.open ?? null,
-      high: q.high ?? null,
-      low: q.low ?? null,
-      close: q.close ?? null,
+      open: typeof q.open === 'number' && Number.isFinite(q.open) ? q.open : null,
+      high: typeof q.high === 'number' && Number.isFinite(q.high) ? q.high : null,
+      low: typeof q.low === 'number' && Number.isFinite(q.low) ? q.low : null,
+      close: typeof q.close === 'number' && Number.isFinite(q.close) ? q.close : null,
       volume: q.volume ?? null,
       ...(q.adjclose != null ? { adj_close: q.adjclose } : {}),
     })
@@ -357,9 +386,16 @@ export async function searchYahooFinance(
   const yf = getYF()
   // validateResult: false — Yahoo changed typeDisp casing (e.g. "cryptocurrency" vs
   // "Cryptocurrency"), causing yahoo-finance2's strict schema validation to throw.
-  const result: any = await withRetry(() =>
-    (yf as any).search(query, { quotesCount: 20, newsCount: 0 }, { validateResult: false }),
-  )
+  let result: any
+  try {
+    result = await withRetry(() =>
+      (yf as any).search(query, { quotesCount: 20, newsCount: 0 }, { validateResult: false }),
+    )
+    recordYFSuccess()
+  } catch (err) {
+    recordYFFailure()
+    throw classifyYahooFetchError(query, err)
+  }
   return (result.quotes ?? []) as Record<string, unknown>[]
 }
 
@@ -417,7 +453,7 @@ export async function getFinancialStatements(
     recordYFSuccess()
   } catch (err) {
     recordYFFailure()
-    throw err
+    throw classifyYahooFetchError(symbol, err)
   }
 
   if (!Array.isArray(result) || result.length === 0) {
@@ -473,7 +509,7 @@ export async function getRawQuoteSummary(
     recordYFSuccess()
   } catch (err) {
     recordYFFailure()
-    throw err
+    throw classifyYahooFetchError(symbol, err)
   }
 
   if (!result) {
@@ -512,7 +548,7 @@ export async function getHistoricalDividends(
     recordYFSuccess()
   } catch (err) {
     recordYFFailure()
-    throw err
+    throw classifyYahooFetchError(symbol, err)
   }
 
   // Extract dividends from events
@@ -594,7 +630,7 @@ export async function getOptionsData(
         await new Promise(r => setTimeout(r, 1000))
         continue
       }
-      throw err
+      throw classifyYahooFetchError(symbol, err)
     }
   }
 }
@@ -607,7 +643,13 @@ export async function getYahooNews(
   limit = 20,
 ): Promise<Record<string, unknown>[]> {
   const yf = getYF()
-  const result = await withRetry(() => yf.search(symbol, { quotesCount: 0, newsCount: limit }))
-  return (result.news ?? []) as Record<string, unknown>[]
+  try {
+    const result = await withRetry(() => yf.search(symbol, { quotesCount: 0, newsCount: limit }))
+    recordYFSuccess()
+    return (result.news ?? []) as Record<string, unknown>[]
+  } catch (err) {
+    recordYFFailure()
+    throw classifyYahooFetchError(symbol, err)
+  }
 }
 

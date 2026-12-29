@@ -19,6 +19,7 @@ import { ompAdapter } from './adapters/omp.js'
 import { opencodeAdapter } from './adapters/opencode.js'
 import { piAdapter } from './adapters/pi.js'
 import {
+  mergeSessionRuntimeSelection,
   createNativeSessionRuntimeBinding,
   createSessionRuntimeBinding,
   resolveSessionRuntimeBinding,
@@ -341,7 +342,11 @@ describe('built-in Agent Session runtime projection', () => {
     expect(piAdapter.sessionRuntime!.project(ctx, runtime).webArgs)
       .toContain('--extension')
     expect(ompAdapter.sessionRuntime!.project(ctx, runtime).interactiveArgs)
-      .toEqual(['--model', 'session-model', '--thinking', 'high'])
+      .toEqual([
+        '--extension', expect.stringMatching(/pi-session-provider\.ts$/),
+        '--model', 'openalice-session/session-model',
+        '--thinking', 'high',
+      ])
     expect(agyAdapter.sessionRuntime!.project(ctx, runtime).interactiveArgs)
       .toEqual(['--model', 'session-model', '--effort', 'high'])
   })
@@ -392,4 +397,72 @@ describe('built-in Agent Session runtime projection', () => {
       expect(args).not.toContain('--plugin-dir')
     }
   })
+})
+
+
+describe('Session follow-up selection', () => {
+  const binding = { version: 1 as const, credential: { source: 'vault' as const, credentialSlug: 'a' }, model: 'model-a', reasoningEffort: 'medium' as const }
+  it('retains the Session selection on partial edits', () => {
+    expect(mergeSessionRuntimeSelection(binding, { reasoningEffort: 'high' })).toEqual({ credentialSlug: 'a', model: 'model-a', reasoningEffort: 'high' })
+  })
+  it('does not transfer the old model to a different credential', () => {
+    expect(mergeSessionRuntimeSelection(binding, { credentialSlug: 'b' })).toEqual({ credentialSlug: 'b' })
+    expect(mergeSessionRuntimeSelection(binding, { credentialSource: 'native' })).toEqual({ credentialSource: 'native' })
+  })
+  it('keeps model choices when explicitly supplied with a new credential', () => {
+    expect(mergeSessionRuntimeSelection(binding, { credentialSource: 'native', model: 'new' })).toEqual({ credentialSource: 'native', model: 'new' })
+  })
+  it('clears the persisted model when "default" (case-insensitive) is requested on follow-up/reconfigure', async () => {
+    expect(mergeSessionRuntimeSelection(binding, { model: 'default' })).toEqual({
+      credentialSlug: 'a',
+      reasoningEffort: 'medium',
+    })
+    const nativeBinding = {
+      version: 1 as const,
+      credential: { source: 'native' as const },
+      model: 'gpt-5.6-sol',
+      reasoningEffort: 'high' as const,
+    }
+    expect(mergeSessionRuntimeSelection(nativeBinding, { model: ' DEFAULT ' })).toEqual({
+      credentialSource: 'native',
+      reasoningEffort: 'high',
+    })
+
+    // createSessionRuntimeBinding also refuses to persist literal "default"
+    const nativeResolved = await createSessionRuntimeBinding({
+      adapter: codexAdapter,
+      cwd: '/workspace',
+      selection: { credentialSource: 'native', model: 'default', reasoningEffort: 'high' },
+    })
+    expect(nativeResolved.binding).toEqual({
+      version: 1,
+      credential: { source: 'native' },
+      reasoningEffort: 'high',
+    })
+    const vaultResolved = await createSessionRuntimeBinding({
+      adapter: codexAdapter,
+      cwd: '/workspace',
+      selection: { credentialSlug: 'openai-1', model: 'DEFAULT' },
+      credentials: { 'openai-1': openai },
+    })
+    expect(vaultResolved.binding.model).toBe('gpt-5.6-terra')
+  })
+})
+
+it('projects provider-resolved capabilities into launch and resume without injecting a default effort', async () => {
+  const { AIProvider } = await import('../ai-providers/provider.js')
+  const resolve = vi.spyOn(AIProvider.prototype, 'resolveModel').mockReturnValue({
+    id: 'private-model', label: 'Private', semantics: {
+      contextWindow: 12345, reasoning: { supported: true, efforts: ['low', 'high'], defaultEffort: 'high' },
+    },
+  })
+  try {
+    const credential: Credential = { ...openai, vendor: 'custom', lastModel: 'private-model', wires: { 'openai-chat': 'https://private.test/v1' } }
+    const resolved = await createSessionRuntimeBinding({ adapter: piAdapter, cwd: '/workspace', selection: { credentialSlug: 'private' }, credentials: { private: credential } })
+    expect(resolved.ai).toMatchObject({ model: 'private-model', contextWindow: 12345, reasoning: true })
+    expect(resolved.ai).not.toHaveProperty('reasoningEffort')
+    const resumed = await resolveSessionRuntimeBinding({ adapter: piAdapter, cwd: '/workspace', binding: { ...resolved.binding, reasoningEffort: 'low' }, credentials: { private: credential } })
+    expect(resumed.ai).toMatchObject({ reasoning: true, reasoningEffort: 'low', contextWindow: 12345 })
+    expect(resolve).toHaveBeenCalledWith('private-model')
+  } finally { resolve.mockRestore() }
 })

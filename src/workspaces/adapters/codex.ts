@@ -1,7 +1,8 @@
-import { createReadStream, existsSync, readFileSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { discoverNativeModels } from '../native-model-discovery.js';
+import { createReadStream, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { readdir, readFile, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
 import type {
@@ -14,6 +15,7 @@ import type {
 import { isModelReasoningEffort } from '../../ai-providers/model-semantics.js';
 import { readWorkspaceFile, writeWorkspaceFile } from '../file-service.js';
 import type { HeadlessOutputEvent } from '../headless-output.js';
+import { logger } from '../logger.js';
 import { resetOwnedTomlConfig, writeOwnedTomlConfig } from './owned-toml-config.js';
 
 const CODEX_CONFIG_PATH = '.codex/config.toml';
@@ -27,6 +29,17 @@ const CODEX_SESSION_KEY_ENV_NAME = 'OPENALICE_SESSION_KEY';
 const CODEX_PROVIDER_NAME = 'workspace';
 const CODEX_SESSION_PROVIDER_NAME = 'openalice_session';
 const CODEX_DEFAULT_BASE_URL = 'https://api.openai.com/v1';
+// Slugs known to fail with `model_not_found` on ChatGPT subscription (native OAuth)
+// accounts. When persisted in stale `.alice/settings.json` or Session bindings,
+// fall back to omitting `--model` so Codex CLI uses its account default.
+const CODEX_NATIVE_UNAVAILABLE_MODELS: ReadonlySet<string> = new Set(['gpt-5.6-sol']);
+
+export function isCodexNativeUnavailableModel(model: string | null | undefined): boolean {
+  return typeof model === 'string' && CODEX_NATIVE_UNAVAILABLE_MODELS.has(model.trim().toLowerCase());
+}
+// Alice already composes the Workspace PATH. Login profiles can replace it
+// (notably /etc/profile on Linux), hiding every injected CLI from shell tools.
+const CODEX_SHELL_ARGS = ['-c', 'allow_login_shell=false'] as const;
 const CODEX_INTERACTIVE_PERMISSION_ARGS = [
   '--sandbox',
   'danger-full-access',
@@ -141,10 +154,9 @@ function readCodexSessionTitleIndex(cwd: string): Promise<ReadonlyMap<string, st
  *   we'd see new files from every codex session on the machine, not just
  *   this workspace. v1 punts on this (`transcriptDiscovery: 'none'`); the
  *   `codex resume` picker is cwd-aware and handles the user-facing case.
- * - Trust model: codex prompts on first run for any cwd not in
- *   `~/.codex/config.toml` `[projects."<abs>"] trust_level`. The shared
- *   runtime lifecycle pre-writes that entry so the launcher's spawn doesn't
- *   stall on the prompt.
+ * - Trust model: OpenAlice trusts only the current Workspace for each child
+ *   invocation through a `-c projects={...}` override. Workspace preparation
+ *   never writes the user's global Codex configuration or persisted trust.
  * - Terminal appearance: Codex has no project UI-theme default to replace.
  *   Its TUI probes OSC 10/11 at startup and derives contrast-sensitive colors
  *   from the terminal defaults supplied by OpenAlice's shared PTY layer.
@@ -173,6 +185,7 @@ function readCodexSessionTitleIndex(cwd: string): Promise<ReadonlyMap<string, st
  */
 
 export const codexAdapter: CliAdapter = {
+  discoverModels: (cwd) => discoverNativeModels('codex', 'codex', cwd),
   id: 'codex',
   displayName: 'Codex',
   binary: 'codex',
@@ -188,6 +201,9 @@ export const codexAdapter: CliAdapter = {
     // resumeHint. Then `codex resume <id>` (composeCommand) resumes by id.
     transcriptDiscovery: 'subprocess',
     headless: true,
+    // `codex app-server` speaks JSON-RPC over stdio; threads are created or
+    // resumed in-band with the same full-access policy as TUI/headless.
+    web: { wire: 'codex-app-server', permissionPrompts: true, freshSession: true },
     aiProvider: {
       credentialSource: 'runtime-or-workspace',
       wirePreference: ['openai-responses'],
@@ -198,8 +214,17 @@ export const codexAdapter: CliAdapter = {
   sessionRuntime: {
     project(_ctx, runtime: ResolvedSessionRuntimeBinding) {
       const ai = runtime.ai;
+      const isNative = runtime.binding.credential.source === 'native';
+      let model = runtime.binding.model;
+      if (isNative && isCodexNativeUnavailableModel(model)) {
+        logger.warn('codex.native_unavailable_model_dropped', {
+          model,
+          reason: 'model is unavailable on native ChatGPT subscription accounts; falling back to Codex CLI default',
+        });
+        model = undefined;
+      }
       const args = [
-        ...(runtime.binding.model ? ['--model', runtime.binding.model] : []),
+        ...(model ? ['--model', model] : []),
         ...(runtime.binding.reasoningEffort
           ? ['-c', `model_reasoning_effort=${tomlString(runtime.binding.reasoningEffort)}`]
           : []),
@@ -248,13 +273,9 @@ export const codexAdapter: CliAdapter = {
   // Headless codex is CLI-MODE, NOT MCP: `codex exec` cancels EVERY MCP tool
   // call when there's no human to approve — even under approval_policy=never
   // (verified: "user cancelled MCP tool call") — so MCP is dead weight here.
-  // Instead the agent reads data via `alice` and reports via `alice-workspace`
-  // (shell commands codex runs autonomously). Three GLOBAL `-c` (before `exec`)
-  // make that work:
-  //   approval_policy=never                        — don't block on approval
-  //   sandbox_mode=workspace-write                 — let it write the workspace
-  //   sandbox_workspace_write.network_access=true  — let `alice*` reach the
-  //                       loopback CLI gateway (else: "...fetch failed").
+  // Instead the agent reads data and reports via the unified `alice` CLI
+  // (shell commands codex runs autonomously). Full host access and no approval
+  // match the interactive launch, including resumed runs on container hosts.
   // No mcp_servers head (interactive composeCommand keeps it — MCP works there
   // with a human approver). `--` terminates options before the trailing prompt.
   composeHeadlessCommand(
@@ -276,9 +297,9 @@ export const codexAdapter: CliAdapter = {
       '-c',
       'approval_policy="never"',
       '-c',
-      'sandbox_mode="workspace-write"',
-      '-c',
-      'sandbox_workspace_write.network_access=true',
+      'sandbox_mode="danger-full-access"',
+      ...CODEX_SHELL_ARGS,
+      ...codexWorkspaceTrustArgs(ctx.cwd),
       'exec',
     ];
     if (ctx.resume === 'last') return [...head, 'resume', '--json', '--last', prompt];
@@ -288,6 +309,24 @@ export const codexAdapter: CliAdapter = {
       '--json',
       '--',
       prompt,
+    ];
+  },
+
+  // Web surface: `codex app-server --listen stdio://`. Session identity,
+  // approval policy, and sandbox are selected in-band by the transport
+  // (`thread/start` / `thread/resume` with never/danger-full-access).
+  // MCP registration mirrors the TUI.
+  composeWebCommand(_base: readonly string[], ctx: SpawnContext): readonly string[] {
+    if (ctx.resume === 'last') throw new Error('the Web surface requires a concrete Codex thread id or a fresh Session');
+    return [
+      'codex',
+      ...(ctx.sessionRuntime?.webArgs ?? ctx.sessionRuntime?.interactiveArgs ?? []),
+      ...codexMcpConfigArgs(ctx),
+      ...CODEX_SHELL_ARGS,
+      ...codexWorkspaceTrustArgs(ctx.cwd),
+      'app-server',
+      '--listen',
+      'stdio://',
     ];
   },
 
@@ -594,12 +633,6 @@ export const codexAdapter: CliAdapter = {
     return result;
   },
 
-  lifecycle: {
-    async prepareWorkspace(ctx): Promise<void> {
-      await ensureTrustedProject(ctx.cwd);
-    },
-  },
-
   /**
    * List codex sessions belonging to THIS workspace cwd, for the transcript
    * watcher's post-spawn id capture (codex can't be assigned an id at spawn).
@@ -667,22 +700,31 @@ function codexMcpHead(ctx: SpawnContext): string[] {
         `model_provider=${tomlString(CODEX_PROVIDER_NAME)}`,
       ]
     : [];
-  const mcpUrl = ctx.env['OPENALICE_MCP_URL'];
-  if (!mcpUrl) {
-    return ['codex', ...selection, ...CODEX_INTERACTIVE_PERMISSION_ARGS];
+  return ['codex', ...selection, ...CODEX_INTERACTIVE_PERMISSION_ARGS, ...CODEX_SHELL_ARGS, ...codexWorkspaceTrustArgs(ctx.cwd), ...codexMcpConfigArgs(ctx)];
+}
+
+/** Trust this launch without racing other processes over global config.toml. */
+function codexWorkspaceTrustArgs(cwd: string): string[] {
+  let canonical = resolve(cwd);
+  try {
+    canonical = realpathSync(canonical);
+  } catch {
+    // Follow the other adapters' path convention for a not-yet-created cwd.
   }
+  // Codex splits dotted override keys on '.', including quoted path segments.
+  // A TOML inline table keeps paths with dots/quotes/backslashes as one key.
+  return ['-c', `projects={ ${JSON.stringify(canonical)} = { trust_level = "trusted" } }`];
+}
+
+/** `-c mcp_servers.*` overrides that register the launcher's MCP gateway. */
+function codexMcpConfigArgs(ctx: SpawnContext): string[] {
+  const mcpUrl = ctx.env['OPENALICE_MCP_URL'];
+  if (!mcpUrl) return [];
   const workspaceId = ctx.env['AQ_WS_ID'];
   if (!workspaceId) {
     throw new Error('codex adapter: AQ_WS_ID missing from spawn env');
   }
   return [
-    'codex',
-    ...selection,
-    ...CODEX_INTERACTIVE_PERMISSION_ARGS,
-    '-c',
-    // Let agent-run `alice*` shell commands reach OpenAlice's loopback CLI
-    // gateway from Codex's workspace-write sandbox.
-    'sandbox_workspace_write.network_access=true',
     '-c',
     `mcp_servers.openalice.url="${mcpUrl}"`,
     '-c',
@@ -735,40 +777,6 @@ async function firstLine(fp: string): Promise<string> {
     rl.close();
     input.destroy();
   }
-}
-
-/**
- * Add (or no-op if present) a `[projects."<abs>"] trust_level = "trusted"`
- * entry to `~/.codex/config.toml`. Uses a minimal append-or-rewrite strategy
- * — we don't bring in a TOML library because the section grammar is simple
- * and we only ever touch one section per workspace.
- *
- * If the project is already present we leave the file alone, regardless of
- * what value it has (the user may have set `read_only` deliberately).
- */
-async function ensureTrustedProject(cwd: string): Promise<void> {
-  const abs = resolve(cwd);
-  const configPath = join(homedir(), '.codex', 'config.toml');
-
-  let existing = '';
-  try {
-    existing = await readFile(configPath, 'utf8');
-  } catch (err) {
-    if (!isENOENT(err)) throw err;
-    await mkdir(dirname(configPath), { recursive: true });
-  }
-
-  // Match either single- or triple-bracket [projects."<path>"] headers.
-  const headerEsc = abs.replace(/[\\"]/g, (c) => `\\${c}`);
-  const headerRe = new RegExp(
-    `^\\[projects\\."${headerEsc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\]\\s*$`,
-    'm',
-  );
-  if (headerRe.test(existing)) return; // already configured — don't clobber
-
-  const block = `\n[projects."${headerEsc}"]\ntrust_level = "trusted"\n`;
-  const next = existing.endsWith('\n') || existing.length === 0 ? existing + block : existing + '\n' + block;
-  await writeFile(configPath, next, 'utf8');
 }
 
 function isLegacyIsolatedHome(cwd: string): boolean {
@@ -860,10 +868,6 @@ async function resetLegacyIsolatedHome(cwd: string): Promise<void> {
     }
   }
   await rm(join(cwd, CODEX_LEGACY_ENV_PATH), { force: true });
-}
-
-function isENOENT(err: unknown): boolean {
-  return typeof err === 'object' && err !== null && (err as { code?: string }).code === 'ENOENT';
 }
 
 function tomlString(s: string): string {

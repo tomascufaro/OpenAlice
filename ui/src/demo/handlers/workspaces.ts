@@ -1,19 +1,31 @@
-import { http, HttpResponse } from 'msw'
+import type { SessionBlock } from '../../hooks/useSessionControl'
+import stickerWave from '../fixtures/sticker-wave.json'
+import { demoChatWorkflowReply, demoChatWorkflowTitle } from '../fixtures/chat-workflows'
+import { stickerHandlers } from './stickers'
+import { delay, http, HttpResponse } from 'msw'
+import { demoCredentialPresets } from './configKeys'
+import type { AliceHarnessConfig } from '../../hooks/useAliceHarness'
 import {
   DEMO_AUTO_QUANT_WORKSPACE_ID,
   DEMO_AUTO_PREDICTION_WORKSPACE_ID,
   DEMO_CHAT_WORKSPACE_ID,
   demoChatWorkspace,
   demoWorkspaces,
+  demoResumeRuntimes,
   demoTemplates,
 } from '../fixtures/workspaces'
 import { demoWorkspaceFilePaths, demoWorkspaceFiles } from '../fixtures/inbox'
 import {
-  createDemoWebPiSnapshot,
-  demoWebPiFollowUp,
-  demoWebPiSeeds,
-  type DemoWebPiSeed,
-} from '../fixtures/webpi'
+  createDemoWebSnapshot,
+  demoWebCapabilities,
+  demoWebFollowUp,
+  demoWebPendingToolCall,
+  demoWebPermissionOutcome,
+  demoWebPermissionRequest,
+  demoWebSeeds,
+  demoWebWire,
+  type DemoWebSeed,
+} from '../fixtures/web-session'
 import type {
   AgentConfig,
   AgentConfigBundle,
@@ -21,25 +33,62 @@ import type {
   DepartedWorkspace,
   PausedSessionRuntimeUpdate,
   SessionRecord,
-  WebPiSnapshot,
+  WebConversationMessage,
+  WebSessionSnapshot,
   Workspace,
   WorkspaceMetadataPatch,
   WorkspaceRuntimePreference,
 } from '../../components/workspace/api'
 
-const demoSessionPresence = new Map<string, 'active' | 'archived' | 'deleted'>()
-const demoResumeRuntimes = new Map<string, NonNullable<SessionRecord['runtime']>>([
-  ['resume-demo-thesis-owner', {
-    credentialSource: 'native',
-    model: 'claude-opus-4-6',
-    reasoningEffort: 'high',
-  }],
-])
+import type { TakeoverRequest } from '../../hooks/useSessionTakeovers'
+import { demoHarnessSourceCandidate, demoProjectUpdatesReady } from './updates'
 
-const demoManagerSession = {
-  id: 'demo-manager-session',
-  resumeId: 'demo-resume-manager',
-  wsId: 'workspace-manager',
+// Isolated setup-recovery walkthrough: ?workspaceSetup=failed|preparing|read-error.
+let demoSetupScenario = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('workspaceSetup') : null
+function demoProjectSetup() {
+  return { schemaVersion: 1, pending: demoSetupScenario === 'failed' || demoSetupScenario === 'preparing' ? ['auto-quant'] : [],
+    errors: demoSetupScenario === 'failed' ? { 'auto-quant': 'Demo: Workspace source could not be downloaded.' } : {},
+    phase: demoSetupScenario === 'preparing' ? 'preparing' : 'complete' }
+}
+const demoTakeoverPreview = typeof location !== 'undefined' && new URLSearchParams(location.search).has('takeover')
+let demoTakeover: TakeoverRequest | null = null
+let demoTakeoverSeconds = 60
+let demoTakeoverStarted = 0
+function projectDemoTakeover(record: SessionRecord, state: SessionRecord['state'], surface: SessionRecord['surface']) {
+  const index = demoWorkspaces.findIndex(ws => ws.id === record.wsId)
+  const workspace = demoWorkspaces[index]
+  if (workspace) demoWorkspaces[index] = { ...workspace, sessions: workspace.sessions.map(row => row.id === record.id ? { ...row, state, surface, lastActiveAt: new Date().toISOString() } : row) }
+}
+function updateDemoTakeover() {
+  if (!demoTakeover) return
+  if (demoTakeover.state === 'pending' && (demoTakeover.decision === 'approved' || Date.now() >= demoTakeover.deadline)) {
+    const snapshot = findDemoWebSession(demoTakeover.workspaceId, demoTakeover.recordId)
+    if (snapshot && snapshot.phase !== 'idle') { demoTakeover.blocker = 'working'; return }
+    demoTakeover.state = 'running'; demoTakeoverStarted = Date.now()
+    const record = demoWorkspaces.find(ws => ws.id === demoTakeover!.workspaceId)?.sessions.find(row => row.id === demoTakeover!.recordId)
+    if (record) { demoResumedSessions.set(webKey(record.wsId, record.id), { ...record }); projectDemoTakeover(record, 'running', 'headless') }
+    demoTakeover.decision ??= 'idle-timeout'
+  }
+  if (demoTakeover.state === 'running' && Date.now() - demoTakeoverStarted >= 12000) {
+    demoTakeover.state = 'completed'
+    const record = demoWorkspaces.find(ws => ws.id === demoTakeover!.workspaceId)?.sessions.find(row => row.id === demoTakeover!.recordId)
+    if (record) projectDemoTakeover(record, 'paused', 'webpi')
+  }
+}
+
+const demoInterruptedSessions = new Set<string>()
+const demoSessionBlocks = new Map<string, SessionBlock[]>()
+let demoCooldownSeconds = 600
+if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('sessionFault')) {
+  demoSessionBlocks.set('demo-chat-headless-claude', [{ id: 'demo-fault', executionId: 'demo-failed-execution', kind: 'execution-fault', createdAt: Date.now(), actor: { kind: 'system', entry: 'session-failure-policy' }, reason: 'Three consecutive executions failed.' }])
+}
+const demoSessionPresence = new Map<string, 'active' | 'archived' | 'deleted'>()
+
+
+let demoCommanderSession: SessionRecord & { pid: number; startedAt: number } = {
+  id: 'demo-commander-session',
+  resumeId: 'demo-resume-commander',
+  wsId: 'commander',
   agent: 'pi',
   name: 'p1',
   createdAt: new Date().toISOString(),
@@ -48,11 +97,13 @@ const demoManagerSession = {
   surface: 'webpi' as const,
   pid: 0,
   startedAt: Date.now(),
-  title: 'Audit the active Workspace floor',
+  title: 'Commander',
 }
 
-let demoManagerMessages: unknown[] = []
+let demoCommanderInitialized = false
+let demoCommanderMessages: WebConversationMessage[] = []
 let demoQuickChatSequence = 0
+const demoResumedSessions = new Map<string, SessionRecord>()
 let demoWorkspaceCreateSequence = 0
 let demoAutoQuantDefaultWorkspaceId: string | null = DEMO_AUTO_QUANT_WORKSPACE_ID
 let demoAutoPredictionDefaultWorkspaceId: string | null = DEMO_AUTO_PREDICTION_WORKSPACE_ID
@@ -70,23 +121,30 @@ export function resetDemoWorkspaceCreateState(): void {
   demoAutoPredictionDefaultWorkspaceId = DEMO_AUTO_PREDICTION_WORKSPACE_ID
 }
 
-function webPiKey(wsId: string, sessionId: string): string {
+function webKey(wsId: string, sessionId: string): string {
   return `${wsId}::${sessionId}`
 }
 
-function createSeededWebPiSessions(): Map<string, WebPiSnapshot> {
-  return new Map(demoWebPiSeeds.map((seed) => [
-    webPiKey(seed.wsId, seed.sessionId),
-    createDemoWebPiSnapshot(seed),
+function createSeededWebSessions(): Map<string, WebSessionSnapshot> {
+  return new Map(demoWebSeeds.map((seed) => [
+    webKey(seed.wsId, seed.sessionId),
+    createDemoWebSnapshot(seed),
   ]))
 }
 
-let demoWebPiSessions = createSeededWebPiSessions()
+let demoWebSessions = createSeededWebSessions()
+let demoWebRequestSequence = 0
 
-export function resetDemoWorkspaceWebPiState(): void {
-  demoManagerMessages = []
+export function resetDemoWorkspaceWebState(): void {
+  demoInterruptedSessions.clear(); demoSessionBlocks.clear(); demoCooldownSeconds = 600
+  demoTakeover = null; demoTakeoverSeconds = 60; demoTakeoverStarted = 0;
+  demoReplyStreams.clear()
+  demoSessionPresence.clear()
+  demoCommanderInitialized = false
+  demoCommanderMessages = []
   demoQuickChatSequence = 0
-  demoWebPiSessions = createSeededWebPiSessions()
+  demoWebRequestSequence = 0
+  demoWebSessions = createSeededWebSessions()
   demoResumeRuntimes.clear()
   demoResumeRuntimes.set('resume-demo-thesis-owner', {
     credentialSource: 'native',
@@ -97,37 +155,51 @@ export function resetDemoWorkspaceWebPiState(): void {
     const workspace = demoWorkspaces[index]!
     demoWorkspaces[index] = {
       ...workspace,
-      sessions: workspace.sessions.filter((session) =>
+      sessions: workspace.sessions.map((session) => demoResumedSessions.get(webKey(workspace.id, session.id)) ?? session).filter((session) =>
         !session.id.startsWith('demo-quick-chat-')
         && !session.id.startsWith('run-demo-resume-')),
     }
   }
+  demoResumedSessions.clear()
 }
 
-function setDemoWebPiSession(seed: DemoWebPiSeed): WebPiSnapshot {
-  const snapshot = createDemoWebPiSnapshot(seed)
-  demoWebPiSessions.set(webPiKey(seed.wsId, seed.sessionId), snapshot)
+function setDemoWebSession(seed: DemoWebSeed): WebSessionSnapshot {
+  const snapshot = createDemoWebSnapshot(seed)
+  demoWebSessions.set(webKey(seed.wsId, seed.sessionId), snapshot)
   return snapshot
 }
 
-function findDemoWebPiSession(wsId: string, sessionId: string): WebPiSnapshot | null {
-  return demoWebPiSessions.get(webPiKey(wsId, sessionId)) ?? null
+function findDemoWebSession(wsId: string, sessionId: string): WebSessionSnapshot | null {
+  return demoWebSessions.get(webKey(wsId, sessionId)) ?? null
 }
 
-function ensureDemoWebPiSession(wsId: string, sessionId: string): WebPiSnapshot | null {
-  const existing = findDemoWebPiSession(wsId, sessionId)
+function ensureDemoWebSession(wsId: string, sessionId: string): WebSessionSnapshot | null {
+  const existing = findDemoWebSession(wsId, sessionId)
   if (existing) return existing
   const record = demoWorkspaces
     .find((workspace) => workspace.id === wsId)
-    ?.sessions.find((session) => session.id === sessionId && session.agent === 'pi')
+    ?.sessions.find((session) => session.id === sessionId && session.agent in demoWebCapabilities)
   if (!record) return null
-  return setDemoWebPiSession({
+  return setDemoWebSession({
     wsId,
     sessionId,
     resumeId: record.resumeId,
+    agent: record.agent,
     startedAt: record.startedAt ?? Date.now(),
     messages: [],
   })
+}
+
+function updateDemoWebSession(
+  wsId: string,
+  sessionId: string,
+  patch: (current: WebSessionSnapshot) => Partial<WebSessionSnapshot>,
+): WebSessionSnapshot | null {
+  const current = ensureDemoWebSession(wsId, sessionId)
+  if (!current) return null
+  const next: WebSessionSnapshot = { ...current, ...patch(current), revision: current.revision + 1 }
+  demoWebSessions.set(webKey(wsId, sessionId), next)
+  return next
 }
 
 const DEMO_FILE_MTIME = new Date().toISOString()
@@ -174,22 +246,94 @@ function demoDirectoryListing(workspaceId: string, requestedPath: string) {
   }
 }
 
-function appendDemoWebPiMessages(
+
+const demoReplyStreams = new Map<string, { text: string; startedAt: number; emitted: number }>()
+
+function advanceDemoReply(wsId: string, sessionId: string): WebSessionSnapshot | null {
+  const key = webKey(wsId, sessionId)
+  const stream = demoReplyStreams.get(key)
+  if (!stream) return findDemoWebSession(wsId, sessionId)
+  const count = Math.min(stream.text.length, Math.floor(Math.max(0, Date.now() - stream.startedAt - 200) / 4))
+  if (count === stream.emitted) return findDemoWebSession(wsId, sessionId)
+  stream.emitted = count
+  const message = { role: 'assistant' as const, content: [{ type: 'text' as const, text: stream.text.slice(0, count) }] }
+  if (count === stream.text.length) {
+    demoReplyStreams.delete(key)
+    return appendDemoWebMessages(wsId, sessionId, [message])
+  }
+  return updateDemoWebSession(wsId, sessionId, () => ({ streamingMessage: message }))
+}
+
+function appendDemoWebMessages(
   wsId: string,
   sessionId: string,
-  messages: readonly unknown[],
-): WebPiSnapshot | null {
-  const current = ensureDemoWebPiSession(wsId, sessionId)
-  if (!current) return null
-  const next: WebPiSnapshot = {
-    ...current,
+  messages: readonly WebConversationMessage[],
+): WebSessionSnapshot | null {
+  return updateDemoWebSession(wsId, sessionId, (current) => ({
     phase: 'idle',
     messages: [...current.messages, ...messages],
     streamingMessage: null,
-    revision: current.revision + 1,
+    requests: [],
+  }))
+}
+
+// Runtimes that ask before running tools pause on the first prompt with a
+// pending permission request; the user's answer decides how the turn ends.
+function startDemoWebTurn(wsId: string, sessionId: string, message: string): WebSessionSnapshot | null {
+  const current = ensureDemoWebSession(wsId, sessionId)
+  if (!current) return null
+  const workflowReply = demoChatWorkflowReply(message)
+  if (workflowReply) {
+    demoReplyStreams.set(webKey(wsId, sessionId), { text: workflowReply, startedAt: Date.now(), emitted: 0 })
+    return updateDemoWebSession(wsId, sessionId, current => ({
+      phase: 'working',
+      messages: [...current.messages, { role: 'user', content: message }],
+      streamingMessage: { role: 'assistant', content: [{ type: 'text', text: '' }] },
+      requests: [],
+    }))
   }
-  demoWebPiSessions.set(webPiKey(wsId, sessionId), next)
-  return next
+  if (!demoWebCapabilities[current.agent]?.permissionPrompts) {
+    return appendDemoWebMessages(wsId, sessionId, demoWebFollowUp(current.agent, message))
+  }
+  const requestId = `demo-web-request-${++demoWebRequestSequence}`
+  if (current.agent === 'codex' && /ask me/i.test(message)) {
+    return updateDemoWebSession(wsId, sessionId, () => ({
+      phase: 'awaiting-input',
+      messages: [...current.messages, { role: 'user', content: message }],
+      streamingMessage: null,
+      requests: [{ id: requestId, kind: 'question', title: 'Project name', description: 'What should we call this project?', options: [], allowText: true, createdAt: Date.now() }],
+    }))
+  }
+  return updateDemoWebSession(wsId, sessionId, () => ({
+    phase: 'awaiting-input',
+    messages: [...current.messages, { role: 'user', content: message }],
+    streamingMessage: demoWebPendingToolCall(requestId),
+    requests: [demoWebPermissionRequest(current.agent, requestId)],
+  }))
+}
+
+function answerDemoWebRequest(
+  wsId: string,
+  sessionId: string,
+  requestId: string,
+  optionId: string,
+  text?: string,
+): WebSessionSnapshot | null | 'unknown_request' | 'unknown_option' {
+  const current = findDemoWebSession(wsId, sessionId)
+  if (!current) return null
+  const request = current.requests.find((entry) => entry.id === requestId)
+  if (!request) return 'unknown_request'
+  if (text !== undefined) {
+    if (request.kind !== 'question' || !request.allowText || optionId !== '' || !text.trim()) return 'unknown_option'
+    return appendDemoWebMessages(wsId, sessionId, [{ role: 'assistant', content: [{ type: 'text', text: `Project name: ${text}` }] }])
+  }
+  const option = request.options.find((entry) => entry.id === optionId)
+  if (!option) return 'unknown_option'
+  return appendDemoWebMessages(
+    wsId,
+    sessionId,
+    demoWebPermissionOutcome(current.agent, requestId, option.tone === 'allow'),
+  )
 }
 
 // Demo mutations live only for the current MSW worker lifetime. Keeping agent
@@ -207,20 +351,23 @@ function demoAgentConfigBundle(workspaceId: string): AgentConfigBundle {
   }
 }
 
-function demoManagerSnapshot(): WebPiSnapshot {
+function demoCommanderSnapshot(): WebSessionSnapshot {
   return {
-    recordId: demoManagerSession.id,
-    wsId: demoManagerSession.wsId,
-    resumeId: demoManagerSession.resumeId,
+    recordId: demoCommanderSession.id,
+    wsId: demoCommanderSession.wsId,
+    resumeId: demoCommanderSession.resumeId,
+    agent: demoCommanderSession.agent,
+    wire: demoWebWire(demoCommanderSession.agent),
+    nativeSessionId: 'demo-native-commander',
     pid: 0,
-    startedAt: demoManagerSession.startedAt,
+    startedAt: demoCommanderSession.startedAt,
     phase: 'idle' as const,
-    state: null,
-    messages: demoManagerMessages,
+    messages: demoCommanderMessages,
     streamingMessage: null,
+    requests: [],
     error: null,
     stderrTail: '',
-    revision: demoManagerMessages.length,
+    revision: demoCommanderMessages.length,
   }
 }
 
@@ -299,12 +446,20 @@ const demoAgentRuntimeReadiness = {
   checkedAt: '2026-07-08T00:00:00.000Z',
 }
 
+const demoSkillProjection = () => ({
+  injectedVersion: '1.0.0+previous', injectedAt: '2026-07-08T00:00:00.000Z',
+  name: 'alice', enabled: true, installed: true, canonicalPresent: true,
+  customized: true, sourceChanged: true, mirrorDiverged: false,
+  files: ['.agents', '.claude'].map((root) => ({ path: `${root}/skills/alice/SKILL.md`, currentPreview: '# Alice\n\nLocal research instructions.', sourcePreview: '# Alice\n\nProject-provided collaboration and data CLI guidance.', differs: true, truncated: false, unverified: false })),
+})
+
 const demoTemplateUpgradePlan = (workspaceId: string) => ({
   workspaceId,
   template: 'chat',
   fromVersion: '0.1.0',
   toVersion: '0.2.0',
   strategy: 'managed-context' as const,
+  update: { status: 'available' as const, reason: 'newer-release' },
   planDigest: 'demo-template-upgrade-plan',
   source: 'legacy-root-commit' as const,
   blocked: false,
@@ -318,8 +473,9 @@ const demoTemplateUpgradePlan = (workspaceId: string) => ({
       currentTruncated: false, templateTruncated: false,
     },
     {
-      path: '.agents/skills/alice-workspace/SKILL.md', status: 'ready', operation: 'update', canUseTemplate: true,
-      currentPreview: 'Old collaboration guidance.', templatePreview: 'Current collaboration guidance.',
+      path: '.agents/skills/template-research/SKILL.md', status: 'ready', operation: 'update', canUseTemplate: true,
+      currentPreview: 'Old collaboration guidance.\n\nLocal preference.', templatePreview: 'Current collaboration guidance.',
+      mergedPreview: 'Current collaboration guidance.\n\nLocal preference.', mergedTruncated: false,
       currentTruncated: false, templateTruncated: false,
     },
     {
@@ -329,17 +485,54 @@ const demoTemplateUpgradePlan = (workspaceId: string) => ({
       note: 'Changed only in this Workspace; it will stay as-is.',
     },
     {
-      path: '.claude/skills/self-scheduling/SKILL.md', status: 'conflict', operation: 'update', canUseTemplate: true,
+      path: '.claude/skills/template-research/SKILL.md', status: 'conflict', operation: 'update', canUseTemplate: true,
+      basePreview: 'Report scheduled work to the owner.', baseTruncated: false,
       currentPreview: 'Report scheduled work to the owner with the local checklist.',
       templatePreview: 'Report scheduled work to Inbox with a signed artifact.',
       currentTruncated: false, templateTruncated: false,
-      note: 'Both the Workspace and template changed this file.',
+      note: 'Git could not merge these overlapping edits automatically.',
     },
   ],
   summary: { ready: 2, preserved: 1, conflicts: 1, unchanged: 0 },
 })
 
+const demoHarnessConfigs = new Map<string, AliceHarnessConfig>()
+const demoHarnessCommands = { alice: ['rss', 'market', 'analysis', 'peer', 'inbox', 'issue', 'harness'], traderhub: ['equity', 'economy'], 'alice-uta': ['account', 'order'] }
+
 export const workspacesHandlers = [
+  http.get('/api/workspaces/session-takeovers', () => {
+    if (!demoTakeover && demoTakeoverPreview) {
+      demoTakeover = { id: 'demo-takeover', workspaceId: DEMO_CHAT_WORKSPACE_ID, recordId: 'demo-power-session', resumeId: demoWorkspaces.find(ws => ws.id === DEMO_CHAT_WORKSPACE_ID)?.sessions.find(row => row.id === 'demo-power-session')?.resumeId ?? 'demo-resume-power', sessionTitle: 'AI power: from demand to delivery',
+        origin: { kind: 'issue', entry: 'scheduled-issue', workspaceId: DEMO_CHAT_WORKSPACE_ID, issueId: 'scan-open' },
+        requestedAt: Date.now(), deadline: Date.now() + demoTakeoverSeconds * 1000, idleSeconds: demoTakeoverSeconds, state: 'pending' }
+    }
+    updateDemoTakeover()
+    return HttpResponse.json({ requests: demoTakeover ? [demoTakeover] : [], idleSeconds: demoTakeoverSeconds, serverNow: Date.now() })
+  }),
+  http.put('/api/workspaces/session-takeovers/settings', async ({ request }) => {
+    const body = await request.json() as { idleSeconds: number }
+    if (!Number.isInteger(body.idleSeconds) || body.idleSeconds < 10 || body.idleSeconds > 3600) return HttpResponse.json({ error: 'invalid_timeout' }, { status: 400 })
+    demoTakeoverSeconds = body.idleSeconds
+    return HttpResponse.json({ idleSeconds: demoTakeoverSeconds })
+  }),
+  http.post('/api/workspaces/session-takeovers/:requestId/decision', async ({ params, request }) => {
+    const body = await request.json() as { decision: string }
+    if (!['approve', 'reject'].includes(body.decision)) return HttpResponse.json({ error: 'invalid_decision' }, { status: 400 })
+    if (!demoTakeover || demoTakeover.id !== params.requestId || demoTakeover.state !== 'pending') return HttpResponse.json({ error: 'stale_request' }, { status: 409 })
+    demoTakeover.decision = body.decision === 'approve' ? 'approved' : 'rejected'
+    if (body.decision === 'reject') demoTakeover.state = 'rejected'
+    updateDemoTakeover()
+    return HttpResponse.json({ ok: true })
+  }),
+  http.post('/api/workspaces/:id/sessions/:sid/activity', ({ params }) => {
+    if (demoTakeover?.state === 'pending' && demoTakeover.recordId === params.sid && demoTakeover.decision !== 'approved') demoTakeover.deadline = Date.now() + demoTakeover.idleSeconds * 1000
+    return HttpResponse.json({ ok: true })
+  }),
+  http.all('/api/workspaces/agents/:agent/models', ({ params }) => HttpResponse.json({
+    models: demoCredentialPresets[params.agent === 'claude' ? 0 : 1]!.models!.map((model) => ({ ...model, id: ['omp', 'pi', 'opencode'].includes(String(params.agent)) ? `openai/${model.id}` : model.id })),
+    discoverySupported: true, source: 'snapshot', fetchedAt: Date.now(), refreshing: false, error: null,
+  })),
+  ...stickerHandlers,
   http.get('/api/workspaces/auto-quant/default-workspace', () => {
     const workspace = demoAutoQuantDefaultWorkspaceId
       ? demoWorkspaces.find((candidate) =>
@@ -364,6 +557,13 @@ export const workspacesHandlers = [
     }
     demoAutoQuantDefaultWorkspaceId = workspace.id
     return HttpResponse.json({ defaultWorkspaceId: workspace.id, ready: true })
+  }),
+  http.get('/api/workspaces/project-setup', () => demoSetupScenario === 'read-error'
+    ? HttpResponse.json({ error: 'Demo: preparation status unavailable.' }, { status: 503 }) : HttpResponse.json(demoProjectSetup())),
+  http.post('/api/workspaces/project-setup/retry', async () => {
+    await delay(700)
+    demoSetupScenario = null
+    return HttpResponse.json(demoProjectSetup())
   }),
   http.post('/api/workspaces/chat/initialize', () => {
     const workspace = demoWorkspaces.find((candidate) => candidate.template === 'chat')
@@ -416,15 +616,19 @@ export const workspacesHandlers = [
   }),
   http.put('/api/workspaces/terminal-view-attributes', () =>
     HttpResponse.json({ ok: true, changed: true })),
-  http.get('/api/workspaces', () => HttpResponse.json({ workspaces: demoWorkspaces })),
-  http.get('/api/workspaces/manager', () => HttpResponse.json({
-    manager: {
-      id: 'workspace-manager', tag: 'Workspace Manager',
+  http.get('/api/workspaces', () => HttpResponse.json({ workspaces: demoWorkspaces.map(workspace => ({ ...workspace, sessions: workspace.sessions.map(session => ({ ...session, presence: demoSessionPresence.get(webKey(workspace.id, session.resumeId)) ?? session.presence ?? 'active' })) })) })),
+  http.get('/api/workspaces/commander', () => HttpResponse.json({
+    commander: {
+      id: 'commander',
+      tag: 'Commander',
+      initialized: demoCommanderInitialized,
+      session: demoCommanderInitialized ? demoCommanderSession : null,
+      unreadReports: 0,
+      activeWorkers: 0,
       activeWorkspaceCount: demoWorkspaces.length,
-      sessions: demoManagerMessages.length > 0 ? [demoManagerSession] : [],
     },
   })),
-  http.post('/api/workspaces/manager/quick-start', async ({ request }) => {
+  http.post('/api/workspaces/commander/open', async ({ request }) => {
     const body = await request.json().catch(() => ({})) as {
       prompt?: string
       agent?: string
@@ -432,17 +636,26 @@ export const workspacesHandlers = [
       model?: string
       reasoningEffort?: string
     }
-    demoManagerMessages = [
-      { role: 'user', content: body.prompt ?? 'Audit the active Workspace floor.' },
-      { role: 'assistant', content: 'Demo manager: active desks are inventoried and ready for coordination.' },
-    ]
+    demoCommanderInitialized = true
+    if (body.prompt?.trim()) {
+      demoCommanderMessages = [
+        ...demoCommanderMessages,
+        { role: 'user', content: body.prompt.trim() },
+        { role: 'assistant', content: [{ type: 'text', text: 'Demo Commander: active desks are inventoried and ready for delegation.' }] },
+      ]
+    }
     return HttpResponse.json({
-      manager: {
-        id: 'workspace-manager', tag: 'Workspace Manager',
-        activeWorkspaceCount: demoWorkspaces.length, sessions: [demoManagerSession],
+      commander: {
+        id: 'commander',
+        tag: 'Commander',
+        initialized: true,
+        session: demoCommanderSession,
+        unreadReports: 0,
+        activeWorkers: 0,
+        activeWorkspaceCount: demoWorkspaces.length,
       },
-      session: demoManagerSession,
-      snapshot: demoManagerSnapshot(),
+      session: demoCommanderSession,
+      snapshot: demoCommanderSnapshot(),
     }, { status: 201 })
   }),
   http.get('/api/workspaces/departed', () => HttpResponse.json({ workspaces: demoDepartedWorkspaces })),
@@ -586,6 +799,64 @@ export const workspacesHandlers = [
     })
     return HttpResponse.json({ ok: true })
   }),
+  http.get('/api/workspaces/alice-harness/catalog', () => HttpResponse.json({
+    version: '1.0.0+demo-skills',
+    commands: { alice: { rss: ['glob', 'grep', 'read'], harness: ['upgrade'] }, traderhub: { equity: ['profile'] }, 'alice-uta': { account: ['list'] } },
+    skills: [{ name: 'alice', files: [{ path: 'SKILL.md', content: '# Alice\n\nProject-provided collaboration and data CLI guidance.' }] }],
+    workspaces: demoWorkspaces.map((ws) => ({ id: ws.id, name: ws.tag, template: ws.template, projections: [demoSkillProjection()], plan: {
+      ...demoTemplateUpgradePlan(ws.id), template: 'alice-harness',
+      fromVersion: 'unversioned', toVersion: '1.0.0+demo-skills',
+      files: demoTemplateUpgradePlan(ws.id).files.filter((file) => file.path.includes('/skills/')).map((file) => ({ ...file, path: file.path.replace('template-research', 'alice') })),
+      summary: { ready: 1, preserved: 0, conflicts: 1, unchanged: 0 },
+    } })),
+  })),
+  http.get('/api/workspaces/:id/alice-harness/skills/:skill', () => HttpResponse.json(demoSkillProjection())),
+  http.get('/api/workspaces/:id/alice-harness', ({ params }) => HttpResponse.json({
+    appliedVersion: '1.0.0+demo', availableVersion: '1.1.0+demo', runtimeAuthority: 'alice-project',
+    skillDefaults: { alice: true, 'alice-analysis': true, 'alice-uta': true, traderhub: true, 'self-scheduling': true },
+    managedSkillNames: ['alice', 'alice-analysis', 'alice-uta', 'traderhub', 'self-scheduling', 'alice-workspace'],
+    config: demoHarnessConfigs.get(String(params.id)) ?? { schemaVersion: 1, cli: {} },
+    commands: demoHarnessCommands,
+  })),
+  http.put('/api/workspaces/:id/alice-harness/config', async ({ params, request }) => {
+    demoHarnessConfigs.set(String(params.id), await request.json() as AliceHarnessConfig)
+    return HttpResponse.json({ ok: true })
+  }),
+  http.get('/api/workspaces/:id/alice-harness-upgrade', ({ params, request }) => {
+    const action = new URL(request.url).searchParams.get('action')
+    const files = demoSkillProjection().files.map((file) => ({
+      path: file.path, status: action === 'restore' || action === 'install' ? 'ready' : 'conflict',
+      operation: action === 'remove' ? 'remove' : 'update', currentPreview: file.currentPreview,
+      basePreview: '# Alice\n\nPrevious Project guidance.', baseTruncated: false,
+      templatePreview: action === 'remove' ? null : file.sourcePreview,
+      currentTruncated: false, templateTruncated: false, canUseTemplate: true,
+    }))
+    return HttpResponse.json({ plan: {
+      ...demoTemplateUpgradePlan(String(params.id)), template: 'alice-harness',
+      fromVersion: '1.0.0+demo', toVersion: '1.1.0+demo', files,
+      summary: { ready: files.filter((file) => file.status === 'ready').length, preserved: 0, conflicts: files.filter((file) => file.status === 'conflict').length, unchanged: 0 },
+    } })
+  }),
+  http.post('/api/workspaces/:id/alice-harness-upgrade', () => HttpResponse.json({ error: 'demo_read_only', message: 'This recorded preview does not modify Workspace files.' }, { status: 409 })),
+  http.get('/api/workspaces/:id/source-upgrade', ({ params }) => {
+    const workspace = demoWorkspaces.find(candidate => candidate.id === String(params.id))
+    if (!workspace) return HttpResponse.json({ error: 'not_found' }, { status: 404 })
+    if (!workspace.harnessSource) return HttpResponse.json({ error: 'unsupported', message: 'This Workspace does not have a source receipt.' }, { status: 400 })
+    const candidate = workspace.id === DEMO_AUTO_QUANT_WORKSPACE_ID && !demoProjectUpdatesReady ? demoHarnessSourceCandidate : null
+    if (!candidate) return HttpResponse.json({ error: 'no_update', message: 'This Harness Workspace is already on the newest available release.' }, { status: 400 })
+    const blockers = ['active_runtime']
+    return HttpResponse.json({ plan: {
+      workspaceId: workspace.id, template: workspace.template, strategy: 'source-merge',
+      fromVersion: workspace.harnessSource.version, fromCommit: workspace.harnessSource.commit,
+      toVersion: candidate?.toVersion ?? workspace.harnessSource.version,
+      toCommit: candidate?.toCommit ?? workspace.harnessSource.commit,
+      verified: candidate?.verified ?? true, protocolCompatible: true, manifestVersion: 1,
+      planDigest: `demo-source-${workspace.id}`, blocked: blockers.length > 0, blockers,
+      activity: { busy: blockers.length > 0, sessions: [], headless: [] },
+      changedPaths: candidate ? ['harness.json', 'studio/server.ts'] : [], conflictedPaths: [],
+    } })
+  }),
+  http.post('/api/workspaces/:id/source-upgrade', () => HttpResponse.json({ error: 'demo_read_only', message: 'This recorded preview does not modify Workspace files.' }, { status: 409 })),
   http.get('/api/workspaces/:id/template-upgrade', ({ params }) => {
     const workspace = demoWorkspaces.find((candidate) => candidate.id === String(params.id))
     if (!workspace) return HttpResponse.json({ error: 'not_found' }, { status: 404 })
@@ -595,13 +866,18 @@ export const workspacesHandlers = [
           ...demoTemplateUpgradePlan(workspace.id),
           fromVersion: workspace.currentVersion ?? '0.2.0',
           toVersion: workspace.currentVersion ?? '0.2.0',
+          update: { status: 'current', reason: 'same-release' },
           source: 'recorded-baseline',
           files: [],
           summary: { ready: 0, preserved: 0, conflicts: 0, unchanged: 0 },
         },
       })
     }
-    return HttpResponse.json({ plan: demoTemplateUpgradePlan(workspace.id) })
+    const plan = demoTemplateUpgradePlan(workspace.id)
+    if (demoProjectUpdatesReady && workspace.id === DEMO_CHAT_WORKSPACE_ID) {
+      return HttpResponse.json({ plan: { ...plan, files: plan.files.filter(file => file.status !== 'conflict'), summary: { ...plan.summary, conflicts: 0 } } })
+    }
+    return HttpResponse.json({ plan })
   }),
   http.post('/api/workspaces/:id/template-upgrade', async ({ params, request }) => {
     const workspace = demoWorkspaces.find((candidate) => candidate.id === String(params.id))
@@ -624,7 +900,7 @@ export const workspacesHandlers = [
         fromVersion: '0.1.0',
         toVersion: '0.2.0',
         commit: 'd3m0c0de12345678',
-        changedPaths: ['README.md', '.agents/skills/alice-workspace/SKILL.md'],
+        changedPaths: ['README.md', '.agents/skills/alice/SKILL.md'],
         keptPaths: ['AGENTS.md'],
       },
       workspace,
@@ -738,10 +1014,12 @@ export const workspacesHandlers = [
     const mutableWorkspace = workspace as {
       displayName?: string
       description?: string
-      defaultAgent?: string
     }
 
     const body = (await request.json().catch(() => ({}))) as WorkspaceMetadataPatch
+    if ('defaultAgent' in body) {
+      return HttpResponse.json({ error: 'invalid_metadata', message: 'Agent preferences belong in runtime-settings, not metadata' }, { status: 400 })
+    }
     if ('displayName' in body) {
       if (body.displayName == null || body.displayName.trim() === '') {
         delete mutableWorkspace.displayName
@@ -754,13 +1032,6 @@ export const workspacesHandlers = [
         delete mutableWorkspace.description
       } else {
         mutableWorkspace.description = body.description.trim()
-      }
-    }
-    if ('defaultAgent' in body) {
-      if (body.defaultAgent == null || body.defaultAgent.trim() === '') {
-        delete mutableWorkspace.defaultAgent
-      } else {
-        mutableWorkspace.defaultAgent = body.defaultAgent.trim()
       }
     }
     return HttpResponse.json({ workspace })
@@ -796,7 +1067,7 @@ export const workspacesHandlers = [
       version: 3 as const,
       runtime: { interactive: mode('interactive'), headless: mode('headless') },
     }
-    const nextWorkspace = { ...workspace, runtimeSettings: nextSettings }
+    const nextWorkspace = { ...workspace, runtimeSettings: nextSettings, defaultAgent: nextSettings.runtime.interactive.defaultAgent ?? nextSettings.runtime.interactive.recent.agent }
     demoWorkspaces[index] = nextWorkspace
     return HttpResponse.json({ settings: nextSettings, workspace: nextWorkspace })
   }),
@@ -812,14 +1083,14 @@ export const workspacesHandlers = [
       // probe, so present everything as installed (a clean showcase, not a
       // "go install things" prompt).
       agents: [
-        { id: 'claude', displayName: 'Claude Code', installed: true, binPath: '/usr/local/bin/claude', capabilities: { parallelPerCwd: true, resumeLast: false, resumeById: true, transcriptDiscovery: 'fs-watch', headless: true, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['anthropic'], defaultWire: 'anthropic' } } },
-        { id: 'codex', displayName: 'Codex', installed: true, binPath: '/usr/local/bin/codex', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['openai-responses'], defaultWire: 'openai-responses' } } },
-        { id: 'cursor', displayName: 'Cursor Agent', installed: true, binPath: '/usr/local/bin/cursor-agent', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: [], directVendors: ['cursor'] } } },
+        { id: 'claude', displayName: 'Claude Code', installed: true, binPath: '/usr/local/bin/claude', capabilities: { parallelPerCwd: true, resumeLast: false, resumeById: true, transcriptDiscovery: 'fs-watch', headless: true, web: { wire: 'claude-stream-json', permissionPrompts: true, freshSession: true }, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['anthropic'], defaultWire: 'anthropic' } } },
+        { id: 'codex', displayName: 'Codex', installed: true, binPath: '/usr/local/bin/codex', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, web: { wire: 'codex-app-server', permissionPrompts: true, freshSession: true }, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['openai-responses'], defaultWire: 'openai-responses' } } },
+        { id: 'cursor', displayName: 'Cursor Agent', installed: true, binPath: '/usr/local/bin/cursor-agent', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, web: { wire: 'acp', permissionPrompts: true, freshSession: true }, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: [], directVendors: ['cursor'] } } },
         { id: 'agy', displayName: 'Antigravity', installed: true, binPath: '/usr/local/bin/agy', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['google-generative-ai'], defaultWire: 'google-generative-ai' } } },
-        { id: 'grok', displayName: 'Grok Build', installed: true, binPath: '/usr/local/bin/grok', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['openai-chat', 'openai-responses'], defaultWire: 'openai-chat' } } },
-        { id: 'omp', displayName: 'Oh My Pi', installed: true, binPath: '/usr/local/bin/omp', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['google-generative-ai', 'openai-chat', 'anthropic', 'openai-responses'], defaultWire: 'openai-chat', vendorPolicies: { minimax: { wirePreference: ['anthropic'], legacyRequestedWireFallbacks: { 'openai-chat': 'anthropic' } } }, modelRegistration: { contextWindow: true, reasoning: true } } } },
-        { id: 'opencode', displayName: 'opencode', installed: true, binPath: '/usr/local/bin/opencode', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['google-generative-ai', 'openai-chat', 'anthropic', 'openai-responses'], defaultWire: 'openai-chat', vendorPolicies: { minimax: { wirePreference: ['anthropic'], legacyRequestedWireFallbacks: { 'openai-chat': 'anthropic' } } }, modelRegistration: { contextWindow: true, reasoning: true, effortVariants: true } } } },
-        { id: 'pi', displayName: 'Pi', installed: true, binPath: '/usr/local/bin/pi', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'none', headless: true, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['google-generative-ai', 'openai-chat', 'anthropic', 'openai-responses'], defaultWire: 'openai-chat', vendorPolicies: { minimax: { wirePreference: ['anthropic'], legacyRequestedWireFallbacks: { 'openai-chat': 'anthropic' } } }, modelRegistration: { contextWindow: true, reasoning: true } } } },
+        { id: 'grok', displayName: 'Grok Build', installed: true, binPath: '/usr/local/bin/grok', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, web: { wire: 'acp', permissionPrompts: true, freshSession: true }, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['openai-chat', 'openai-responses'], defaultWire: 'openai-chat' } } },
+        { id: 'omp', displayName: 'Oh My Pi', installed: true, binPath: '/usr/local/bin/omp', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, web: { wire: 'pi-rpc', permissionPrompts: false, freshSession: true }, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['google-generative-ai', 'openai-chat', 'anthropic', 'openai-responses'], defaultWire: 'openai-chat', vendorPolicies: { minimax: { wirePreference: ['anthropic'], legacyRequestedWireFallbacks: { 'openai-chat': 'anthropic' } } }, modelRegistration: { contextWindow: true, reasoning: true } } } },
+        { id: 'opencode', displayName: 'opencode', installed: true, binPath: '/usr/local/bin/opencode', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'subprocess', headless: true, web: { wire: 'acp', permissionPrompts: true, freshSession: true }, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['google-generative-ai', 'openai-chat', 'anthropic', 'openai-responses'], defaultWire: 'openai-chat', vendorPolicies: { minimax: { wirePreference: ['anthropic'], legacyRequestedWireFallbacks: { 'openai-chat': 'anthropic' } } }, modelRegistration: { contextWindow: true, reasoning: true, effortVariants: true } } } },
+        { id: 'pi', displayName: 'Pi', installed: true, binPath: '/usr/local/bin/pi', capabilities: { parallelPerCwd: true, resumeLast: true, resumeById: true, transcriptDiscovery: 'none', headless: true, web: { wire: 'pi-rpc', permissionPrompts: false, freshSession: true }, aiProvider: { credentialSource: 'runtime-or-workspace', wirePreference: ['google-generative-ai', 'openai-chat', 'anthropic', 'openai-responses'], defaultWire: 'openai-chat', vendorPolicies: { minimax: { wirePreference: ['anthropic'], legacyRequestedWireFallbacks: { 'openai-chat': 'anthropic' } } }, modelRegistration: { contextWindow: true, reasoning: true } } } },
       ],
     }),
   ),
@@ -927,6 +1198,15 @@ export const workspacesHandlers = [
   http.get('/api/workspaces/:id/git/status', () =>
     HttpResponse.json({ branch: 'main', clean: true, files: [] }),
   ),
+  http.get('/api/workspaces/:id/cli/:export/manifest', ({ params }) => {
+    const binary = params.export === 'data' ? 'alice' : params.export === 'traderhub' ? 'traderhub' : 'alice-uta'
+    const policy = demoHarnessConfigs.get(String(params.id))?.cli[binary]
+    const groups = policy?.enabled === false ? [] : demoHarnessCommands[binary].filter((group) => policy?.groups?.[group] !== false)
+    return HttpResponse.json({
+      export: params.export, description: 'Demonstration command catalog',
+      groups: Object.fromEntries(groups.map((group) => [group, { show: { description: 'Demonstration command. Production uses the live registry.', schema: { type: 'object', properties: {} } } }])),
+    })
+  }),
   http.get('/api/workspaces/:id/files', ({ params, request }) => {
     const path = new URL(request.url).searchParams.get('path') ?? ''
     const listing = demoDirectoryListing(String(params.id), path)
@@ -937,6 +1217,20 @@ export const workspacesHandlers = [
       )
     }
     return HttpResponse.json(listing)
+  }),
+  http.get('/api/workspaces/:id/content', ({ request }) => {
+    const url = new URL(request.url)
+    const path = url.searchParams.get('path') ?? ''
+    if (path === 'demo/autoquant-studio.html') return HttpResponse.json({ path, size: 0 })
+    if (path === 'sticker/wave.png') {
+      const bytes = Uint8Array.from(atob(stickerWave.base64), char => char.charCodeAt(0))
+      if (url.searchParams.get('metadata') === '1') return HttpResponse.json({ path, size: bytes.length })
+      return new HttpResponse(bytes, { headers: { 'Content-Type': stickerWave.mime } })
+    }
+    const content = demoWorkspaceFiles[path]
+    if (content == null) return HttpResponse.json({ error: 'file_not_found' }, { status: 404 })
+    if (url.searchParams.get('metadata') === '1') return HttpResponse.json({ path, size: content.length })
+    return new HttpResponse(content, { headers: { 'Content-Type': 'application/octet-stream' } })
   }),
   http.get('/api/workspaces/:id/file', ({ request }) => {
     const url = new URL(request.url)
@@ -962,9 +1256,7 @@ export const workspacesHandlers = [
     const resumeId = String(params.resumeId)
     const workspace = demoWorkspaces.find((candidate) =>
       candidate.sessions.some((session) => session.resumeId === resumeId),
-    ) ?? (resumeId === 'resume-demo-thesis-owner'
-      ? demoWorkspaces.find((candidate) => candidate.id === DEMO_AUTO_QUANT_WORKSPACE_ID)
-      : undefined)
+    )
     if (!workspace) return HttpResponse.json({ error: 'not_found' }, { status: 404 })
     const session = workspace.sessions.find((candidate) => candidate.resumeId === resumeId)
     return HttpResponse.json({
@@ -1017,7 +1309,7 @@ export const workspacesHandlers = [
     demoResumeRuntimes.set(resumeId, runtime)
     return HttpResponse.json({
       resumeId,
-      agent: resumeId === 'resume-demo-thesis-owner' ? 'claude' : 'pi',
+      agent: demoWorkspaces.find(ws => ws.id === String(params.id))?.sessions.find(session => session.resumeId === resumeId)?.agent ?? 'pi',
       runtime,
     })
   }),
@@ -1028,31 +1320,16 @@ export const workspacesHandlers = [
     if (presence !== 'active' && presence !== 'archived' && presence !== 'deleted') {
       return HttpResponse.json({ error: 'invalid_presence' }, { status: 400 })
     }
-    demoSessionPresence.set(resumeId, presence)
+    demoSessionPresence.set(webKey(String(params.id), resumeId), presence)
     return HttpResponse.json({ resumeId, presence, lifecycle: 'active' })
   }),
-  http.get('/api/workspaces/:id/resumes', ({ params }) => {
+  http.get('/api/workspaces/:id/resumes', ({ params, request }) => {
+    const requestedResume = new URL(request.url).searchParams.get('resumeId')
     const wsId = String(params.id)
-    if (wsId === DEMO_AUTO_QUANT_WORKSPACE_ID) {
-      return HttpResponse.json({
-        workspace: { id: wsId, tag: 'auto-quant' },
-        sessions: [{
-          resumeId: 'resume-demo-thesis-owner', agent: 'claude',
-          createdAt: Date.now() - 86_400_000, updatedAt: Date.now() - 60_000,
-          lifecycle: 'active', resumable: true, active: false,
-          runtime: demoResumeRuntimes.get('resume-demo-thesis-owner'),
-          latestExecution: {
-            taskId: 'demo-thesis-owner-run', status: 'done',
-            startedAt: Date.now() - 180_000,
-            finishedAt: Date.now() - 60_000,
-            assistantPreview: 'Reviewed the active thesis invalidation rules.',
-          },
-        }],
-      })
-    }
     const workspace = demoWorkspaces.find((candidate) => candidate.id === wsId)
     const sessions: Array<{
       resumeId: string
+      displayName?: string
       agent: string
       createdAt: number
       updatedAt: number
@@ -1077,6 +1354,7 @@ export const workspacesHandlers = [
       }
     }> = (workspace?.sessions ?? []).map((session) => ({
       resumeId: session.resumeId,
+      displayName: session.displayName,
       agent: session.agent,
       createdAt: Date.parse(session.createdAt),
       updatedAt: Date.parse(session.lastActiveAt),
@@ -1095,6 +1373,11 @@ export const workspacesHandlers = [
             },
           }),
     }))
+    if (demoTakeover && demoTakeover.workspaceId === wsId && ['running', 'completed'].includes(demoTakeover.state)) {
+      const row = sessions.find(session => session.resumeId === demoTakeover!.resumeId)
+      if (row) row.latestExecution = { taskId: 'demo-takeover-run', status: demoTakeover.state === 'running' ? 'running' : 'done', startedAt: demoTakeoverStarted, issueId: demoTakeover.origin.issueId,
+        ...(demoTakeover.state === 'completed' ? { finishedAt: demoTakeoverStarted + 12000 } : {}) }
+    }
     if (wsId === DEMO_CHAT_WORKSPACE_ID) {
       const completedHeadless = sessions.find(
         (session) => session.resumeId === 'resume-demo-headless-colleague',
@@ -1114,8 +1397,9 @@ export const workspacesHandlers = [
       if (runningHeadless) {
         runningHeadless.latestExecution = {
           taskId: 'demo-headless-running',
-          status: 'running',
-          startedAt: Date.now() - 30_000,
+          status: runningHeadless.active ? 'running' : 'interrupted',
+          ...(!runningHeadless.active ? { finishedAt: runningHeadless.updatedAt } : {}),
+          startedAt: runningHeadless.createdAt,
           issueId: 'scan-open',
         }
       }
@@ -1150,9 +1434,9 @@ export const workspacesHandlers = [
     }
     return HttpResponse.json({
       workspace: { id: wsId, tag: workspace?.tag ?? wsId },
-      sessions: sessions.map((session) => {
-        const presence = demoSessionPresence.get(session.resumeId) ?? session.presence
-        return presence && presence !== 'active' ? { ...session, presence } : session
+      sessions: sessions.filter((session) => !requestedResume || session.resumeId === requestedResume).map((session) => {
+        const presence = demoSessionPresence.get(webKey(wsId, session.resumeId)) ?? session.presence
+        return { ...session, presence: presence ?? 'active' }
       }),
     })
   }),
@@ -1186,11 +1470,13 @@ export const workspacesHandlers = [
   }),
 
   // Quick-chat launch — honor an explicit Chat Workspace target and otherwise
-  // reuse the recent demo Chat workspace. Pi launches use the real WebPi UI
-  // with a recorded native-message response; other runtimes retain the TUI
-  // placeholder so visitors can still see that OpenAlice is multi-runtime.
+  // reuse the recent demo Chat workspace. Runtimes with a structured protocol
+  // open in the real Web conversation UI with a recorded response; runtimes
+  // without one keep the TUI placeholder so visitors still see that OpenAlice
+  // is multi-runtime.
   http.post('/api/workspaces/quick-chat', async ({ request }) => {
     const body = (await request.json().catch(() => null)) as {
+      surface?: unknown
       prompt?: unknown
       agent?: unknown
       targetWsId?: unknown
@@ -1223,7 +1509,8 @@ export const workspacesHandlers = [
     const prefix = ({ claude: 'c', codex: 'x', grok: 'g', omp: 'om', opencode: 'o', pi: 'p' } as Record<string, string>)[agent]
       ?? agent.slice(0, 1)
     const name = `${prefix}${ws.sessions.filter((session) => session.agent === agent).length + 1}`
-    const surface = agent === 'pi' ? 'webpi' as const : 'terminal' as const
+    if (body?.surface === 'webpi' && !(agent in demoWebCapabilities)) return HttpResponse.json({ error: 'unsupported_surface' }, { status: 400 })
+    const surface = body?.surface === 'terminal' ? 'terminal' as const : agent in demoWebCapabilities ? 'webpi' as const : 'terminal' as const
     const record: SessionRecord = {
       id: sessionId,
       wsId: ws.id,
@@ -1236,7 +1523,7 @@ export const workspacesHandlers = [
       resumeId,
       pid: 0,
       startedAt,
-      title: prompt,
+      title: demoChatWorkflowTitle(prompt) ?? prompt,
     }
     const updatedWorkspace = {
       ...ws,
@@ -1246,13 +1533,15 @@ export const workspacesHandlers = [
     demoWorkspaces[workspaceIndex] = updatedWorkspace
 
     if (surface === 'webpi') {
-      setDemoWebPiSession({
+      setDemoWebSession({
         wsId: ws.id,
         sessionId,
         resumeId,
+        agent,
         startedAt,
-        messages: demoWebPiFollowUp(prompt),
+        messages: [],
       })
+      startDemoWebTurn(ws.id, sessionId, prompt)
     }
     return HttpResponse.json(
       {
@@ -1265,14 +1554,24 @@ export const workspacesHandlers = [
           startedAt,
           agent,
           resumeId,
-          title: prompt,
+          title: demoChatWorkflowTitle(prompt) ?? prompt,
           surface,
         },
       },
       { status: 201 },
     )
   }),
-  http.post('/api/workspaces/:id/sessions/:sid/pause', () => HttpResponse.json(true)),
+  http.post('/api/workspaces/:id/sessions/:sid/pause', ({ params }) => {
+    const workspace = demoWorkspaces.find(row => row.id === String(params.id))
+    const session = workspace?.sessions.find(row => row.id === String(params.sid))
+    if (!workspace || !session) return HttpResponse.json({ error: 'not_found' }, { status: 404 })
+    const key = webKey(workspace.id, session.id)
+    if (!demoResumedSessions.has(key)) demoResumedSessions.set(key, session)
+    demoReplyStreams.delete(key)
+    updateDemoWebSession(workspace.id, session.id, () => ({ phase: 'idle', streamingMessage: null, requests: [] }))
+    demoWorkspaces[demoWorkspaces.indexOf(workspace)] = { ...workspace, sessions: workspace.sessions.map(row => row.id === session.id ? { ...row, state: 'paused' as const, pid: null } : row) }
+    return HttpResponse.json(true)
+  }),
   http.put('/api/workspaces/:id/sessions/:sid/runtime', async ({ params, request }) => {
     const workspaceIndex = demoWorkspaces.findIndex((candidate) => candidate.id === String(params.id))
     const workspace = workspaceIndex >= 0 ? demoWorkspaces[workspaceIndex] : undefined
@@ -1311,7 +1610,28 @@ export const workspacesHandlers = [
     }
     return HttpResponse.json({ session: updatedSession })
   }),
-  http.post('/api/workspaces/:id/sessions/:sid/resume', () => HttpResponse.json(null)),
+  http.post('/api/workspaces/:id/sessions/:sid/resume', ({ params }) => {
+    const workspace = demoWorkspaces.find((candidate) => candidate.id === String(params.id))
+    const session = workspace?.sessions.find((candidate) => candidate.id === String(params.sid))
+    if (!workspace || !session) {
+      return HttpResponse.json({ error: 'not_found', message: 'This demo Session is unavailable.' }, { status: 404 })
+    }
+    const key = webKey(workspace.id, session.id)
+    if (!demoResumedSessions.has(key)) demoResumedSessions.set(key, session)
+    // Demo never starts a PTY; pid 0 represents the existing terminal preview.
+    const updated: SessionRecord = {
+      ...session, state: 'running', surface: 'terminal', pid: 0,
+      startedAt: session.state === 'running' ? (session.startedAt ?? Date.now()) : Date.now(),
+      lastActiveAt: new Date().toISOString(),
+    }
+    const index = demoWorkspaces.indexOf(workspace)
+    demoWorkspaces[index] = { ...workspace, sessions: workspace.sessions.map((row) => row.id === session.id ? updated : row) }
+    return HttpResponse.json({
+      sessionId: updated.id, wsId: workspace.id, name: updated.name,
+      pid: updated.pid, startedAt: updated.startedAt, agent: updated.agent,
+      resumeId: updated.resumeId, title: updated.title ?? null, surface: 'terminal',
+    })
+  }),
   http.delete('/api/workspaces/:id/sessions/:sid', ({ params }) => {
     const wsId = String(params.id)
     const sessionId = String(params.sid)
@@ -1323,61 +1643,164 @@ export const workspacesHandlers = [
         sessions: workspace.sessions.filter((session) => session.id !== sessionId),
       }
     }
-    demoWebPiSessions.delete(webPiKey(wsId, sessionId))
+    demoWebSessions.delete(webKey(wsId, sessionId))
     return HttpResponse.json(true)
+  }),
+  http.get('/api/workspaces/:id/sessions/:sid/control', ({ params }) => {
+    const record = demoWorkspaces.find(ws => ws.id === String(params.id))?.sessions.find(row => row.id === String(params.sid))
+    if (!record) return HttpResponse.json({ error: 'not_found' }, { status: 404 })
+    return HttpResponse.json({ execution: record.state === 'running' ? {
+      executionId: `demo-execution-${record.id}`, phase: 'running', surface: record.surface, requestedAt: Date.parse(record.createdAt),
+      origin: { kind: 'issue', entry: 'scheduled-issue' }, configuration: { credentialSource: 'native' },
+    } : null, blocks: (demoSessionBlocks.get(record.id) ?? []).filter(row => !row.expiresAt || row.expiresAt > Date.now()), cooldownSeconds: demoCooldownSeconds, serverNow: Date.now() })
+  }),
+  http.post('/api/workspaces/:id/sessions/:sid/interrupt', async ({ params, request }) => {
+    const record = demoWorkspaces.find(ws => ws.id === String(params.id))?.sessions.find(row => row.id === String(params.sid))
+    const body = await request.json() as { executionId: string }
+    if (!record || body.executionId !== `demo-execution-${record.id}`) return HttpResponse.json({ message: 'Execution changed' }, { status: 409 })
+    if (record.state !== 'running') return HttpResponse.json({ stopped: false })
+    demoSessionBlocks.set(record.id, [...(demoSessionBlocks.get(record.id) ?? []), { id: `cooldown-${record.id}`, executionId: body.executionId, kind: 'user-cooldown', reason: 'User interrupted this Session', actor: { kind: 'user', entry: 'session-interrupt' }, createdAt: Date.now(), expiresAt: Date.now() + demoCooldownSeconds * 1000 }])
+    if (!demoResumedSessions.has(webKey(record.wsId, record.id))) demoResumedSessions.set(webKey(record.wsId, record.id), { ...record })
+    demoInterruptedSessions.add(record.id)
+    projectDemoTakeover(record, 'paused', record.surface)
+    if (demoTakeover?.recordId === record.id) demoTakeover.state = 'canceled'
+    return HttpResponse.json({ stopped: true })
+  }),
+  http.post('/api/workspaces/:id/sessions/:sid/blocks/:blockId/release', ({ params }) => {
+    const id = String(params.sid)
+    demoSessionBlocks.set(id, (demoSessionBlocks.get(id) ?? []).filter(row => row.id !== String(params.blockId)))
+    return HttpResponse.json({ ok: true })
+  }),
+  http.put('/api/workspaces/session-controls/settings', async ({ request }) => {
+    const body = await request.json() as { cooldownSeconds: number }
+    if (!Number.isInteger(body.cooldownSeconds) || body.cooldownSeconds < 10 || body.cooldownSeconds > 86400) return HttpResponse.json({ message: 'Invalid cooldown' }, { status: 400 })
+    demoCooldownSeconds = body.cooldownSeconds
+    return HttpResponse.json({ ok: true })
+  }),
+  http.get('/api/workspaces/:id/sessions/:sid/executions', ({ params }) => {
+    const record = demoWorkspaces.find(workspace => workspace.id === String(params.id))?.sessions.find(session => session.id === String(params.sid))
+      ?? (demoCommanderSession.wsId === String(params.id) && demoCommanderSession.id === String(params.sid) ? demoCommanderSession : undefined)
+    if (!record) return HttpResponse.json({ error: 'not_found' }, { status: 404 })
+    const startedAt = Date.parse(record.createdAt)
+    return HttpResponse.json({ executions: [{
+      executionId: `demo-execution-${record.id}`, phase: demoInterruptedSessions.has(record.id) ? 'interrupted' : record.state === 'running' ? 'running' : 'ended',
+      surface: record.surface ?? 'terminal', requestedAt: startedAt, startedAt,
+      ...(record.state === 'paused' ? { finishedAt: Date.parse(record.lastActiveAt), reason: demoInterruptedSessions.has(record.id) ? 'user-interrupted' : 'user-pause' } : {}),
+      origin: { kind: 'user', entry: 'quick-start' },
+      configuration: { credentialSource: record.runtime?.credentialSource ?? 'native', model: record.runtime?.model, effort: record.runtime?.reasoningEffort },
+    }] })
   }),
   http.get('/api/workspaces/:id/sessions/:sid/diagnostics', () =>
     HttpResponse.json({ status: 'demo' }),
   ),
-  http.post('/api/workspaces/:id/sessions/:sid/webpi/open', ({ params }) => {
+  http.post('/api/workspaces/:id/sessions/:sid/web/open', async ({ params, request }) => {
     const wsId = String(params.id)
     const sessionId = String(params.sid)
-    const snapshot = wsId === demoManagerSession.wsId && sessionId === demoManagerSession.id
-      ? demoManagerSnapshot()
-      : ensureDemoWebPiSession(wsId, sessionId)
+    const update = await request.json().catch(() => null) as PausedSessionRuntimeUpdate | null
+    const runtime = update ? {
+      credentialSource: update.credentialSource,
+      ...(update.credentialSlug ? { credentialSlug: update.credentialSlug } : {}),
+      ...(update.model ? { model: update.model } : {}),
+      ...(update.reasoningEffort ? { reasoningEffort: update.reasoningEffort } : {}),
+    } : undefined
+    if (wsId === demoCommanderSession.wsId && sessionId === demoCommanderSession.id) {
+      if (runtime) demoCommanderSession = { ...demoCommanderSession, runtime }
+      return HttpResponse.json({ snapshot: demoCommanderSnapshot() })
+    }
+    const record = demoWorkspaces
+      .find((workspace) => workspace.id === wsId)
+      ?.sessions.find((session) => session.id === sessionId)
+    if (record && !(record.agent in demoWebCapabilities)) {
+      return HttpResponse.json({
+        error: 'unsupported_surface',
+        message: `${record.agent} has no Web conversation surface; open it in the terminal instead`,
+      }, { status: 409 })
+    }
+    if (record && runtime) {
+      const workspace = demoWorkspaces.find(workspace => workspace.id === wsId)!
+      demoWorkspaces.splice(demoWorkspaces.indexOf(workspace), 1, { ...workspace, sessions: workspace.sessions.map(session => session.id === sessionId ? {
+        ...session, runtime,
+      } : session) })
+    }
+    const snapshot = ensureDemoWebSession(wsId, sessionId)
     return snapshot
       ? HttpResponse.json({ snapshot })
-      : HttpResponse.json({ error: 'webpi_session_not_found' }, { status: 404 })
+      : HttpResponse.json({ error: 'web_session_not_found' }, { status: 404 })
   }),
-  http.get('/api/workspaces/:id/sessions/:sid/webpi', ({ params, request }) => {
+  http.get('/api/workspaces/:id/sessions/:sid/web', ({ params, request }) => {
     const wsId = String(params.id)
     const sessionId = String(params.sid)
-    const snapshot = wsId === demoManagerSession.wsId && sessionId === demoManagerSession.id
-      ? demoManagerSnapshot()
-      : findDemoWebPiSession(wsId, sessionId)
-    if (!snapshot) return HttpResponse.json({ error: 'webpi_session_not_found' }, { status: 404 })
+    const snapshot = wsId === demoCommanderSession.wsId && sessionId === demoCommanderSession.id
+      ? demoCommanderSnapshot()
+      : advanceDemoReply(wsId, sessionId)
+    if (!snapshot) return HttpResponse.json({ error: 'web_not_running' }, { status: 409 })
     const revision = Number.parseInt(new URL(request.url).searchParams.get('revision') ?? '', 10)
     return Number.isFinite(revision) && revision === snapshot.revision
-      ? HttpResponse.json({ unchanged: true })
+      ? HttpResponse.json({ unchanged: true, revision: snapshot.revision })
       : HttpResponse.json({ snapshot })
   }),
-  http.post('/api/workspaces/:id/sessions/:sid/webpi/prompt', async ({ params, request }) => {
+  http.post('/api/workspaces/:id/sessions/:sid/web/prompt', async ({ params, request }) => {
     const body = await request.json().catch(() => ({})) as { message?: string }
     const wsId = String(params.id)
     const sessionId = String(params.sid)
     const message = body.message?.trim() ?? ''
-    if (wsId === demoManagerSession.wsId && sessionId === demoManagerSession.id) {
-      demoManagerMessages = [
-        ...demoManagerMessages,
+    if (!message) return HttpResponse.json({ error: 'bad_request', message: 'message is required' }, { status: 400 })
+    if (wsId === demoCommanderSession.wsId && sessionId === demoCommanderSession.id) {
+      demoCommanderMessages = [
+        ...demoCommanderMessages,
         { role: 'user', content: message },
-        { role: 'assistant', content: 'Demo manager: I would inspect the live CLI indexes before changing any desk.' },
+        { role: 'assistant', content: [{ type: 'text', text: 'Demo Commander: I would inspect active Workspaces and delegate heavy work to a worker Thread.' }] },
       ]
-      return HttpResponse.json({ snapshot: demoManagerSnapshot() })
+      return HttpResponse.json({ snapshot: demoCommanderSnapshot() })
     }
-    const snapshot = appendDemoWebPiMessages(wsId, sessionId, demoWebPiFollowUp(message))
+    const current = findDemoWebSession(wsId, sessionId)
+    if (current && (current.phase === 'awaiting-input' || current.phase === 'working')) {
+      return HttpResponse.json({
+        error: 'web_prompt_failed',
+        message: current.phase === 'working' ? 'wait for the current reply or stop it first' : 'answer the pending request before sending another message',
+      }, { status: 409 })
+    }
+    const snapshot = startDemoWebTurn(wsId, sessionId, message)
     return snapshot
       ? HttpResponse.json({ snapshot })
-      : HttpResponse.json({ error: 'webpi_session_not_found' }, { status: 404 })
+      : HttpResponse.json({ error: 'web_not_running' }, { status: 409 })
   }),
-  http.post('/api/workspaces/:id/sessions/:sid/webpi/abort', ({ params }) => {
+  http.post('/api/workspaces/:id/sessions/:sid/web/abort', ({ params }) => {
     const wsId = String(params.id)
     const sessionId = String(params.sid)
-    const snapshot = wsId === demoManagerSession.wsId && sessionId === demoManagerSession.id
-      ? demoManagerSnapshot()
-      : findDemoWebPiSession(wsId, sessionId)
+    if (wsId === demoCommanderSession.wsId && sessionId === demoCommanderSession.id) {
+      return HttpResponse.json({ snapshot: demoCommanderSnapshot() })
+    }
+    demoReplyStreams.delete(webKey(wsId, sessionId))
+    // Aborting mid-request drops the pending question and records the stop.
+    const snapshot = updateDemoWebSession(wsId, sessionId, (current) => ({
+      phase: 'idle',
+      streamingMessage: null,
+      requests: [],
+      messages: current.requests.length > 0 || current.streamingMessage
+        ? [...current.messages, { role: 'notice', text: 'Turn stopped by the user.' }]
+        : current.messages,
+    }))
     return snapshot
       ? HttpResponse.json({ snapshot })
-      : HttpResponse.json({ error: 'webpi_session_not_found' }, { status: 404 })
+      : HttpResponse.json({ error: 'web_not_running' }, { status: 409 })
+  }),
+  http.post('/api/workspaces/:id/sessions/:sid/web/respond', async ({ params, request }) => {
+    const body = await request.json().catch(() => ({})) as { requestId?: unknown; optionId?: unknown; text?: unknown }
+    const wsId = String(params.id)
+    const sessionId = String(params.sid)
+    if (typeof body.requestId !== 'string' || typeof body.optionId !== 'string' || (body.text !== undefined && typeof body.text !== 'string')) {
+      return HttpResponse.json({ error: 'bad_request', message: 'requestId and optionId are required' }, { status: 400 })
+    }
+    const result = answerDemoWebRequest(wsId, sessionId, body.requestId, body.optionId, body.text as string | undefined)
+    if (result === null) return HttpResponse.json({ error: 'web_not_running' }, { status: 409 })
+    if (result === 'unknown_request') {
+      return HttpResponse.json({ error: 'web_respond_failed', message: `no pending request ${body.requestId}` }, { status: 409 })
+    }
+    if (result === 'unknown_option') {
+      return HttpResponse.json({ error: 'web_respond_failed', message: `unknown option ${body.optionId}` }, { status: 409 })
+    }
+    return HttpResponse.json({ snapshot: result })
   }),
 
   http.get('/api/workspaces/:id/agent-config', ({ params }) =>

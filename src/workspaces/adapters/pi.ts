@@ -1,4 +1,5 @@
-import { createReadStream, existsSync } from 'node:fs';
+import { discoverNativeModels } from '../native-model-discovery.js';
+import { createReadStream, existsSync, statSync } from 'node:fs';
 import { mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -65,11 +66,27 @@ function piSessionDir(cwd: string): string {
   return join(resolvePiAgentDir(process.env), 'sessions', `--${safeCwd}--`);
 }
 
+function isRegularFile(path: string | null | undefined): path is string {
+  if (!path) return false;
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function usesManagedPiBinary(env: Readonly<Record<string, string | undefined>>): boolean {
+  const profile = runtimeProfileFromEnv(env);
+  if (!isRegularFile(profile.managedPiPath)) return false;
+  if (profile.managedPiNodePath && !isRegularFile(profile.managedPiNodePath)) return false;
+  return true;
+}
+
 function piCommandHead(env: Readonly<Record<string, string | undefined>>): readonly string[] {
   const profile = runtimeProfileFromEnv(env);
-  if (!profile.managedPiPath) return ['pi'];
-  if (profile.managedPiNodePath) return [profile.managedPiNodePath, profile.managedPiPath];
-  return [profile.managedPiPath];
+  if (!usesManagedPiBinary(env)) return ['pi'];
+  if (profile.managedPiNodePath) return [profile.managedPiNodePath, profile.managedPiPath!];
+  return [profile.managedPiPath!];
 }
 
 export async function syncPiWindowsShellPath(
@@ -176,11 +193,12 @@ function sortPiTrust(trust: Readonly<Record<string, boolean | null>>): Record<st
 }
 
 function piHeadlessApproveArgs(env: Readonly<Record<string, string | undefined>>): readonly string[] {
-  // Packaged desktop and Docker both use an OpenAlice-pinned Pi. Contributor
-  // dev intentionally uses whatever `pi` is on PATH; its install/version/trust
-  // policy belongs to that developer, so do not attach version-specific flags.
+  // Packaged desktop uses an OpenAlice-managed Pi and Docker uses its
+  // image-provided Pi. Contributor dev intentionally uses whatever `pi` is on
+  // PATH; its install/version/trust policy belongs to that developer, so do not
+  // attach version-specific flags.
   const profile = runtimeProfileFromEnv(env);
-  return profile.managedPiPath || profile.launcher === 'docker' ? ['--approve'] : [];
+  return usesManagedPiBinary(env) || profile.launcher === 'docker' ? ['--approve'] : [];
 }
 
 /**
@@ -216,6 +234,7 @@ function piHeadlessApproveArgs(env: Readonly<Record<string, string | undefined>>
  * transcriptDiscovery stays 'none'.
  */
 export const piAdapter: CliAdapter = {
+  discoverModels: (cwd) => discoverNativeModels('pi', 'pi', cwd),
   id: 'pi',
   displayName: 'Pi',
   binary: 'pi',
@@ -231,6 +250,10 @@ export const piAdapter: CliAdapter = {
     // immune to pi's lazy transcript write.
     assignsSessionId: true,
     headless: true,
+    // Pi's RPC mode has no per-tool permission prompt; the Web surface launches
+    // it approved like headless does. The launcher mints the id at spawn, so
+    // a fresh Session always arrives here with a concrete `--session-id`.
+    web: { wire: 'pi-rpc', permissionPrompts: false, freshSession: true },
     aiProvider: {
       credentialSource: 'runtime-or-workspace',
       wirePreference: ['google-generative-ai', 'openai-chat', 'anthropic', 'openai-responses'],
@@ -327,14 +350,14 @@ export const piAdapter: CliAdapter = {
       : null;
   },
 
-  // WebPi is a second VIEW over the same Pi session, not another runtime.
-  // RPC stays completely separate from the TUI argv above: selecting WebPi
-  // cannot change ordinary Pi startup, trust prompts, input handling, or PTY
-  // behavior. It is always by-id so switching surfaces reopens the exact
+  // The Web surface is a second VIEW over the same Pi session, not another
+  // runtime. RPC stays completely separate from the TUI argv above: selecting
+  // it cannot change ordinary Pi startup, trust prompts, input handling, or
+  // PTY behavior. It is always by-id so switching surfaces reopens the exact
   // conversation that the OpenAlice resume registry already owns.
   composeWebCommand(_base: readonly string[], ctx: SpawnContext): readonly string[] {
     if (!ctx.resume || ctx.resume === 'last') {
-      throw new Error('WebPi requires a concrete Pi session id');
+      throw new Error('the Pi Web surface requires a concrete Pi session id');
     }
     return [
       ...piCommandHead(ctx.env),
@@ -364,8 +387,10 @@ export const piAdapter: CliAdapter = {
   ): readonly string[] {
     return [
       ...piCommandHead(_ctx.env),
-      ...piHeadlessApproveArgs(_ctx.env),
+      ...(_ctx.approveProject ? ['--approve'] : piHeadlessApproveArgs(_ctx.env)),
       ...(_ctx.sessionRuntime?.headlessArgs ?? []),
+      ...(_ctx.appendSystemPrompt ? ['--append-system-prompt', _ctx.appendSystemPrompt] : []),
+      ...(_ctx.skills ?? []).flatMap((path) => ['--skill', path]),
       ...(_ctx.resume === 'last'
         ? ['--continue']
         : _ctx.resume

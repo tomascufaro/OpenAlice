@@ -1,3 +1,5 @@
+import { computeNextRun } from '../../../../src/core/schedule-expr'
+import { demoWorkspaces, demoResumeRuntimes } from './workspaces'
 import type {
   IssueComment,
   IssueDetail,
@@ -7,6 +9,7 @@ import type {
 } from '../../api/issues'
 import { demoInboxEntries } from './inbox'
 import { demoTurnProgress } from './turn-progress'
+import { demoLocalDayAnchor } from './time'
 
 // GET /api/issues aggregates every workspace's declared issues by SCANNING
 // each workspace's `.alice/issues/<id>.md` dir (one markdown file per issue) —
@@ -31,10 +34,14 @@ import { demoTurnProgress } from './turn-progress'
 
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
-const now = Date.now()
+const now = demoLocalDayAnchor()
 
 export const demoIssuesSnapshot: IssueSnapshot = {
   workspaces: [
+    {
+      wsId: 'demo-chat-ws', tag: 'chat-may26', status: 'ok',
+      issues: [{ id: 'ev-supply-review', title: 'EV supply chain review', status: 'in_progress', priority: 'medium', assignee: '@demo-resume-o1', agent: 'opencode' }, { id: 'scan-open', title: 'Open issue scan', status: 'in_progress', priority: 'medium', assignee: '@resume-demo-headless-running', agent: 'claude' }],
+    },
     {
       wsId: 'demo-ws-auto-quant',
       tag: 'auto-quant',
@@ -194,7 +201,7 @@ interface IssueDetailExtras {
 const demoIssueExtras: Record<string, IssueDetailExtras> = {
   'demo-ws-auto-quant/morning-scan': {
     body: [
-      'Scan the pre-market movers and surface anything the book should react to before the open.',
+      'Track AI data-center power demand before the open: VST generation economics and VRT equipment order conversion. Publish material changes; retain quiet scans in history.',
       '',
       '## What to look for',
       '',
@@ -218,7 +225,7 @@ const demoIssueExtras: Record<string, IssueDetailExtras> = {
       '- Coordinated with [[Thesis invalidation watch]].',
       '- Sizing for any new names feeds the [[Liquidity risk review]] (heads-up: that title is used in two workspaces — pick the right one).',
     ].join('\n'),
-    what: 'Run the morning movers scan and push a ranked Inbox digest.',
+    what: 'Review VST and VRT: signed supply contracts, commissioning delays, backlog conversion and unusual volume. Push only material changes to Inbox; do not place trades.',
     agent: 'codex',
     runs: [
       {
@@ -227,7 +234,7 @@ const demoIssueExtras: Record<string, IssueDetailExtras> = {
         resumable: true,
         wsId: 'demo-ws-auto-quant',
         agent: 'codex',
-        prompt: 'Run the morning movers scan and push a ranked Inbox digest.',
+        prompt: 'Review VST and VRT: signed supply contracts, commissioning delays, backlog conversion and unusual volume. Push only material changes to Inbox; do not place trades.',
         status: 'done',
         startedAt: now - HOUR,
         finishedAt: now - HOUR + 84_000,
@@ -235,7 +242,7 @@ const demoIssueExtras: Record<string, IssueDetailExtras> = {
         exitCode: 0,
         output: {
           hasAssistantReply: true,
-          assistantPreview: 'Morning scan complete: three actionable gaps, led by the semiconductor cluster.',
+          assistantPreview: 'Morning scan complete: VST leads the power watchlist; compare generation delivery with VRT equipment demand.',
           blockCount: 7,
           toolCalls: 3,
           toolFailures: 0,
@@ -247,7 +254,7 @@ const demoIssueExtras: Record<string, IssueDetailExtras> = {
         resumable: false,
         wsId: 'demo-ws-auto-quant',
         agent: 'codex',
-        prompt: 'Run the morning movers scan and push a ranked Inbox digest.',
+        prompt: 'Review VST and VRT: signed supply contracts, commissioning delays, backlog conversion and unusual volume. Push only material changes to Inbox; do not place trades.',
         status: 'failed',
         startedAt: now - DAY,
         finishedAt: now - DAY + 12_000,
@@ -267,7 +274,7 @@ const demoIssueExtras: Record<string, IssueDetailExtras> = {
         resumable: true,
         wsId: 'demo-ws-auto-quant',
         agent: 'codex',
-        prompt: 'Run the morning movers scan and push a ranked Inbox digest.',
+        prompt: 'Review VST and VRT: signed supply contracts, commissioning delays, backlog conversion and unusual volume. Push only material changes to Inbox; do not place trades.',
         status: 'done',
         startedAt: now - 2 * DAY,
         finishedAt: now - 2 * DAY + 79_000,
@@ -448,6 +455,18 @@ function findBoardIssue(wsId: string, id: string) {
   return ws?.issues.find((i) => i.id === id) ?? null
 }
 
+function demoAssigneeSession(resumeId: string): NonNullable<IssueDetail['assigneeSession']> {
+  const workspace = demoWorkspaces.find((ws) => ws.sessions.some((session) => session.resumeId === resumeId))
+  const session = workspace?.sessions.find((entry) => entry.resumeId === resumeId)
+  if (!workspace || !session) return { resumeId, state: 'missing', active: false }
+  return {
+    resumeId, state: 'ready', workspace: { id: workspace.id, tag: workspace.tag },
+    agent: session.agent, displayName: session.displayName ?? session.title ?? session.name,
+    createdAt: Date.parse(session.createdAt), updatedAt: Date.parse(session.lastActiveAt),
+    active: session.state === 'running', runtime: demoResumeRuntimes.get(resumeId) ?? session.runtime,
+  }
+}
+
 /** Build the IssueDetail the GET /api/issues/:wsId/:id mock returns, or null if
  *  the (wsId, id) pair doesn't exist on the board (→ 404). Display fields come
  *  from the board snapshot; body / what / agent / runs come from the extras map
@@ -463,6 +482,9 @@ export function demoIssueDetail(wsId: string, id: string): IssueDetail | null {
     : explicitWhat || legacyBody || boardIssue.title
   const runs = extras?.runs ?? []
   const comments = demoIssueComments[`${wsId}/${id}`] ?? []
+  const assigneeResumeId = boardIssue.assignee.startsWith('@resume-')
+    ? boardIssue.assignee.slice(1)
+    : null
   return {
     issue: {
       ...boardIssue,
@@ -470,6 +492,9 @@ export function demoIssueDetail(wsId: string, id: string): IssueDetail | null {
       ...(extras?.agent ? { agent: extras.agent } : {}),
       ...(extras?.commentPrompt ? { commentPrompt: extras.commentPrompt } : {}),
     },
+    ...(assigneeResumeId
+      ? { assigneeSession: demoAssigneeSession(assigneeResumeId) }
+      : {}),
     comments,
     runs,
     activity: comments
@@ -575,6 +600,16 @@ export function demoIssueUpdate(
     if (patch.timeout === null) delete boardIssue.timeout
     else boardIssue.timeout = patch.timeout
   }
+  if (patch.when !== undefined) boardIssue.when = patch.when
+  if (patch.catchUp !== undefined && boardIssue.when?.kind === 'cron') {
+    boardIssue.when = { ...boardIssue.when, catchUp: patch.catchUp }
+  }
+  if (patch.when !== undefined && boardIssue.when) {
+    const nowMs = Date.now()
+    const base = boardIssue.lastFiredAtMs ?? (boardIssue.when.kind === 'cron' ? nowMs - 60_000 : 0)
+    const next = computeNextRun(boardIssue.when, base)
+    boardIssue.nextDueAtMs = next === null ? null : Math.max(next, nowMs)
+  }
   return demoIssueDetail(wsId, id)
 }
 
@@ -607,7 +642,7 @@ export function demoIssueAddComment(
     },
   })
   demoIssueComments[key] = comments
-  window.setTimeout(() => {
+  globalThis.setTimeout(() => {
     const source = comments.find((comment) => comment.id === commentId)
     if (!source || source.delivery?.state !== 'pending') return
     const replyCommentId = `demo-reply-${commentId}`

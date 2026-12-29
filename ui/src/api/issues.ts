@@ -1,8 +1,8 @@
-import { fetchJson, headers } from './client'
+import { fetchJson, headers, type FetchRequestInit } from './client'
 import type { Entity } from './entities'
 import type { HeadlessTaskRecord, HeadlessTurnProgress } from './headless'
 import type { InboxEntry } from './inbox'
-import type { ScheduleWhen } from './schedule'
+import type { ScheduleSkipState, ScheduleWhen } from './schedule'
 import type { ModelReasoningEffort } from './types'
 
 export const ISSUE_TIMEOUTS = ['15m', '30m', '45m', '60m'] as const
@@ -15,7 +15,7 @@ export const DEFAULT_ISSUE_COMMENT_PROMPT = [
   '{comment}',
   '',
   'Reply directly to this comment. Your final assistant response will be recorded automatically in the Issue Activity timeline.',
-  'Do not call `alice-workspace issue comment` for this reply; that would create a second notification loop.',
+  'Do not call `alice issue comment` for this reply; that would create a second notification loop.',
 ].join('\n')
 
 /**
@@ -49,6 +49,11 @@ export type IssueAutomationHealthState =
 export interface IssueAutomationHealth {
   state: IssueAutomationHealthState
   message: string
+  blocker?: {
+    kind: 'agent_runtime_missing'
+    agent: string
+    displayName: string
+  }
   latestTaskId?: string
 }
 export type IssueProvenanceAction = 'created' | 'updated' | 'commented' | 'sent' | 'decided' | 'reconstructed'
@@ -146,6 +151,8 @@ export interface IssueListItem {
   nextDueAtMs?: number | null
   /** Live scheduler/worker health; present iff the Issue has a schedule. */
   automationHealth?: IssueAutomationHealth
+  /** Optional scanner dispatch skip state (deferred cooldown/backoff or parked blocker). */
+  skipState?: ScheduleSkipState
   /** Adapter id when this row is that connector's phone-desk Issue. */
   connectorDesk?: string
   telegramConnector?: true
@@ -272,13 +279,34 @@ export interface IssueDetailIssue {
   nextDueAtMs?: number | null
   /** Live scheduler/worker health; present iff the Issue has a schedule. */
   automationHealth?: IssueAutomationHealth
+  /** Optional scanner dispatch skip state (deferred cooldown/backoff or parked blocker). */
+  skipState?: ScheduleSkipState
   connectorDesk?: string
   telegramConnector?: true
+}
+
+export interface IssueAssigneeSession {
+  resumeId: string
+  state: 'ready' | 'missing' | 'retired' | 'deleted' | 'unbound' | 'workspace_missing'
+  workspace?: { id: string; tag: string }
+  agent?: string
+  displayName?: string
+  createdAt?: number
+  updatedAt?: number
+  active: boolean
+  runtime?: {
+    credentialSource: 'native' | 'vault' | 'workspace'
+    credentialSlug?: string
+    model?: string
+    reasoningEffort?: ModelReasoningEffort
+  }
 }
 
 /** GET /api/issues/:wsId/:id — one issue + Activity, Runs, and reports. */
 export interface IssueDetail {
   issue: IssueDetailIssue
+  /** Authoritative global lookup for an exact @resume assignee. */
+  assigneeSession?: IssueAssigneeSession
   /** Structured markdown comments from `<id>.comments.json`. */
   comments?: IssueComment[]
   /** This issue's headless runs (wsId + issueId match), newest first. */
@@ -310,12 +338,13 @@ export interface IssuePatch {
   what?: string
   commentPrompt?: string | null
   catchUp?: boolean
+  when?: ScheduleWhen
 }
 
 export const issuesApi = {
   /** Read-only board: every workspace's issues, scanned across all workspaces. */
-  async get(): Promise<IssueSnapshot> {
-    return fetchJson<IssueSnapshot>('/api/issues')
+  async get(init?: FetchRequestInit): Promise<IssueSnapshot> {
+    return fetchJson<IssueSnapshot>('/api/issues', init)
   },
 
   /** Read-only detail: one issue's full fields + canonical What + its run feed. */
@@ -338,7 +367,7 @@ export const issuesApi = {
 
   /**
    * Human write path: patch one issue's editable fields (any subset of
-   * status / priority / assignee / agent / credential / model / effort / timeout / what / catchUp).
+   * status / priority / assignee / agent / credential / model / effort / timeout / what / catchUp / when).
    * Null runtime fields clear their one-run overrides so Workspace/native
    * defaults apply. `timeout: null` removes the optional run watchdog.
    * Returns the SAME detail shape as `getDetail` so the caller

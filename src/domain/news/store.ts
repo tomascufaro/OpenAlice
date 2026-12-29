@@ -10,6 +10,8 @@
  * Implements INewsProvider so globRss/grepRss/readRss tools work.
  */
 
+import { createReadStream } from 'node:fs'
+import { createInterface } from 'node:readline'
 import { appendFile, readFile, mkdir } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { dirname } from 'node:path'
@@ -51,6 +53,8 @@ export class NewsCollectorStore implements INewsProvider {
   private dedupSet: Set<string> = new Set()
   /** Monotonic sequence counter */
   private seq: number = 0
+  /** Real-time subscribers notified after a new record is durably ingested */
+  private subscribers: Set<(item: NewsItem) => void> = new Set()
   /**
    * Promise-chain mutex: serialize ingest() so the dedup-check / appendFile /
    * dedup-add sequence is atomic across concurrent callers. Without this, two
@@ -131,6 +135,21 @@ export class NewsCollectorStore implements INewsProvider {
     dedupKey: string
     metadata: Record<string, string | null>
   }): Promise<boolean> {
+    return (await this.ingestRecord(item)) !== null
+  }
+
+  /**
+   * Ingest and return the durable record. Optional product integrations use
+   * the returned identity to publish an activity fact without coupling this
+   * store to Office, Sonner, or a particular Alice product.
+   */
+  async ingestRecord(item: {
+    title: string
+    content: string
+    pubTime: Date
+    dedupKey: string
+    metadata: Record<string, string | null>
+  }): Promise<NewsRecord | null> {
     const next = this.writeChain.then(() => this._ingestImpl(item))
     this.writeChain = next.catch(() => {})
     return next
@@ -142,8 +161,8 @@ export class NewsCollectorStore implements INewsProvider {
     pubTime: Date
     dedupKey: string
     metadata: Record<string, string | null>
-  }): Promise<boolean> {
-    if (this.dedupSet.has(item.dedupKey)) return false
+  }): Promise<NewsRecord | null> {
+    if (this.dedupSet.has(item.dedupKey)) return null
 
     this.seq += 1
     const record: NewsRecord = {
@@ -169,7 +188,18 @@ export class NewsCollectorStore implements INewsProvider {
       this.buffer = this.buffer.slice(-this.maxInMemory)
     }
 
-    return true
+    if (this.subscribers.size > 0) {
+      const newsItem = recordToNewsItem(record)
+      for (const listener of this.subscribers) {
+        try {
+          listener(newsItem)
+        } catch {
+          // Never allow a faulty listener to break ingestion
+        }
+      }
+    }
+
+    return record
   }
 
   /**
@@ -239,9 +269,51 @@ export class NewsCollectorStore implements INewsProvider {
     return filtered.map(recordToNewsItem)
   }
 
+  /** Stable IDs address the durable archive, not just the recent memory index. */
+  async getNewsById(id: number): Promise<NewsItem | null> {
+    const cached = this.buffer.find((record) => record.seq === id)
+    if (cached) return recordToNewsItem(cached)
+    const input = createReadStream(this.logPath, { encoding: 'utf8' })
+    const lines = createInterface({ input, crlfDelay: Infinity })
+    try {
+      for await (const line of lines) {
+        let record: NewsRecord
+        try { record = JSON.parse(line) } catch { continue }
+        if (record?.seq === id) return recordToNewsItem(record)
+      }
+      return null
+    } catch (error) {
+      if (isENOENT(error)) return null
+      throw error
+    } finally {
+      lines.close()
+      input.destroy()
+    }
+  }
+
   // ==================== Lifecycle ====================
 
+  subscribe(listener: (item: NewsItem) => void): () => void {
+    this.subscribers.add(listener)
+    return () => {
+      this.subscribers.delete(listener)
+    }
+  }
+
+  updateLimits(opts: { maxInMemory?: number; retentionDays?: number }): void {
+    if (typeof opts.maxInMemory === 'number' && opts.maxInMemory > 0) {
+      this.maxInMemory = Math.trunc(opts.maxInMemory)
+      if (this.buffer.length > this.maxInMemory) {
+        this.buffer = this.buffer.slice(-this.maxInMemory)
+      }
+    }
+    if (typeof opts.retentionDays === 'number' && opts.retentionDays > 0) {
+      this.retentionDays = Math.trunc(opts.retentionDays)
+    }
+  }
+
   async close(): Promise<void> {
+    this.subscribers.clear()
     this.buffer = []
     this.dedupSet.clear()
   }

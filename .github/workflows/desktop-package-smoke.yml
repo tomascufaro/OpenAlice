@@ -2,8 +2,14 @@ name: Desktop Package Smoke
 
 on:
   workflow_dispatch:
+    inputs:
+      host:
+        description: Native host for manual rehearsal; promotion PRs always retain every host.
+        type: choice
+        default: all
+        options: [all, macos-15, macos-15-intel, windows-latest]
   pull_request:
-    branches: [dev, master]
+    branches: [master]
     paths:
       - ".github/workflows/desktop-package-smoke.yml"
       - ".github/workflows/release.yml"
@@ -12,26 +18,24 @@ on:
       - "build/entitlements*.plist"
       - "package.json"
       - "pnpm-lock.yaml"
-      - "scripts/assert-desktop-package.mjs"
-      - "scripts/desktop-package-artifact.mjs"
-      - "scripts/desktop-packaged-smoke.mjs"
-      - "scripts/desktop-packaged-smoke-plan.mjs"
-      - "scripts/desktop-upgrade-smoke.mjs"
-      - "scripts/desktop-upgrade-smoke-lib.mjs"
-      - "scripts/desktop-existing-owner-smoke.mjs"
-      - "scripts/build-broker-packs.ts"
-      - "scripts/broker-pack-upgrade-smoke.ts"
+      - "scripts/desktop/assert-desktop-package.mjs"
+      - "scripts/desktop/desktop-after-pack.mjs"
+      - "scripts/desktop/desktop-package-artifact.mjs"
+      - "scripts/desktop/desktop-packaged-smoke.mjs"
+      - "scripts/desktop/desktop-packaged-smoke-plan.mjs"
+      - "scripts/desktop/desktop-upgrade-smoke.mjs"
+      - "scripts/desktop/desktop-upgrade-smoke-lib.mjs"
+      - "scripts/desktop/desktop-existing-owner-smoke.mjs"
       - "scripts/guardian/**"
       - "scripts/pnpm-command.mjs"
-      - "scripts/pnpm-command.spec.ts"
-      - "scripts/prepare-desktop-release-assets.mjs"
-      - "scripts/verify-desktop-update-assets.mjs"
-      - "scripts/smoke-packaged-toolchain.mjs"
-      - "scripts/verify-broker-packs.ts"
-      - "scripts/workspace-acceptance-ai-mock.mjs"
-      - "scripts/workspace-acceptance-receipt.mjs"
-      - "scripts/workspace-acceptance-receipt.spec.ts"
-      - "scripts/vendor-managed-runtime.mjs"
+      - "tests/integration/tooling/pnpm-command.spec.ts"
+      - "scripts/desktop/prepare-desktop-release-assets.mjs"
+      - "scripts/desktop/verify-desktop-update-assets.mjs"
+      - "scripts/desktop/smoke-packaged-toolchain.mjs"
+      - "scripts/desktop/workspace-acceptance-ai-mock.mjs"
+      - "scripts/desktop/workspace-acceptance-receipt.mjs"
+      - "tests/integration/tooling/workspace-acceptance-receipt.spec.ts"
+      - "scripts/desktop/vendor-managed-runtime.mjs"
       - "default/**"
       - "src/ai-providers/**"
       - "src/core/**"
@@ -45,7 +49,6 @@ on:
       - "services/uta/**"
       - "services/connector/**"
       - "packages/connector-protocol/**"
-      - "packages/uta-broker-*/**"
 concurrency:
   group: desktop-package-smoke-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -55,80 +58,70 @@ jobs:
     name: fast preflight
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      beta_release_prep: ${{ steps.beta-release-prep.outcome == 'success' && steps.beta-release-prep.outputs.beta_release_prep || 'false' }}
 
     steps:
       - uses: actions/checkout@v7
-
-      - uses: pnpm/action-setup@v6
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Detect exact beta release preparation
+        id: beta-release-prep
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          trusted_root="$RUNNER_TEMP/openalice-release-policy"
+          mkdir -p "$trusted_root"
+          git archive "$BASE_SHA" scripts/classify-beta-release-prep.mjs packages/update-lifecycle/src/release-policy.ts | tar -x -C "$trusted_root"
+          node "$trusted_root/scripts/classify-beta-release-prep.mjs" --github-output "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@v6
+        if: steps.beta-release-prep.outcome != 'success' || steps.beta-release-prep.outputs.beta_release_prep != 'true'
+
+      - uses: actions/setup-node@v7
+        if: steps.beta-release-prep.outcome != 'success' || steps.beta-release-prep.outputs.beta_release_prep != 'true'
         with:
           node-version: 22
           cache: pnpm
 
       - name: Install dependencies
+        if: steps.beta-release-prep.outcome != 'success' || steps.beta-release-prep.outputs.beta_release_prep != 'true'
         run: pnpm install --frozen-lockfile
 
-      - name: Verify CI workflow contracts
-        run: >-
-          pnpm exec vitest run
-          scripts/ci-workflow.spec.ts
-          scripts/desktop-package-workflow.spec.ts
-          scripts/release-workflow.spec.ts
 
       - name: Typecheck root workspace
+        if: steps.beta-release-prep.outcome != 'success' || steps.beta-release-prep.outputs.beta_release_prep != 'true'
         run: npx tsc --noEmit
         timeout-minutes: 5
-
-  broker-packs-windows:
-    name: broker-packs windows-latest
-    needs: preflight
-    runs-on: windows-latest
-    timeout-minutes: 25
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0 # the N-1 Broker Pack smoke resolves the previous release tag
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build optional Broker Packs on Windows
-        run: pnpm broker-packs:build
-        timeout-minutes: 10
-
-      - name: Prove previous-release Broker Pack upgrade on Windows
-        run: pnpm broker-packs:upgrade-smoke
-        timeout-minutes: 10
 
   package:
     name: package ${{ matrix.os }}
     needs: preflight
+    if: needs.preflight.outputs.beta_release_prep != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-14
-            arch: arm64
-          - os: macos-15-intel
-            arch: x64
-          - os: windows-latest
-            arch: x64
+        include: >-
+          ${{ fromJSON(
+            github.event_name == 'workflow_dispatch' && inputs.host == 'macos-15' && '[{"os":"macos-15","arch":"arm64"}]' ||
+            github.event_name == 'workflow_dispatch' && inputs.host == 'macos-15-intel' && '[{"os":"macos-15-intel","arch":"x64"}]' ||
+            github.event_name == 'workflow_dispatch' && inputs.host == 'windows-latest' && '[{"os":"windows-latest","arch":"x64"}]' ||
+            '[{"os":"macos-15","arch":"arm64"},{"os":"macos-15-intel","arch":"x64"},{"os":"windows-latest","arch":"x64"}]'
+          ) }}
 
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # the N-1 Broker Pack smoke resolves the previous release tag
+          fetch-depth: 0 # the N-1 desktop upgrade smoke resolves the previous release tag
 
       - uses: pnpm/action-setup@v6
 
@@ -148,8 +141,15 @@ jobs:
         run: |
           node -e "const{existsSync}=require('fs');const{dirname,join}=require('path');const g=join(dirname(require.resolve('dugite/package.json')),'git');if(!existsSync(g)){console.error('dugite embedded git MISSING at '+g);process.exit(1)}console.log('dugite embedded git OK '+g)"
 
+      - name: Verify package inspectors on the native host
+        run: pnpm exec vitest run --config vitest.integration.config.ts tests/integration/tooling/assert-desktop-package.spec.ts tests/integration/tooling/desktop-after-pack.spec.ts tests/integration/tooling/smoke-packaged-toolchain.spec.ts
+
       - name: Build Alice + UTA + desktop shell
         run: pnpm electron:build
+
+      - name: Smoke native companion interaction
+        run: pnpm -F @traderalice/desktop exec electron ../../dist/electron/companion-preview.js --smoke
+        timeout-minutes: 2
 
       - name: Smoke Guardian takeover through Electron
         run: pnpm electron:smoke:guardian-recovery --skip-build

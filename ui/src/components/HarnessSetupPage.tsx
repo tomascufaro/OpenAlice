@@ -1,11 +1,13 @@
-import { useMemo, useState, type ComponentType } from 'react'
+import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowRight, Check, Loader2, PanelsTopLeft } from 'lucide-react'
 
 import { useWorkspaces } from '../contexts/workspaces-context'
 import { RecoverySurface, RefreshNotice } from './StateViews'
 import { workspaceDisplayTitle } from './workspace/display'
-import { useWorkspace } from '../tabs/store'
+import { idleInitialization, useHarnessInitialization } from '../live/harness-initialization'
+import { IndeterminateProgress } from './ui/indeterminate-progress'
+import { useProjectWorkspaceSetup } from '../hooks/useProjectWorkspaceSetup'
 
 export type HarnessSetupCopyPrefix = 'autoQuantSetup' | 'autoPredictionSetup' | 'chatSetup'
 
@@ -38,10 +40,29 @@ export function HarnessSetupPage({
 }: HarnessSetupPageProps) {
   const { t } = useTranslation()
   const ctx = useWorkspaces()
-  const openOrFocus = useWorkspace((state) => state.openOrFocus)
   const [pendingWorkspaceId, setPendingWorkspaceId] = useState<string | null>(null)
-  const [initializing, setInitializing] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const initialization = useHarnessInitialization((state) => state.templates[templateName] ?? idleInitialization)
+  const initialize = useHarnessInitialization((state) => state.initialize)
+  const projectSetup = useProjectWorkspaceSetup()
+  const setupKind = templateName === 'auto-quant-v2' ? 'auto-quant' : templateName
+  const setupFailure = projectSetup.error || projectSetup.setup?.errors?.[setupKind]
+  const autoInitializing = !setupFailure && (projectSetup.setup === null
+    || projectSetup.setup.phase !== 'complete'
+    || projectSetup.setup.pending.includes(setupKind))
+  const initializing = initialization.pending || projectSetup.busy || autoInitializing
+  const refreshedSetupState = useRef<string | null>(null)
+  const sawSetupInProgress = useRef(projectSetup.setup?.phase !== 'complete')
+  useEffect(() => {
+    if (projectSetup.setup?.phase !== 'complete') { sawSetupInProgress.current = true; return }
+    if (!sawSetupInProgress.current) return
+    const state = projectSetup.setup.pending.join(',')
+    if (refreshedSetupState.current === state) return
+    refreshedSetupState.current = state
+    void ctx.refresh()
+    if (templateName === 'auto-quant-v2') void ctx.refreshAutoQuantPreference()
+    if (templateName === 'auto-prediction') void ctx.refreshAutoPredictionPreference?.()
+  }, [ctx, projectSetup.setup?.phase, projectSetup.setup?.pending])
   const workspaces = useMemo(
     () => ctx.workspaces
       .filter((workspace) => workspace.template === templateName)
@@ -49,19 +70,8 @@ export function HarnessSetupPage({
     [ctx.workspaces, templateName],
   )
   const template = ctx.templates.find((candidate) => candidate.name === templateName)
-  const version = template?.source?.defaultVersion
-
-  const initialize = async () => {
-    setInitializing(true)
-    setError(null)
-    try {
-      await initializeWorkspace()
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setInitializing(false)
-    }
-  }
+  const formatVersion = (raw?: string) => raw ? (raw.startsWith('v') ? raw : `v${raw}`) : undefined
+  const version = template?.source?.defaultVersion ?? formatVersion(template?.version)
 
   const chooseWorkspace = async (workspaceId: string) => {
     if (!selectWorkspace) return
@@ -120,18 +130,13 @@ export function HarnessSetupPage({
     )
   }
 
-  const hasExisting = workspaces.length > 0 && selectWorkspace !== undefined
+  const hasExisting = !initializing && workspaces.length > 0 && selectWorkspace !== undefined
 
   return (
     <div
       data-testid={`${testIdPrefix}-scroll`}
       className="relative flex h-full w-full items-start justify-start overflow-auto bg-background px-5 py-10"
     >
-      <div className="pointer-events-none absolute inset-0">
-        <div className="absolute inset-x-0 top-0 h-48 bg-gradient-to-b from-accent to-transparent" />
-        <div className="absolute inset-0 opacity-[0.045] [background-image:linear-gradient(to_right,var(--foreground)_1px,transparent_1px),linear-gradient(to_bottom,var(--foreground)_1px,transparent_1px)] [background-size:96px_96px]" />
-      </div>
-
       <main data-testid={`${testIdPrefix}-stack`} className="relative z-10 mx-auto my-auto w-full max-w-xl">
         {ctx.listError !== null && (
           <RefreshNotice
@@ -142,10 +147,8 @@ export function HarnessSetupPage({
           />
         )}
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-primary/20 bg-primary/10 text-primary">
-            <Icon className="h-6 w-6" />
-          </div>
-          <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-primary">
+          <Icon className="mb-4 size-7 text-primary" />
+          <p className="mb-2 text-[12px] font-medium leading-4 text-muted-foreground">
             {t(`${copyPrefix}.eyebrow`)}
           </p>
           <h1 className="text-2xl font-semibold text-foreground">
@@ -166,11 +169,9 @@ export function HarnessSetupPage({
                   type="button"
                   disabled={pendingWorkspaceId !== null}
                   onClick={() => void chooseWorkspace(workspace.id)}
-                  className="oa-pressable group flex w-full items-center gap-3 rounded-xl border border-border/75 bg-secondary/75 px-4 py-3 text-left hover:border-primary/40 hover:bg-muted disabled:opacity-60"
+                  className="oa-pressable group flex w-full items-center gap-3 rounded-lg border border-border/75 bg-secondary/75 px-4 py-3 text-left hover:border-primary/40 hover:bg-muted disabled:opacity-60"
                 >
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground group-hover:text-primary">
-                    <PanelsTopLeft className="h-4 w-4" />
-                  </span>
+                  <PanelsTopLeft className="size-4 shrink-0 text-muted-foreground group-hover:text-primary" />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-sm font-medium text-foreground">
                       {workspaceDisplayTitle(workspace)}
@@ -178,7 +179,7 @@ export function HarnessSetupPage({
                     <span className="mt-0.5 block text-xs text-muted-foreground">
                       {t(`${copyPrefix}.workspaceMeta`, {
                         count: workspace.sessions.length,
-                        version: workspace.harnessSource?.version ?? version ?? '—',
+                        version: workspace.harnessSource?.version ?? formatVersion(workspace.spawnedFromVersion) ?? version ?? '—',
                       })}
                     </span>
                   </span>
@@ -188,13 +189,6 @@ export function HarnessSetupPage({
                 </button>
               )
             })}
-            <button
-              type="button"
-              onClick={() => openOrFocus({ kind: 'workspace-list', params: {} })}
-              className="mx-auto mt-3 block text-xs text-muted-foreground hover:text-foreground"
-            >
-              {t(`${copyPrefix}.manageWorkspaces`)}
-            </button>
           </div>
         ) : (
           <div className="rounded-2xl border border-border/75 bg-secondary/70 p-5 shadow-[0_20px_60px_-48px_var(--foreground)]">
@@ -220,21 +214,28 @@ export function HarnessSetupPage({
             <button
               type="button"
               disabled={initializing}
-              onClick={() => void initialize()}
+              onClick={() => setupFailure
+                ? void projectSetup.retry()
+                : void initialize(templateName, initializeWorkspace)}
               className="oa-pressable flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
             >
-              {initializing && <Loader2 className="h-4 w-4 animate-spin" />}
-              {initializing ? t(`${copyPrefix}.initializing`) : t(`${copyPrefix}.initializeAction`)}
+              {initializing && <Loader2 aria-hidden className="h-4 w-4 animate-spin motion-reduce:animate-none" />}
+              {initializing ? t(`${copyPrefix}.initializing`) : setupFailure ? t('common.retry') : t(`${copyPrefix}.initializeAction`)}
             </button>
             {initializing && (
-              <p className="mt-3 text-center text-xs leading-5 text-muted-foreground">
-                {t(`${copyPrefix}.initializingBody`)}
-              </p>
+              <div className="mt-3 space-y-2">
+                <IndeterminateProgress label={t(`${copyPrefix}.initializing`)} />
+                <p role="status" className="text-center text-xs leading-5 text-muted-foreground">
+                  {t(`${copyPrefix}.initializingBody`)}
+                </p>
+              </div>
             )}
           </div>
         )}
 
-        {error && <p className="mt-4 text-center text-xs text-destructive">{error}</p>}
+        {(error || initialization.error || setupFailure) && (
+          <p role="alert" className="mt-4 text-center text-xs text-destructive">{error || initialization.error || setupFailure}</p>
+        )}
       </main>
     </div>
   )

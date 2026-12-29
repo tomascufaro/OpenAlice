@@ -35,6 +35,8 @@ export interface WorkspaceRuntimeSettings {
   }
 }
 
+export type WorkspaceActivationState = 'active' | 'standby'
+
 export interface Workspace {
   readonly id: string;
   readonly tag: string;
@@ -44,11 +46,16 @@ export interface Workspace {
   readonly description?: string;
   /** Validation/read error for `.alice/workspace.json`, when present. */
   readonly metadataError?: string;
-  /** Workspace-local runtime used for fresh Sessions when no launch overrides it. */
+  /** Read-only projection of the interactive Agent preference in `.alice/settings.json`. */
   readonly defaultAgent?: string;
   readonly dir: string;
   readonly createdAt: string;
   readonly template?: string;
+  /**
+   * Single-active-slot state per template category. Missing/undefined is
+   * treated as `'active'` for backwards compatibility.
+   */
+  readonly activationState?: WorkspaceActivationState;
   /**
    * The template version at the moment this workspace was spawned. Pinned
    * once — system-written, never updated. Used to render lineage in the
@@ -121,6 +128,10 @@ export type TemplateUpgradeFileStatus = 'ready' | 'preserved' | 'conflict' | 'un
 export type TemplateUpgradeResolution = 'workspace' | 'template'
 
 export interface TemplateUpgradeFilePlan {
+  readonly basePreview?: string | null
+  readonly baseTruncated?: boolean
+  readonly mergedPreview?: string
+  readonly mergedTruncated?: boolean
   readonly path: string
   readonly status: TemplateUpgradeFileStatus
   readonly operation: 'add' | 'update' | 'remove' | 'keep' | 'none'
@@ -133,6 +144,7 @@ export interface TemplateUpgradeFilePlan {
 }
 
 export interface TemplateUpgradePlan {
+  readonly update: { status: 'available' | 'current' | 'blocked' | 'unknown'; reason: string }
   readonly workspaceId: string
   readonly template: string
   readonly fromVersion: string
@@ -188,8 +200,10 @@ export class TemplateUpgradeApiError extends Error {
   }
 }
 
-export async function getTemplateUpgradePlan(wsId: string): Promise<TemplateUpgradePlan> {
-  const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/template-upgrade`)
+export interface SkillProjectionRequest { skill: string; action: 'install' | 'update' | 'remove' | 'restore' }
+
+export async function getTemplateUpgradePlan(wsId: string, layer: 'template' | 'alice-harness' = 'template', projection?: SkillProjectionRequest): Promise<TemplateUpgradePlan> {
+  const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/${layer}-upgrade${projection ? `?${new URLSearchParams({ ...projection })}` : ''}`)
   const body = await res.json().catch(() => ({})) as {
     plan?: TemplateUpgradePlan
     error?: string
@@ -210,11 +224,13 @@ export async function applyTemplateUpgrade(
   wsId: string,
   planDigest: string,
   resolutions: Readonly<Record<string, TemplateUpgradeResolution>>,
+  layer: 'template' | 'alice-harness' = 'template',
+  projection?: SkillProjectionRequest,
 ): Promise<TemplateUpgradeResult> {
-  const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/template-upgrade`, {
+  const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/${layer}-upgrade`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ planDigest, resolutions }),
+    body: JSON.stringify({ planDigest, resolutions, ...(projection ? { projection } : {}) }),
   })
   const body = await res.json().catch(() => ({})) as {
     result?: TemplateUpgradeResult
@@ -272,8 +288,8 @@ export class HarnessSourceUpgradeApiError extends Error {
   }
 }
 
-export async function getHarnessSourceUpgradePlan(wsId: string): Promise<HarnessSourceUpgradePlan> {
-  const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/source-upgrade`)
+export async function getHarnessSourceUpgradePlan(wsId: string, targetVersion?: string): Promise<HarnessSourceUpgradePlan> {
+  const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/source-upgrade${targetVersion ? `?targetVersion=${encodeURIComponent(targetVersion)}` : ''}`)
   const body = await res.json().catch(() => ({})) as {
     plan?: HarnessSourceUpgradePlan
     error?: string
@@ -482,8 +498,8 @@ export interface TemplateInfo {
    *  OpenAlice. Rendered under a separate "Community" section. */
   readonly community?: boolean;
   readonly defaultAgents: readonly string[];
-  /** Template version, declared in README frontmatter. "0.0.0" when missing. */
-  readonly version: string;
+  /** Template version, declared in README frontmatter; absent when unreported. */
+  readonly version?: string;
   /** True if the template ships a README.md (showcase detail page can load it). */
   readonly hasReadme: boolean;
   readonly source?: {
@@ -521,7 +537,7 @@ export async function fetchTemplateReadme(name: string): Promise<string | null> 
  * README body doesn't show the metadata to the user. Conservative: only
  * strips when frontmatter is at column 0; anything else passes through.
  */
-function stripFrontmatter(raw: string): string {
+export function stripFrontmatter(raw: string): string {
   const text = raw.replace(/^﻿/, '');
   if (!text.startsWith('---')) return text;
   const closeMatch = /^---\s*$/m.exec(text.slice(3));
@@ -538,7 +554,24 @@ export interface AgentCapabilities {
   readonly transcriptDiscovery: 'fs-watch' | 'subprocess' | 'none';
   readonly assignsSessionId?: boolean;
   readonly headless?: boolean;
+  /** Present when the runtime can drive the browser conversation surface. */
+  readonly web?: WebSurfaceCapability;
   readonly aiProvider?: AgentProviderCapabilities;
+}
+
+export type WebSessionWire = 'pi-rpc' | 'acp' | 'claude-stream-json' | 'codex-app-server';
+
+export interface WebSurfaceCapability {
+  readonly wire: WebSessionWire;
+  /** The runtime asks before tools run and those prompts reach the browser. */
+  readonly permissionPrompts: boolean;
+  /** A Session with no native id yet may still open in the Web surface. */
+  readonly freshSession: boolean;
+}
+
+/** Whether a Session's runtime can present in the Web conversation surface. */
+export function agentSupportsWeb(agents: readonly AgentInfo[] | undefined, agentId: string): boolean {
+  return Boolean(agents?.find((agent) => agent.id === agentId)?.capabilities.web);
 }
 
 export interface AgentProviderCapabilities {
@@ -570,6 +603,8 @@ export interface AgentInfo {
   readonly installed?: boolean;
   /** Absolute path the CLI resolved to, when installed. */
   readonly binPath?: string | null;
+  /** Opaque identity for the currently resolved executable. */
+  readonly fingerprint?: string | null;
 }
 
 export type AgentRuntimeReadinessStatus =
@@ -602,6 +637,7 @@ export interface AgentRuntimeReadinessRow {
   readonly displayName: string;
   readonly installed: boolean;
   readonly binPath: string | null;
+  readonly fingerprint?: string | null;
   readonly status: AgentRuntimeReadinessStatus;
   readonly ready: boolean;
   readonly source: AgentRuntimeReadinessSource;
@@ -757,7 +793,7 @@ export async function setIssueDefaultAgent(agent: string | null): Promise<string
 // ── sessions ─────────────────────────────────────────────────────────────────
 //
 // One persistent product Session record shared by headless, terminal, and
-// WebPi execution surfaces. `pid` + `startedAt` are live read-side projections
+// Web execution surfaces. `pid` + `startedAt` are live read-side projections
 // and are non-null only when an interactive process is attached.
 // Persisted server-side at <OPENALICE_HOME>/workspaces/state/sessions/<wsId>.json
 // so records survive PTY death and server restarts.
@@ -771,7 +807,10 @@ export interface SessionRecord {
   readonly createdAt: string;
   readonly lastActiveAt: string;
   readonly state: 'running' | 'paused';
-  /** UI surface only; `agent` remains `pi` for WebPi. */
+  /**
+   * UI surface only; `agent` stays the runtime id. `webpi` is the persisted
+   * name of the browser conversation surface for every web-capable runtime.
+   */
   readonly surface?: 'terminal' | 'webpi' | 'headless';
   readonly pid: number | null;
   readonly startedAt: number | null;
@@ -805,16 +844,74 @@ export interface SpawnedSession {
   readonly surface?: 'terminal' | 'webpi';
 }
 
-export interface WebPiSnapshot {
+// ── web conversation surface ─────────────────────────────────────────────────
+//
+// Mirrors src/workspaces/web-session/model.ts. The backend projects each
+// runtime's structured protocol (Pi RPC, ACP, Claude stream-json, Codex
+// app-server) into this one neutral shape; the browser never sees the wire.
+
+export type WebContentPart =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'thinking'; readonly thinking: string }
+  | { readonly type: 'toolCall'; readonly id: string; readonly name: string; readonly arguments: unknown }
+  | { readonly type: 'data'; readonly value: unknown };
+
+export type WebConversationMessage =
+  | { readonly role: 'user'; readonly content: readonly WebContentPart[] | string; readonly timestamp?: number }
+  | { readonly role: 'assistant'; readonly content: readonly WebContentPart[]; readonly timestamp?: number }
+  | {
+      readonly role: 'toolResult';
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly content: readonly WebContentPart[] | string;
+      readonly isError: boolean;
+      readonly timestamp?: number;
+    }
+  | { readonly role: 'notice'; readonly text: string; readonly timestamp?: number }
+  | { readonly role: 'unknown'; readonly value: unknown; readonly timestamp?: number };
+
+export interface WebRequestOption {
+  readonly id: string;
+  readonly label: string;
+  readonly tone: 'allow' | 'deny' | 'neutral';
+}
+
+/** A tool permission, file-change approval, or question the runtime needs answered. */
+export interface WebPermissionRequest {
+  readonly id: string;
+  readonly kind: 'permission' | 'question';
+  readonly allowText?: boolean;
+  readonly secret?: boolean;
+  readonly title: string;
+  readonly description?: string;
+  readonly tool?: { readonly name: string; readonly input: unknown };
+  readonly options: readonly WebRequestOption[];
+  readonly createdAt: number;
+}
+
+export type WebSessionPhase =
+  | 'starting'
+  | 'idle'
+  | 'working'
+  | 'awaiting-input'
+  | 'compacting'
+  | 'retrying'
+  | 'stopped'
+  | 'failed';
+
+export interface WebSessionSnapshot {
   readonly recordId: string;
   readonly wsId: string;
   readonly resumeId: string;
+  readonly agent: string;
+  readonly wire: WebSessionWire;
+  readonly nativeSessionId: string | null;
   readonly pid: number | null;
   readonly startedAt: number;
-  readonly phase: 'starting' | 'idle' | 'working' | 'compacting' | 'retrying' | 'stopped' | 'failed';
-  readonly state: Record<string, unknown> | null;
-  readonly messages: readonly unknown[];
-  readonly streamingMessage: unknown | null;
+  readonly phase: WebSessionPhase;
+  readonly messages: readonly WebConversationMessage[];
+  readonly streamingMessage: WebConversationMessage | null;
+  readonly requests: readonly WebPermissionRequest[];
   readonly error: string | null;
   readonly stderrTail: string;
   readonly revision: number;
@@ -841,7 +938,7 @@ export type SessionCreatedBy =
       readonly workspaceId: string;
       readonly issueId: string;
       readonly policy: 'new-each-run' | 'new-then-resume';
-      readonly fire: 'schedule' | 'retry';
+      readonly fire: 'schedule' | 'manual' | 'retry' | 'comment';
     }
   | { readonly kind: 'headless'; readonly surface: 'api' }
   | {
@@ -877,6 +974,8 @@ export interface WorkspaceSessionDirectoryEntry {
     readonly model?: string;
     readonly reasoningEffort?: ModelReasoningEffort;
   };
+  /** Backend-authoritative title with internal launch wrappers projected away. */
+  readonly presentationTitle?: string;
   readonly latestExecution?: {
     readonly taskId: string;
     readonly status: 'running' | 'done' | 'failed' | 'interrupted';
@@ -899,8 +998,9 @@ export interface WorkspaceSessionDirectory {
   readonly sessions: readonly WorkspaceSessionDirectoryEntry[];
 }
 
-export async function getWorkspaceSessionDirectory(id: string): Promise<WorkspaceSessionDirectory> {
-  const res = await fetch(`/api/workspaces/${encodeURIComponent(id)}/resumes`);
+export async function getWorkspaceSessionDirectory(id: string, resumeId?: string): Promise<WorkspaceSessionDirectory> {
+  const query = resumeId ? `?resumeId=${encodeURIComponent(resumeId)}` : '';
+  const res = await fetch(`/api/workspaces/${encodeURIComponent(id)}/resumes${query}`);
   if (!res.ok) throw new Error(`Failed to load Workspace Sessions (${res.status})`);
   return res.json() as Promise<WorkspaceSessionDirectory>;
 }
@@ -1117,6 +1217,68 @@ export async function initializeAutoPredictionWorkspace(): Promise<Workspace> {
   return body.workspace
 }
 
+export function isStandbyWorkspace(
+  workspace: Pick<Workspace, 'activationState'> | null | undefined,
+): boolean {
+  return workspace?.activationState === 'standby'
+}
+
+export interface WorkspaceActivationPreviewCurrentActive {
+  readonly id: string
+  readonly tag: string
+  readonly displayName?: string
+  readonly openIssueCount: number
+  readonly scheduledIssueCount: number
+  readonly inFlightRunCount: number
+}
+
+export interface WorkspaceActivationPreview {
+  readonly workspaceId: string
+  readonly template: string
+  readonly alreadyActive: boolean
+  readonly currentActive: WorkspaceActivationPreviewCurrentActive | null
+}
+
+export interface WorkspaceActivationResult {
+  readonly workspace: Workspace
+  readonly previousActiveId: string | null
+}
+
+export async function getWorkspaceActivationPreview(
+  wsId: string,
+): Promise<WorkspaceActivationPreview> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(wsId)}/activation-preview`,
+  )
+  const body = (await res.json().catch(() => null)) as
+    | (WorkspaceActivationPreview & { message?: string; error?: string })
+    | null
+  if (!res.ok || !body || typeof body.workspaceId !== 'string') {
+    throw new Error(
+      body?.message ?? body?.error ?? `Workspace activation preview failed: ${res.status}`,
+    )
+  }
+  return body
+}
+
+export async function activateWorkspace(
+  wsId: string,
+): Promise<WorkspaceActivationResult> {
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(wsId)}/activate`,
+    { method: 'POST' },
+  )
+  const body = (await res.json().catch(() => null)) as
+    | (WorkspaceActivationResult & { message?: string; error?: string })
+    | null
+  if (!res.ok || !body?.workspace) {
+    throw new Error(
+      body?.message ?? body?.error ?? `Workspace activation failed: ${res.status}`,
+    )
+  }
+  return body
+}
+
 export async function initializeChatWorkspace(): Promise<Workspace> {
   const res = await fetch('/api/workspaces/chat/initialize', { method: 'POST' })
   const body = (await res.json().catch(() => null)) as
@@ -1128,50 +1290,57 @@ export async function initializeChatWorkspace(): Promise<Workspace> {
   return body.workspace
 }
 
-export const MANAGER_WORKSPACE_ID = 'workspace-manager'
+export const COMMANDER_WORKSPACE_ID = 'commander'
 
-export interface ManagerWorkspaceSnapshot {
-  readonly id: typeof MANAGER_WORKSPACE_ID
-  readonly tag: string
+export interface CommanderSnapshot {
+  readonly id: typeof COMMANDER_WORKSPACE_ID
+  readonly tag: 'Commander'
+  readonly initialized: boolean
+  readonly session: SessionRecord | null
+  readonly unreadReports: number
+  readonly activeWorkers: number
   readonly activeWorkspaceCount: number
-  readonly sessions: readonly SessionRecord[]
 }
 
-export interface ManagerQuickStartResult {
-  readonly manager: ManagerWorkspaceSnapshot
+export interface CommanderOpenInput {
+  readonly prompt?: string
+  readonly agent?: string
+  readonly credentialSlug?: string
+  readonly credentialSource?: 'native'
+  readonly model?: string | null
+  readonly reasoningEffort?: ModelReasoningEffort
+}
+
+export interface CommanderOpenResult {
+  readonly commander: CommanderSnapshot
   readonly session: SessionRecord
-  /** Pi opens in WebPi; native TUI runtimes return no structured snapshot. */
-  readonly snapshot: WebPiSnapshot | null
+  /** Web-capable runtimes return a live snapshot; native TUI runtimes return null. */
+  readonly snapshot: WebSessionSnapshot | null
 }
 
-export async function getWorkspaceManager(): Promise<ManagerWorkspaceSnapshot> {
-  const res = await fetch('/api/workspaces/manager')
-  const body = (await res.json().catch(() => null)) as { manager?: ManagerWorkspaceSnapshot; message?: string } | null
-  if (!res.ok || !body?.manager) throw new Error(body?.message ?? `manager load failed: ${res.status}`)
-  return body.manager
+export async function getCommander(): Promise<CommanderSnapshot> {
+  const res = await fetch('/api/workspaces/commander')
+  const body = (await res.json().catch(() => null)) as { commander?: CommanderSnapshot; message?: string; error?: string } | null
+  if (!res.ok || !body?.commander) throw new Error(body?.message ?? body?.error ?? `commander load failed: ${res.status}`)
+  return body.commander
 }
 
-export async function quickStartWorkspaceManager(
-  prompt: string,
-  agent: string,
-  credentialSlug?: string,
-  model?: string | null,
-  reasoningEffort?: ModelReasoningEffort,
-  credentialSource?: 'native',
-): Promise<ManagerQuickStartResult> {
-  const request: Record<string, unknown> = { prompt, agent };
-  if (credentialSource !== undefined) request['credentialSource'] = credentialSource;
-  if (credentialSlug !== undefined) request['credentialSlug'] = credentialSlug;
-  if (model) request['model'] = model;
-  if (reasoningEffort) request['reasoningEffort'] = reasoningEffort;
-  const res = await fetch('/api/workspaces/manager/quick-start', {
+export async function openCommander(input: CommanderOpenInput = {}): Promise<CommanderOpenResult> {
+  const request: Record<string, unknown> = {}
+  if (input.prompt !== undefined) request['prompt'] = input.prompt
+  if (input.agent !== undefined) request['agent'] = input.agent
+  if (input.credentialSource !== undefined) request['credentialSource'] = input.credentialSource
+  if (input.credentialSlug !== undefined) request['credentialSlug'] = input.credentialSlug
+  if (input.model) request['model'] = input.model
+  if (input.reasoningEffort) request['reasoningEffort'] = input.reasoningEffort
+  const res = await fetch('/api/workspaces/commander/open', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(request),
   })
-  const body = (await res.json().catch(() => null)) as (ManagerQuickStartResult & { message?: string; error?: string }) | null
-  if (!res.ok || !body?.manager || !body.session || !('snapshot' in body)) {
-    throw new Error(body?.message ?? body?.error ?? `manager start failed: ${res.status}`)
+  const body = (await res.json().catch(() => null)) as (CommanderOpenResult & { message?: string; error?: string }) | null
+  if (!res.ok || !body?.commander || !body.session || !('snapshot' in body)) {
+    throw new Error(body?.message ?? body?.error ?? `commander open failed: ${res.status}`)
   }
   return body
 }
@@ -1203,8 +1372,10 @@ export async function quickChat(
   model?: string | null,
   reasoningEffort?: ModelReasoningEffort,
   credentialSource?: 'native',
+      surface?: 'terminal' | 'webpi',
 ): Promise<QuickChatResult> {
   const body: Record<string, unknown> = { prompt };
+  if (surface) body['surface'] = surface;
   if (credentialSource !== undefined) body['credentialSource'] = credentialSource;
   if (agent !== undefined) body['agent'] = agent;
   if (credentialSlug !== undefined) body['credentialSlug'] = credentialSlug;
@@ -1250,7 +1421,13 @@ export async function resumeSession(
     const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
     throw new Error(body?.message ?? body?.error ?? `resume session failed: ${res.status}`);
   }
-  return (await res.json()) as SpawnedSession;
+  const body = await res.json().catch(() => null) as SpawnedSession | null;
+  if (!body || body.sessionId !== sessionId || body.wsId !== wsId
+    || typeof body.pid !== 'number' || !Number.isFinite(body.pid)
+    || typeof body.startedAt !== 'number' || !Number.isFinite(body.startedAt)) {
+    throw new Error('Unable to resume this Session: the server returned an invalid response. Please try again.');
+  }
+  return body;
 }
 
 export interface PausedSessionRuntimeUpdate {
@@ -1321,62 +1498,65 @@ export async function updateResumeRuntime(
   return { resumeId: body.resumeId, agent: body.agent, runtime: body.runtime };
 }
 
-export async function openWebPiSession(wsId: string, sessionId: string): Promise<WebPiSnapshot> {
-  const res = await fetch(
-    `/api/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(sessionId)}/webpi/open`,
-    { method: 'POST' },
-  );
-  const body = (await res.json().catch(() => null)) as { snapshot?: WebPiSnapshot; message?: string } | null;
-  if (!res.ok || !body?.snapshot) throw new Error(body?.message ?? `WebPi open failed: ${res.status}`);
+function webSessionUrl(wsId: string, sessionId: string, tail = ''): string {
+  return `/api/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(sessionId)}/web${tail}`;
+}
+
+async function webSessionMutation(url: string, action: string, payload?: unknown): Promise<WebSessionSnapshot> {
+  const res = await fetch(url, {
+    method: 'POST',
+    ...(payload === undefined
+      ? {}
+      : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }),
+  });
+  const body = (await res.json().catch(() => null)) as { snapshot?: WebSessionSnapshot; message?: string } | null;
+  if (!res.ok || !body?.snapshot) throw new Error(body?.message ?? `Web ${action} failed: ${res.status}`);
   return body.snapshot;
 }
 
-export async function getWebPiSession(
+export async function openWebSession(wsId: string, sessionId: string, runtime?: PausedSessionRuntimeUpdate): Promise<WebSessionSnapshot> {
+  return webSessionMutation(webSessionUrl(wsId, sessionId, '/open'), 'open', runtime);
+}
+
+export async function getWebSession(
   wsId: string,
   sessionId: string,
   revision?: number,
-): Promise<WebPiSnapshot | null> {
+): Promise<WebSessionSnapshot | null> {
   const query = revision === undefined ? '' : `?revision=${encodeURIComponent(String(revision))}`;
-  const res = await fetch(
-    `/api/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(sessionId)}/webpi${query}`,
-  );
+  const res = await fetch(webSessionUrl(wsId, sessionId, query));
   const body = (await res.json().catch(() => null)) as {
-    snapshot?: WebPiSnapshot;
+    snapshot?: WebSessionSnapshot;
     unchanged?: boolean;
     message?: string;
   } | null;
-  if (!res.ok) throw new Error(body?.message ?? `WebPi read failed: ${res.status}`);
+  if (!res.ok) throw new Error(body?.message ?? `Web read failed: ${res.status}`);
   if (body?.unchanged) return null;
-  if (!body?.snapshot) throw new Error('WebPi response has no snapshot');
+  if (!body?.snapshot) throw new Error('Web response has no snapshot');
   return body.snapshot;
 }
 
-export async function promptWebPiSession(
+export async function promptWebSession(
   wsId: string,
   sessionId: string,
   message: string,
-): Promise<WebPiSnapshot> {
-  const res = await fetch(
-    `/api/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(sessionId)}/webpi/prompt`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ message }),
-    },
-  );
-  const body = (await res.json().catch(() => null)) as { snapshot?: WebPiSnapshot; message?: string } | null;
-  if (!res.ok || !body?.snapshot) throw new Error(body?.message ?? `WebPi prompt failed: ${res.status}`);
-  return body.snapshot;
+): Promise<WebSessionSnapshot> {
+  return webSessionMutation(webSessionUrl(wsId, sessionId, '/prompt'), 'prompt', { message });
 }
 
-export async function abortWebPiSession(wsId: string, sessionId: string): Promise<WebPiSnapshot> {
-  const res = await fetch(
-    `/api/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(sessionId)}/webpi/abort`,
-    { method: 'POST' },
-  );
-  const body = (await res.json().catch(() => null)) as { snapshot?: WebPiSnapshot; message?: string } | null;
-  if (!res.ok || !body?.snapshot) throw new Error(body?.message ?? `WebPi abort failed: ${res.status}`);
-  return body.snapshot;
+export async function abortWebSession(wsId: string, sessionId: string): Promise<WebSessionSnapshot> {
+  return webSessionMutation(webSessionUrl(wsId, sessionId, '/abort'), 'abort');
+}
+
+/** Answer an offered option, or use an empty optionId and text for a question. */
+export async function respondWebSession(
+  wsId: string,
+  sessionId: string,
+  requestId: string,
+  optionId: string,
+  text?: string,
+): Promise<WebSessionSnapshot> {
+  return webSessionMutation(webSessionUrl(wsId, sessionId, '/respond'), 'respond', { requestId, optionId, ...(text !== undefined ? { text } : {}) });
 }
 
 /** Remove a conversation from the active floor (kills its process first). */
@@ -1494,7 +1674,6 @@ export async function purgeDepartedWorkspace(id: string): Promise<void> {
 export type WorkspaceMetadataPatch = {
   displayName?: string | null;
   description?: string | null;
-  defaultAgent?: string | null;
 };
 
 export async function updateWorkspaceMetadata(
@@ -1749,6 +1928,15 @@ export async function listAgentCredentials(agent: string): Promise<SavedCredenti
   return body.credentials;
 }
 
+/** Runtime-owned models and capabilities, using the same catalog contract as Vault access. */
+export async function listNativeModels(agent: string, workspaceId?: string, signal?: AbortSignal, force = false): Promise<import('../../api/config').ProviderModelCatalog> {
+  const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+  const response = await fetch(`/api/workspaces/agents/${encodeURIComponent(agent)}/models${query}`, { signal, method: force ? 'POST' : 'GET' });
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error || 'Model discovery failed');
+  return body;
+}
+
 /** Which vault credential a workspace's agent is currently configured with (null = none/hand-edited). */
 export interface WorkspaceCredentialDetection {
   /** True when the runtime has any usable native Workspace config, even when its key is hand-edited. */
@@ -1876,4 +2064,9 @@ export async function testAgentConfig(
   } catch {
     return { ok: false, error: `HTTP ${res.status}` };
   }
+}
+
+/** Read-only content URL, also forwarded through the desktop app protocol. */
+export function workspaceContentHref(wsId: string, path: string) {
+  return `/api/workspaces/${encodeURIComponent(wsId)}/content?path=${encodeURIComponent(path)}`
 }

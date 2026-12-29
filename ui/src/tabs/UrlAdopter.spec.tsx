@@ -48,6 +48,44 @@ beforeEach(() => {
 
 afterEach(cleanup)
 
+it('adopts / as the Trading Canvas default entry on trader projects', async () => {
+  render(<MemoryRouter initialEntries={['/']}><UrlAdopter /></MemoryRouter>)
+  await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({ kind: 'canvas', params: {} }))
+  expect(mocks.setSidebar).toHaveBeenCalledWith('canvas')
+})
+
+it('adopts /canvas as the standalone Trading Canvas workbench on trader projects', async () => {
+  render(<MemoryRouter initialEntries={['/canvas']}><UrlAdopter /></MemoryRouter>)
+  await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({ kind: 'canvas', params: {} }))
+  expect(mocks.setSidebar).toHaveBeenCalledWith('canvas')
+})
+
+it('adopts /quick-start as the independent Quick Start entry', async () => {
+  render(<MemoryRouter initialEntries={['/quick-start']}><UrlAdopter /></MemoryRouter>)
+  await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({ kind: 'quick-start', params: {} }))
+  expect(mocks.setSidebar).toHaveBeenCalledWith('quick-start')
+})
+
+it('preserves the Chat Harness landing route', async () => {
+  render(<MemoryRouter initialEntries={['/chat']}><UrlAdopter /></MemoryRouter>)
+  await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({ kind: 'chat-landing', params: {} }))
+  expect(mocks.setSidebar).toHaveBeenCalledWith('chat')
+})
+
+it.each(['/workspaces', '/workspaces/templates', '/workspaces/templates/chat'])('retires %s into Ask Alice', async path => {
+  render(<MemoryRouter initialEntries={[path]}><UrlAdopter /></MemoryRouter>)
+  await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({ kind: 'chat-landing', params: {} }))
+  expect(mocks.setSidebar).toHaveBeenCalledWith('chat')
+})
+
+it.each(['chat', 'auto-quant', 'prediction'] as const)('adopts a %s Workspace details deep link', async source => {
+  render(<MemoryRouter initialEntries={[`/${source}/workspaces/my%20workspace/details`]}><UrlAdopter /></MemoryRouter>)
+  await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({
+    kind: 'workspace-details', params: { wsId: 'my workspace', source },
+  }))
+  expect(mocks.setSidebar).toHaveBeenCalledWith(source)
+})
+
 describe('UrlAdopter file provenance', () => {
   it('restores an Auto Prediction file deep link with its Session return context', async () => {
     render(
@@ -102,7 +140,7 @@ describe('UrlAdopter file provenance', () => {
       kind: 'file-viewer',
       params: { wsId: 'workspace-1', path: 'README.md' },
     }))
-    expect(mocks.setSidebar).toHaveBeenCalledWith('workspaces')
+    expect(mocks.setSidebar).toHaveBeenCalledWith('chat')
   })
 
   it('restores a Tracked file deep link with its entity return context', async () => {
@@ -157,8 +195,8 @@ describe('UrlAdopter Auto Prediction', () => {
   })
 })
 
-describe('UrlAdopter Settings Harness', () => {
-  it('adopts the Harness settings category from /settings/harness', async () => {
+describe('UrlAdopter Settings visibility', () => {
+  it('redirects the former Harness path to visibility settings', async () => {
     render(
       <MemoryRouter initialEntries={['/settings/harness']}>
         <UrlAdopter />
@@ -167,7 +205,7 @@ describe('UrlAdopter Settings Harness', () => {
 
     await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({
       kind: 'settings',
-      params: { category: 'harness' },
+      params: { category: 'visibility' },
     }))
     expect(mocks.setSidebar).toHaveBeenCalledWith('settings')
   })
@@ -205,7 +243,62 @@ describe('UrlAdopter Settings Beta', () => {
   })
 })
 
+describe('UrlAdopter Settings Developer', () => {
+  it.each([
+    ['/settings/developer/runs', 'runs'],
+    ['/settings/developer/api', 'api'],
+    ['/automation', 'runs'],
+    ['/automation/runs', 'runs'],
+    ['/automation/api', 'api'],
+  ])('adopts %s into Settings Developer', async (path, tab) => {
+    render(<MemoryRouter initialEntries={[path]}><UrlAdopter /></MemoryRouter>)
+    await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({ kind: 'dev', params: { tab } }))
+    expect(mocks.setSidebar).toHaveBeenCalledWith('settings')
+    expect(mocks.setSidebar).not.toHaveBeenCalledWith('automation')
+  })
+
+  it('adopts a Developer page under Settings and highlights Settings', async () => {
+    render(
+      <MemoryRouter initialEntries={['/settings/developer/logs']}>
+        <UrlAdopter />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({
+      kind: 'dev',
+      params: { tab: 'logs' },
+    }))
+    expect(mocks.setSidebar).toHaveBeenCalledWith('settings')
+  })
+
+  it('redirects the legacy standalone Dev Panel route', async () => {
+    render(
+      <MemoryRouter initialEntries={['/dev/simulator']}>
+        <UrlAdopter />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({
+      kind: 'dev',
+      params: { tab: 'simulator' },
+    }))
+    expect(mocks.setSidebar).toHaveBeenCalledWith('settings')
+  })
+})
+
 describe('UrlAdopter Office occupancy', () => {
+  it('keeps the internal Office return checkpoint passive during an excursion', async () => {
+    render(
+      <MemoryRouter initialEntries={['/office/return']}>
+        <UrlAdopter />
+      </MemoryRouter>,
+    )
+
+    await Promise.resolve()
+    expect(mocks.openOrFocus).not.toHaveBeenCalled()
+    expect(mocks.setSidebar).not.toHaveBeenCalled()
+  })
+
   it('adopts the Office surface from /office', async () => {
     render(
       <MemoryRouter initialEntries={['/office']}>
@@ -281,4 +374,10 @@ describe('UrlAdopter Market News', () => {
     }))
     expect(mocks.setSidebar).toHaveBeenCalledWith('market')
   })
+})
+
+it('adopts the Machines deep link as a settings tab', async () => {
+  render(<MemoryRouter initialEntries={['/settings/machines']}><UrlAdopter /></MemoryRouter>)
+  await waitFor(() => expect(mocks.openOrFocus).toHaveBeenCalledWith({ kind: 'settings', params: { category: 'machines' } }))
+  expect(mocks.setSidebar).toHaveBeenCalledWith('settings')
 })

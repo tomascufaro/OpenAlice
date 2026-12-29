@@ -1,10 +1,12 @@
 import { authHandlers } from './auth'
+import { relayHandlers } from './relay'
 import { tradingHandlers } from './trading'
 import { workspacesHandlers } from './workspaces'
 import { inboxHandlers } from './inbox'
 import { entitiesHandlers } from './entities'
 import { scheduleHandlers } from './schedule'
 import { issuesHandlers } from './issues'
+import { dispatchHandlers } from './dispatch'
 import { wikilinkHandlers } from './wikilink'
 import { toolsSimulatorHandlers } from './toolsSimulator'
 import { marketHandlers } from './market'
@@ -17,6 +19,7 @@ import { newsListHandlers } from './newsList'
 import { devMiscHandlers } from './devMisc'
 import { headlessHandlers } from './headless'
 import { preferencesHandlers } from './preferences'
+import { updatesHandlers } from './updates'
 import { uiLayoutHandlers } from './ui-layout'
 import { inquiryHandlers } from './inquiries'
 import { connectorsHandlers } from './connectors'
@@ -28,12 +31,14 @@ import { catchAllHandlers } from './catchAll'
 // placed earlier.
 export const handlers = [
   ...authHandlers,
+  ...relayHandlers,
   ...tradingHandlers,
   ...workspacesHandlers,
   ...inboxHandlers,
   ...entitiesHandlers,
   ...scheduleHandlers,
   ...issuesHandlers,
+  ...dispatchHandlers,
   ...wikilinkHandlers,
   ...toolsSimulatorHandlers,
   ...marketHandlers,
@@ -46,6 +51,7 @@ export const handlers = [
   ...devMiscHandlers,
   ...headlessHandlers,
   ...preferencesHandlers,
+  ...updatesHandlers,
   ...uiLayoutHandlers,
   ...inquiryHandlers,
   ...connectorsHandlers,

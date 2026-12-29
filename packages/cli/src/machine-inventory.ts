@@ -9,10 +9,12 @@ import { access, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 
 import { readAliceProjectProduct, type AliceProjectProduct } from './alice-project-product.ts'
+import { CLI_VERSION } from './install-source.mjs'
 import { resolveSupervisorRootPath, type ResolveSupervisorRootOptions } from './launch-context.ts'
 import { inspectRuntime } from './lifecycle.mjs'
 import type { RegisteredMachine } from './machine-registry.ts'
 import {
+  machineIsEnabled,
   readMachineRegistrySummary,
   type MachineRegistrySummary,
 } from './machine-registry.ts'
@@ -149,7 +151,7 @@ export async function inspectLocalMachine(
       arch: options.arch ?? process.arch,
       hostname: (options.hostname ?? hostname)(),
       cliVersion: options.cliVersion ?? await readCliVersion(),
-      defaultProject: registry.defaultProject,
+      defaultProject: registry.defaultProject || null,
       projects,
       capabilities: currentMachineCapabilities(),
       issue: null,
@@ -161,6 +163,7 @@ export async function inspectRegisteredMachine(
   machine: RegisteredMachine,
   options: MachineInventoryOptions = {},
 ): Promise<MachineInventory> {
+  if (!machineIsEnabled(machine)) return disabledMachine(machine)
   const runRemote = options.runRemote ?? runSshCommand
   try {
     const output = await runRemote({
@@ -225,6 +228,7 @@ export async function inspectMachineFleet(
 }
 
 export function registeredMachinePlaceholder(machine: RegisteredMachine): MachineInventory {
+  if (!machineIsEnabled(machine)) return disabledMachine(machine)
   return {
     key: machine.key,
     displayName: machine.displayName,
@@ -417,6 +421,10 @@ function classifyRemoteInventoryError(error: unknown): {
   return { connection: 'offline', code: 'ESSHUNAVAILABLE', message: 'The machine could not be reached over SSH.' }
 }
 
+function disabledMachine(machine: RegisteredMachine): MachineInventory {
+  return unavailableMachine(machine, 'offline', 'EMACHINEDISABLED', 'Machine is disabled; enable it before connecting.')
+}
+
 function unavailableMachine(
   machine: RegisteredMachine,
   connection: Exclude<MachineConnectionState, 'local' | 'online'>,
@@ -468,9 +476,7 @@ function emptyRuntimeSummary(): ProjectRuntimeSummary {
 }
 
 async function readCliVersion(): Promise<string> {
-  const text = await readFile(new URL('../package.json', import.meta.url), 'utf8')
-  const value = JSON.parse(text) as unknown
-  return isRecord(value) && typeof value['version'] === 'string' ? value['version'] : 'unknown'
+  return CLI_VERSION
 }
 
 async function mapWithConcurrency<T, R>(

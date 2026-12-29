@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { globRss, grepRss, readRss, redditSignals, windowRss, type NewsToolContext } from './archive'
+import { createNewsArchiveTools, globRss, grepRss, readRss, redditSignals, windowRss, type NewsToolContext } from './archive'
 import type { NewsItem } from '../types'
 
 describe('news tools (pure functions)', () => {
@@ -312,8 +312,61 @@ describe('news tools (pure functions)', () => {
       expect(out[0].matchedText).toMatch(/Bitcoin/)
     })
   })
+})
+
+
+describe('archive tool provider boundary', () => {
+  const articles = Array.from({ length: 501 }, (_, index) => ({
+    id: index + 1, time: new Date(Date.now() - (502 - index) * 1000),
+    title: index === 0 ? 'rare catalyst' : 'routine update',
+    content: index === 0 ? 'rare catalyst evidence' : 'routine', metadata: {},
+  }))
+  const provider = {
+    getNewsV2: async ({ limit }: { limit?: number }) => limit ? articles.slice(-limit) : articles,
+  }
+  it('matches before limiting results, including articles older than the newest 500', async () => {
+    const tools = createNewsArchiveTools(provider)
+    for (const name of ['globRss', 'grepRss'] as const) {
+      const result = await tools[name].execute!({ pattern: 'rare catalyst', limit: 1 }, { toolCallId: 'test', messages: [] })
+      expect(result).toMatchObject([{ id: 1 }])
+    }
+    expect(await tools.readRss.execute!({ id: 1 }, { toolCallId: 'test', messages: [] })).toMatchObject({ id: 1 })
+  })
+  it('counts the complete indexed window before applying its output cap', async () => {
+    const many = Array.from({ length: 5001 }, (_, index) => ({ ...articles[0], id: index + 1 }))
+    const tools = createNewsArchiveTools({ getNewsV2: async ({ limit }) => limit ? many.slice(-limit) : many })
+    const result = await tools.windowRss.execute!({ from: '2020-01-01', limit: 1 }, { toolCallId: 'test', messages: [] })
+    expect(result).toMatchObject({ total: 5001, shown: 1, omitted: 5000, results: [{ id: 1 }] })
+  })
+  it('reads by durable id when the provider supports it', async () => {
+    const tools = createNewsArchiveTools({ getNewsV2: async () => [], getNewsById: async (id) => id === 1 ? articles[0] : null })
+    expect(await tools.readRss.execute!({ id: 1 }, { toolCallId: 'test', messages: [] })).toMatchObject({ id: 1 })
+    expect(await tools.readRss.execute!({ id: 9999 }, { toolCallId: 'test', messages: [] })).toMatchObject({ error: expect.any(String) })
+  })
 
   describe('redditSignals', () => {
+    const contextFor = (news: NewsItem[]): NewsToolContext => ({ getNews: async () => news })
+
+    it('refreshes the selected feeds and reports individual source failures', async () => {
+      const pulled: string[] = []
+      const tools = createNewsArchiveTools({ getNewsV2: async () => [] }, {
+        searchNews: async () => { throw new Error('Unexpected live search') },
+        pullSource: async (id) => {
+          pulled.push(id)
+          if (id === 'rss:reddit-insiderdata') throw new Error('HTTP 403')
+          return { id, fetched: 2, ingested: 1, durationMs: 1 }
+        },
+      })
+      const result = await tools.refreshRedditSignals.execute!({}, {} as never)
+      expect(pulled).toHaveLength(5)
+      expect(result).toMatchObject({
+        sources: expect.arrayContaining([
+          { source: 'reddit-insiderdata', error: 'HTTP 403' },
+          { source: 'reddit-tradewithcongress', fetched: 2, ingested: 1 },
+        ]),
+      })
+    })
+
     const redditNews: NewsItem[] = [
       {
         id: 101,
@@ -339,7 +392,7 @@ describe('news tools (pure functions)', () => {
     ]
 
     it('returns public Reddit signal leads with detected tickers', async () => {
-      const results = await redditSignals(createContext(redditNews), {})
+      const results = await redditSignals(contextFor(redditNews), {})
 
       expect(results.map((r) => r.id)).toEqual([101, 102])
       expect(results[0]).toMatchObject({
@@ -351,7 +404,7 @@ describe('news tools (pure functions)', () => {
     })
 
     it('filters by ticker and subreddit', async () => {
-      const results = await redditSignals(createContext(redditNews), {
+      const results = await redditSignals(contextFor(redditNews), {
         tickers: ['ASML'],
         subreddits: ['SecurityAnalysis'],
       })
@@ -361,7 +414,7 @@ describe('news tools (pure functions)', () => {
     })
 
     it('filters a selected discovery room', async () => {
-      const results = await redditSignals(createContext(redditNews), {
+      const results = await redditSignals(contextFor(redditNews), {
         subreddits: ['r/SecurityAnalysis'],
       })
 
@@ -370,7 +423,7 @@ describe('news tools (pure functions)', () => {
     })
 
     it('recognizes the additional on-demand discovery rooms', async () => {
-      const results = await redditSignals(createContext([
+      const results = await redditSignals(contextFor([
         { id: 104, time: new Date('2025-01-03T13:00:00Z'), title: 'Insider filing notes', content: 'Public discussion.', metadata: { source: 'reddit-insiderdata' } },
         { id: 105, time: new Date('2025-01-03T14:00:00Z'), title: 'Today stock ideas', content: 'Public discussion.', metadata: { source: 'reddit-stockstobuytoday' } },
       ]), {})

@@ -16,6 +16,7 @@
  * remove a session, use the sidebar's × button.
  */
 
+import { setLaunchPreview } from '../components/conversation/launch-preview'
 import {
   useCallback,
   useEffect,
@@ -36,23 +37,26 @@ import {
 } from '../components/workspace/terminalAppearance'
 import { WorkspaceAIConfigModal, type Tab } from '../components/workspace/WorkspaceAIConfigModal'
 import {
+  activateWorkspace as apiActivateWorkspace,
   deleteSession as apiDeleteSession,
   type AgentId,
   getIssueDefaultAgent,
   getAutoQuantDefaultWorkspace,
   getAutoPredictionDefaultWorkspace,
-  getWorkspaceManager,
+  getWorkspaceActivationPreview,
+  getCommander,
+  getWorkspaceSessionDirectory,
   getWorkspaceDefaultAgent,
   listTemplates,
   listWorkspaces,
   initializeAutoQuantWorkspace as apiInitializeAutoQuantWorkspace,
   initializeAutoPredictionWorkspace as apiInitializeAutoPredictionWorkspace,
   initializeChatWorkspace as apiInitializeChatWorkspace,
-  openWebPiSession as apiOpenWebPiSession,
+  openCommander as apiOpenCommander,
+  openWebSession as apiOpenWebSession,
   openResumeSession,
   pauseSession as apiPauseSession,
   quickChat as apiQuickChat,
-  quickStartWorkspaceManager as apiQuickStartWorkspaceManager,
   resumeSession as apiResumeSession,
   setSessionDisplayName as apiSetSessionDisplayName,
   setSessionPresence as apiSetSessionPresence,
@@ -65,13 +69,16 @@ import {
   updatePausedSessionRuntime as apiUpdatePausedSessionRuntime,
   updateWorkspaceMetadata,
   type PausedSessionRuntimeUpdate,
-  MANAGER_WORKSPACE_ID,
-  type ManagerQuickStartResult,
-  type ManagerWorkspaceSnapshot,
+  COMMANDER_WORKSPACE_ID,
+  type CommanderOpenInput,
+  type CommanderOpenResult,
+  type CommanderSnapshot,
   type SessionRecord,
   type TemplateInfo,
   type Workspace,
+  type WorkspaceActivationPreview,
 } from '../components/workspace/api'
+import { workspaceDisplayName } from '../components/workspace/display'
 import { useWorkspace } from '../tabs/store'
 import type { WorkspaceSource } from '../tabs/types'
 import {
@@ -91,7 +98,7 @@ function deprecatedExportTab(agent: AgentId | undefined): Tab | undefined {
 
 const LIST_POLL_MS = 3000
 
-export function WorkspacesProvider({ children }: { children: ReactNode }) {
+export function WorkspacesProvider({ children, renderContent }: { children: ReactNode; renderContent?: (content: ReactNode) => ReactNode }) {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [templates, setTemplates] = useState<TemplateInfo[]>([])
   const [templatesLoaded, setTemplatesLoaded] = useState(false)
@@ -106,9 +113,9 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
   const [defaultAgent, setDefaultAgentState] = useState<string | null>(null)
   const [issueDefaultAgent, setIssueDefaultAgentState] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
-  const [workspaceManager, setWorkspaceManager] = useState<ManagerWorkspaceSnapshot | null>(null)
-  const [workspaceManagerLoaded, setWorkspaceManagerLoaded] = useState(false)
-  const [workspaceManagerError, setWorkspaceManagerError] = useState<string | null>(null)
+  const [commander, setCommander] = useState<CommanderSnapshot | null>(null)
+  const [commanderLoaded, setCommanderLoaded] = useState(false)
+  const [commanderError, setCommanderError] = useState<string | null>(null)
   // Don't reconcile orphan tabs until we've successfully fetched the
   // workspaces list at least once — otherwise the initial `[]` looks like
   // "every workspace was just deleted" and a deep-linked workspace URL
@@ -122,8 +129,15 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     wsId: string
     agent?: AgentId
     section?: 'general' | 'launch' | 'ai' | 'template' | 'absorb'
+    absorbSourceWsId?: string
   } | null>(null)
   const [pendingSessionDelete, setPendingSessionDelete] = useState<{ wsId: string; sessionId: string } | null>(null)
+  const [activatingWorkspaceId, setActivatingWorkspaceId] = useState<string | null>(null)
+  const [pendingActivation, setPendingActivation] = useState<{
+    wsId: string
+    preview: WorkspaceActivationPreview
+    resolve: (activated: boolean) => void
+  } | null>(null)
   const { t } = useTranslation()
   const toast = useToast()
   const terminalAppearance = useTerminalAppearance()
@@ -153,15 +167,15 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const refreshWorkspaceManager = useCallback(async (): Promise<void> => {
+  const refreshCommander = useCallback(async (): Promise<void> => {
     try {
-      const incoming = await getWorkspaceManager()
-      setWorkspaceManager((current) => reconcileJsonSnapshot(current, incoming))
-      setWorkspaceManagerError(null)
+      const incoming = await getCommander()
+      setCommander((current) => reconcileJsonSnapshot(current, incoming))
+      setCommanderError(null)
     } catch (err) {
-      setWorkspaceManagerError((err as Error).message)
+      setCommanderError((err as Error).message)
     } finally {
-      setWorkspaceManagerLoaded(true)
+      setCommanderLoaded(true)
     }
   }, [])
 
@@ -211,10 +225,10 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
   }, [refresh])
 
   useEffect(() => {
-    void refreshWorkspaceManager()
-    const id = setInterval(() => void refreshWorkspaceManager(), LIST_POLL_MS)
+    void refreshCommander()
+    const id = setInterval(() => void refreshCommander(), LIST_POLL_MS)
     return () => clearInterval(id)
-  }, [refreshWorkspaceManager])
+  }, [refreshCommander])
 
   useEffect(() => {
     void refreshTemplates()
@@ -250,22 +264,6 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [hasLoaded, workspaces, closeTab])
-
-  // Manager Sessions use the same tab lifecycle but are intentionally absent
-  // from the business Workspace list above. Reconcile them against their own
-  // launcher-owned snapshot so a deleted Manager conversation cannot leave a
-  // dangling terminal tab.
-  useEffect(() => {
-    if (!workspaceManagerLoaded || workspaceManager === null) return
-    const validSessions = new Set(workspaceManager.sessions.map((session) => session.id))
-    const tabsSnap = useWorkspace.getState().tabs
-    for (const tabId of Object.keys(tabsSnap)) {
-      const tab = tabsSnap[tabId]
-      if (!tab || tab.spec.kind !== 'workspace-manager') continue
-      const sessionId = tab.spec.params.sessionId
-      if (sessionId && !validSessions.has(sessionId)) closeTab(tabId)
-    }
-  }, [closeTab, workspaceManager, workspaceManagerLoaded])
 
   const spawn = useCallback(
     async (wsId: string, opts: SpawnOpts = {}, source?: WorkspaceSource): Promise<void> => {
@@ -313,12 +311,27 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     setDefaultAgentState(saved)
   }, [])
 
+  const [interactiveConsent, setInteractiveConsent] = useState<{ resolve: (confirmed: boolean) => void } | null>(null)
+  const confirmInteractiveSession = useCallback(async (wsId: string, resumeId: string): Promise<boolean> => {
+    if (wsId === COMMANDER_WORKSPACE_ID) return true
+    const directory = await getWorkspaceSessionDirectory(wsId, resumeId)
+    const identity = directory.sessions.find((entry) => entry.resumeId === resumeId)
+    if (!identity?.issueAttached && identity?.rosterVisibility !== 'hidden') return true
+    return new Promise<boolean>((resolve) => {
+      setInteractiveConsent((previous) => {
+        previous?.resolve(false)
+        return { resolve }
+      })
+    })
+  }, [])
+
   const openHeadlessRun = useCallback(
     async (
       wsId: string,
       resumeId: string,
       opts: { title?: string } = {},
     ): Promise<void> => {
+      if (!await confirmInteractiveSession(wsId, resumeId)) return
       const { session } = await openResumeSession(wsId, resumeId, opts)
       let nextSession = session
       if (session.state === 'paused') {
@@ -359,7 +372,7 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
       })
       void refresh()
     },
-    [ensureTerminalAppearancePublished, openOrFocus, refresh, setSidebar],
+    [confirmInteractiveSession, ensureTerminalAppearancePublished, openOrFocus, refresh, setSidebar],
   )
 
   const setIssueDefaultAgent = useCallback(async (agent: string | null): Promise<void> => {
@@ -423,6 +436,7 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
       model?: string | null,
       reasoningEffort?: import('../api').ModelReasoningEffort,
       credentialSource?: 'native',
+      surface?: 'terminal' | 'webpi',
     ): Promise<string> => {
       await ensureTerminalAppearancePublished()
       const { workspace, session } = await apiQuickChat(
@@ -434,7 +448,9 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         model,
         reasoningEffort,
         credentialSource,
+        surface,
       )
+      if (session.surface === 'webpi') setLaunchPreview(workspace.id, session.sessionId, prompt)
       const nowIso = new Date().toISOString()
       const newRecord: SessionRecord = {
         id: session.sessionId,
@@ -483,27 +499,19 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     [ensureTerminalAppearancePublished, refresh, openOrFocus],
   )
 
-  const quickStartWorkspaceManager = useCallback(async (
-    prompt: string,
-    agent: string,
-    credentialSlug?: string,
-    model?: string | null,
-    reasoningEffort?: import('../api').ModelReasoningEffort,
-    credentialSource?: 'native',
-  ): Promise<ManagerQuickStartResult> => {
-    const result = await apiQuickStartWorkspaceManager(
-      prompt,
-      agent,
-      credentialSlug,
-      model,
-      reasoningEffort,
-      credentialSource,
-    )
-    setWorkspaceManager(result.manager)
-    setWorkspaceManagerLoaded(true)
-    setWorkspaceManagerError(null)
+  const openCommander = useCallback(async (
+    input: CommanderOpenInput = {},
+  ): Promise<CommanderOpenResult> => {
+    await ensureTerminalAppearancePublished()
+    const result = await apiOpenCommander(input)
+    if (input.prompt?.trim() && result.session.surface === 'webpi') {
+      setLaunchPreview(COMMANDER_WORKSPACE_ID, result.session.id, input.prompt.trim())
+    }
+    setCommander(result.commander)
+    setCommanderLoaded(true)
+    setCommanderError(null)
     return result
-  }, [])
+  }, [ensureTerminalAppearancePublished])
 
   const pauseSession = useCallback(
     async (wsId: string, sessionId: string): Promise<void> => {
@@ -513,29 +521,24 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         startedAt: null,
         lastActiveAt: new Date().toISOString(),
       }
-      if (wsId === MANAGER_WORKSPACE_ID) {
-        setWorkspaceManager((current) => patchManagerSession(current, sessionId, patch))
+      if (wsId === COMMANDER_WORKSPACE_ID) {
+        setCommander((current) => patchCommanderSession(current, sessionId, patch))
       } else {
         setWorkspaces((prev) => patchSession(prev, wsId, sessionId, patch))
       }
       await apiPauseSession(wsId, sessionId)
-      if (wsId === MANAGER_WORKSPACE_ID) void refreshWorkspaceManager()
+      if (wsId === COMMANDER_WORKSPACE_ID) void refreshCommander()
       else void refresh()
     },
-    [refresh, refreshWorkspaceManager],
+    [refresh, refreshCommander],
   )
 
   const resumeSession = useCallback(
     async (wsId: string, sessionId: string, source?: WorkspaceSource): Promise<void> => {
+      const record = workspaces.find((ws) => ws.id === wsId)?.sessions.find((entry) => entry.id === sessionId)
+      if (record && !await confirmInteractiveSession(wsId, record.resumeId)) throw new Error('Session opening was cancelled.')
       await ensureTerminalAppearancePublished()
-      let resp
-      try {
-        resp = await apiResumeSession(wsId, sessionId)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown error'
-        toast.error(`Could not resume this conversation: ${message}`)
-        return
-      }
+      const resp = await apiResumeSession(wsId, sessionId)
       const patch = {
         state: 'running' as const,
         surface: 'terminal' as const,
@@ -543,15 +546,13 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         startedAt: resp.startedAt,
         lastActiveAt: new Date().toISOString(),
       }
-      if (wsId === MANAGER_WORKSPACE_ID) {
-        setWorkspaceManager((current) => patchManagerSession(current, sessionId, patch))
+      if (wsId === COMMANDER_WORKSPACE_ID) {
+        setCommander((current) => patchCommanderSession(current, sessionId, patch))
+        setSidebar('commander')
+        openOrFocus({ kind: 'commander', params: {} })
+        void refreshCommander()
       } else {
         setWorkspaces((prev) => patchSession(prev, wsId, sessionId, patch))
-      }
-      if (wsId === MANAGER_WORKSPACE_ID) {
-        openOrFocus({ kind: 'workspace-manager', params: { sessionId } })
-        void refreshWorkspaceManager()
-      } else {
         openOrFocus({
           kind: 'workspace',
           params: { wsId, sessionId, ...(source ? { source } : {}) },
@@ -559,12 +560,14 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         void refresh()
       }
     },
-    [ensureTerminalAppearancePublished, refresh, refreshWorkspaceManager, openOrFocus],
+    [confirmInteractiveSession, workspaces, ensureTerminalAppearancePublished, refresh, refreshCommander, openOrFocus, setSidebar],
   )
 
-  const openWebPiSession = useCallback(
+  const openWebSession = useCallback(
     async (wsId: string, sessionId: string, source?: WorkspaceSource): Promise<void> => {
-      const snapshot = await apiOpenWebPiSession(wsId, sessionId)
+      const record = workspaces.find((ws) => ws.id === wsId)?.sessions.find((entry) => entry.id === sessionId)
+      if (record && !await confirmInteractiveSession(wsId, record.resumeId)) throw new Error('Session opening was cancelled.')
+      const snapshot = await apiOpenWebSession(wsId, sessionId)
       const patch = {
         state: 'running' as const,
         surface: 'webpi' as const,
@@ -572,10 +575,11 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         startedAt: snapshot.startedAt,
         lastActiveAt: new Date().toISOString(),
       }
-      if (wsId === MANAGER_WORKSPACE_ID) {
-        setWorkspaceManager((current) => patchManagerSession(current, sessionId, patch))
-        openOrFocus({ kind: 'workspace-manager', params: { sessionId } })
-        void refreshWorkspaceManager()
+      if (wsId === COMMANDER_WORKSPACE_ID) {
+        setCommander((current) => patchCommanderSession(current, sessionId, patch))
+        setSidebar('commander')
+        openOrFocus({ kind: 'commander', params: {} })
+        void refreshCommander()
       } else {
         setWorkspaces((prev) => patchSession(prev, wsId, sessionId, patch))
         openOrFocus({
@@ -585,13 +589,13 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         void refresh()
       }
     },
-    [openOrFocus, refresh, refreshWorkspaceManager],
+    [confirmInteractiveSession, workspaces, openOrFocus, refresh, refreshCommander, setSidebar],
   )
 
   const saveWorkspaceMetadata = useCallback(
     async (
       wsId: string,
-      metadata: { displayName?: string | null; description?: string | null; defaultAgent?: string | null },
+      metadata: { displayName?: string | null; description?: string | null },
     ): Promise<void> => {
       const updated = await updateWorkspaceMetadata(wsId, metadata)
       setWorkspaces((prev) => prev.map((w) => (w.id === wsId ? updated : w)))
@@ -616,31 +620,25 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         : null
       const focusedOwnsSession = focusedTab?.spec.kind === 'workspace'
         ? focusedTab.spec.params.wsId === wsId && focusedTab.spec.params.sessionId === sessionId
-        : focusedTab?.spec.kind === 'workspace-manager'
-          ? wsId === MANAGER_WORKSPACE_ID && focusedTab.spec.params.sessionId === sessionId
-          : false
+        : false
 
       // Deleting the Session currently on screen has a deterministic landing:
-      // its Workspace-level Session library. Open/focus that hub before closing
+      // its Workspace-level new-conversation composer. Open/focus that hub before closing
       // the pinned tab so closeTab's neighbour rule cannot send the user to an
       // unrelated editor.
       if (focusedOwnsSession) {
-        if (wsId === MANAGER_WORKSPACE_ID) {
-          openOrFocus({ kind: 'workspace-manager', params: {} })
-        } else {
-          const source = focusedTab?.spec.kind === 'workspace'
-            ? focusedTab.spec.params.source
-            : undefined
-          openOrFocus({
-            kind: 'workspace',
-            params: { wsId, ...(source ? { source } : {}) },
-          })
-        }
+        const source = focusedTab?.spec.kind === 'workspace'
+          ? focusedTab.spec.params.source
+          : undefined
+        openOrFocus({
+          kind: 'workspace',
+          params: { wsId, ...(source ? { source } : {}) },
+        })
       }
 
       // Optimistic remove.
-      if (wsId === MANAGER_WORKSPACE_ID) {
-        setWorkspaceManager((current) => removeManagerSession(current, sessionId))
+      if (wsId === COMMANDER_WORKSPACE_ID) {
+        setCommander((current) => clearCommanderSession(current, sessionId))
       } else {
         setWorkspaces((prev) =>
           prev.map((w) =>
@@ -655,18 +653,16 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         const tab = tabsSnap[tabId]
         const ownsSession = tab?.spec.kind === 'workspace'
           ? tab.spec.params.wsId === wsId && tab.spec.params.sessionId === sessionId
-          : tab?.spec.kind === 'workspace-manager'
-            ? wsId === MANAGER_WORKSPACE_ID && tab.spec.params.sessionId === sessionId
-            : false
+          : false
         if (ownsSession) {
           closeTab(tabId)
         }
       }
       await apiDeleteSession(wsId, sessionId)
-      if (wsId === MANAGER_WORKSPACE_ID) void refreshWorkspaceManager()
+      if (wsId === COMMANDER_WORKSPACE_ID) void refreshCommander()
       else void refresh()
     },
-    [refresh, refreshWorkspaceManager, closeTab, openOrFocus],
+    [refresh, refreshCommander, closeTab, openOrFocus],
   )
 
   // Public delete = confirm first (the × sits next to the open-conversation hit
@@ -708,24 +704,19 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
         }),
       }
     }))
-    if (wsId === MANAGER_WORKSPACE_ID) {
-      setWorkspaceManager((current) => {
-        if (!current) return current
-        return {
-          ...current,
-          sessions: current.sessions.map((session) => {
-            if (session.resumeId !== resumeId) return session
-            if (result.displayName) return { ...session, displayName: result.displayName }
-            const { displayName: _cleared, ...rest } = session
-            return rest
-          }),
-        }
+    if (wsId === COMMANDER_WORKSPACE_ID) {
+      setCommander((current) => {
+        if (!current?.session || current.session.resumeId !== resumeId) return current
+        const nextSession = result.displayName
+          ? { ...current.session, displayName: result.displayName }
+          : (({ displayName: _cleared, ...rest }) => rest)(current.session)
+        return { ...current, session: nextSession }
       })
-      void refreshWorkspaceManager()
+      void refreshCommander()
     } else {
       void refresh()
     }
-  }, [refresh, refreshWorkspaceManager])
+  }, [refresh, refreshCommander])
 
   const updateSessionRuntime = useCallback(async (
     wsId: string,
@@ -733,12 +724,12 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     update: PausedSessionRuntimeUpdate,
   ): Promise<void> => {
     const updated = await apiUpdatePausedSessionRuntime(wsId, sessionId, update)
-    if (wsId === MANAGER_WORKSPACE_ID) {
-      setWorkspaceManager((current) => patchManagerSession(current, sessionId, {
+    if (wsId === COMMANDER_WORKSPACE_ID) {
+      setCommander((current) => patchCommanderSession(current, sessionId, {
         runtime: updated.runtime,
         ...(updated.displayName ? { displayName: updated.displayName } : {}),
       }))
-      void refreshWorkspaceManager()
+      void refreshCommander()
     } else {
       setWorkspaces((prev) => patchSession(prev, wsId, sessionId, {
         runtime: updated.runtime,
@@ -746,17 +737,94 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
       }))
       void refresh()
     }
-  }, [refresh, refreshWorkspaceManager])
+  }, [refresh, refreshCommander])
+
+  const commitActivateWorkspace = useCallback(async (wsId: string): Promise<boolean> => {
+    setActivatingWorkspaceId(wsId)
+    try {
+      const result = await apiActivateWorkspace(wsId)
+      const activated = result.workspace
+      setWorkspaces((prev) => prev.map((candidate) => {
+        if (candidate.id === activated.id) {
+          return { ...candidate, ...activated, activationState: 'active' }
+        }
+        if (result.previousActiveId && candidate.id === result.previousActiveId) {
+          return { ...candidate, activationState: 'standby' }
+        }
+        return candidate
+      }))
+      if (activated.template === 'auto-quant-v2') {
+        setAutoQuantDefaultWorkspaceId(activated.id)
+        setAutoQuantPreferenceError(null)
+      } else if (activated.template === 'auto-prediction') {
+        setAutoPredictionDefaultWorkspaceId(activated.id)
+        setAutoPredictionPreferenceError(null)
+      }
+      await Promise.all([
+        refresh(),
+        refreshAutoQuantPreference(),
+        refreshAutoPredictionPreference(),
+      ])
+      toast.success(
+        t('workspace.activation.activatedToast', {
+          workspace: workspaceDisplayName(activated),
+        }),
+      )
+      return true
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('workspace.activation.activateFailed'))
+      return false
+    } finally {
+      setActivatingWorkspaceId((current) => (current === wsId ? null : current))
+    }
+  }, [refresh, refreshAutoPredictionPreference, refreshAutoQuantPreference, t, toast])
+
+  const requestActivateWorkspace = useCallback(async (wsId: string): Promise<boolean> => {
+    setActivatingWorkspaceId(wsId)
+    try {
+      const preview = await getWorkspaceActivationPreview(wsId)
+      if (preview.alreadyActive) {
+        await refresh()
+        setActivatingWorkspaceId((current) => (current === wsId ? null : current))
+        return true
+      }
+      const currentActive = preview.currentActive
+      const needsConfirm = Boolean(
+        currentActive
+        && (
+          currentActive.openIssueCount > 0
+          || currentActive.scheduledIssueCount > 0
+          || currentActive.inFlightRunCount > 0
+        ),
+      )
+      if (!needsConfirm) {
+        return await commitActivateWorkspace(wsId)
+      }
+      setActivatingWorkspaceId((current) => (current === wsId ? null : current))
+      return await new Promise<boolean>((resolve) => {
+        setPendingActivation((previous) => {
+          previous?.resolve(false)
+          return { wsId, preview, resolve }
+        })
+      })
+    } catch (err) {
+      setActivatingWorkspaceId((current) => (current === wsId ? null : current))
+      toast.error(err instanceof Error ? err.message : t('workspace.activation.activateFailed'))
+      return false
+    }
+  }, [commitActivateWorkspace, refresh, t, toast])
 
   const openAgentConfig = useCallback((
     wsId: string,
     agent?: AgentId,
     section?: 'general' | 'launch' | 'ai' | 'template' | 'absorb',
+    absorbSourceWsId?: string,
   ): void => {
     setConfiguringAgentTarget({
       wsId,
       ...(agent ? { agent } : {}),
       ...(section ? { section } : {}),
+      ...(absorbSourceWsId ? { absorbSourceWsId } : {}),
     })
   }, [])
 
@@ -769,9 +837,9 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     defaultAgent,
     issueDefaultAgent,
     listError,
-    workspaceManager,
-    workspaceManagerLoaded,
-    workspaceManagerError,
+    commander,
+    commanderLoaded,
+    commanderError,
     hasLoaded,
     templatesLoaded,
     templatesError,
@@ -781,12 +849,14 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     autoPredictionDefaultWorkspaceId,
     autoPredictionPreferenceLoaded,
     autoPredictionPreferenceError,
+    activatingWorkspaceId,
+    requestActivateWorkspace,
     refresh,
     refreshTemplates,
     refreshAutoQuantPreference,
     refreshAutoPredictionPreference,
-    refreshWorkspaceManager,
-    quickStartWorkspaceManager,
+    refreshCommander,
+    openCommander,
     spawn,
     openHeadlessRun,
     setDefaultAgent,
@@ -799,7 +869,7 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     quickChat,
     pauseSession,
     resumeSession,
-    openWebPiSession,
+    openWebSession,
     requestDeleteSession,
     setSessionPresence,
     setSessionDisplayName,
@@ -808,6 +878,7 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     saveWorkspaceMetadata,
     renameWorkspace,
   }), [
+    activatingWorkspaceId,
     agents,
     autoPredictionDefaultWorkspaceId,
     autoPredictionPreferenceError,
@@ -815,6 +886,9 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     autoQuantDefaultWorkspaceId,
     autoQuantPreferenceError,
     autoQuantPreferenceLoaded,
+    commander,
+    commanderError,
+    commanderLoaded,
     defaultAgent,
     hasLoaded,
     initializeAutoQuant,
@@ -823,17 +897,18 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     issueDefaultAgent,
     listError,
     openAgentConfig,
+    openCommander,
     openHeadlessRun,
-    openWebPiSession,
+    openWebSession,
     pauseSession,
     quickChat,
-    quickStartWorkspaceManager,
     refresh,
     refreshAutoPredictionPreference,
     refreshAutoQuantPreference,
+    refreshCommander,
     refreshTemplates,
-    refreshWorkspaceManager,
     renameWorkspace,
+    requestActivateWorkspace,
     requestDeleteSession,
     setSessionPresence,
     setSessionDisplayName,
@@ -848,24 +923,43 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     templates,
     templatesError,
     templatesLoaded,
-    workspaceManager,
-    workspaceManagerError,
-    workspaceManagerLoaded,
     workspaces,
   ])
 
   const pendingDeleteSession = pendingSessionDelete
-    ? (pendingSessionDelete.wsId === MANAGER_WORKSPACE_ID
-        ? workspaceManager?.sessions.find((s) => s.id === pendingSessionDelete.sessionId) ?? null
+    ? (pendingSessionDelete.wsId === COMMANDER_WORKSPACE_ID
+        ? (commander?.session?.id === pendingSessionDelete.sessionId ? commander.session : null)
         : workspaces.find((w) => w.id === pendingSessionDelete.wsId)?.sessions
             .find((s) => s.id === pendingSessionDelete.sessionId) ?? null)
     : null
   const pendingDeleteLabel =
     pendingDeleteSession?.title?.trim() || pendingDeleteSession?.name || ''
 
-  return (
-    <WorkspaceActionsContext.Provider value={workspaceActions}>
-      <WorkspacesContext.Provider value={contextValue}>
+  const pendingActivationTarget = pendingActivation
+    ? workspaces.find((w) => w.id === pendingActivation.wsId) ?? null
+    : null
+  const pendingActivationTargetLabel = pendingActivationTarget
+    ? workspaceDisplayName(pendingActivationTarget)
+    : pendingActivation?.wsId ?? ''
+  const pendingActivationPrevious = pendingActivation?.preview.currentActive ?? null
+  const pendingActivationPreviousLabel = pendingActivationPrevious
+    ? (pendingActivationPrevious.displayName?.trim() || pendingActivationPrevious.tag)
+    : ''
+  const pendingActivationCounts: string[] = pendingActivationPrevious
+    ? [
+        pendingActivationPrevious.openIssueCount > 0
+          ? String(t('workspace.activation.confirmOpenIssues', { count: pendingActivationPrevious.openIssueCount }))
+          : null,
+        pendingActivationPrevious.scheduledIssueCount > 0
+          ? String(t('workspace.activation.confirmScheduledIssues', { count: pendingActivationPrevious.scheduledIssueCount }))
+          : null,
+        pendingActivationPrevious.inFlightRunCount > 0
+          ? String(t('workspace.activation.confirmInFlightRuns', { count: pendingActivationPrevious.inFlightRunCount }))
+          : null,
+      ].filter((item): item is string => item !== null)
+    : []
+
+  const content = <>
         {children}
         {configuringAgentTarget !== null && (
           <WorkspaceAIConfigModal
@@ -878,6 +972,7 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
                   ? 'launch'
                   : 'general'
             )}
+            initialAbsorbSourceId={configuringAgentTarget.absorbSourceWsId}
             onAiSaved={({ model, runtimeLabel, workspaceLabel }) => {
               toast.success(model
                 ? t('workspaceSettings.ai.savedModelToast', {
@@ -893,6 +988,15 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
             onClose={() => setConfiguringAgentTarget(null)}
           />
         )}
+        {interactiveConsent && <ConfirmDialog
+          title={t('workspace.interactiveOwnership.title')}
+          message={t('workspace.interactiveOwnership.message')}
+          confirmLabel={t('workspace.interactiveOwnership.confirm')}
+          cancelLabel={t('common.cancel')}
+          variant="primary"
+          onConfirm={() => { interactiveConsent.resolve(true); setInteractiveConsent(null) }}
+          onClose={() => { interactiveConsent.resolve(false); setInteractiveConsent(null) }}
+        />}
         {pendingSessionDelete !== null && (
           <ConfirmDialog
             title={t('chat.deleteSessionTitle')}
@@ -907,6 +1011,49 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
             onClose={() => setPendingSessionDelete(null)}
           />
         )}
+        {pendingActivation !== null && (
+          <ConfirmDialog
+            title={t('workspace.activation.confirmTitle', { workspace: pendingActivationTargetLabel })}
+            message={(
+              <div className="space-y-2.5">
+                <p>
+                  {t('workspace.activation.confirmSummary', { previous: pendingActivationPreviousLabel })}
+                </p>
+                {pendingActivationCounts.length > 0 && (
+                  <ul className="list-disc space-y-1 pl-5 text-[12px] text-muted-foreground">
+                    {pendingActivationCounts.map((item) => (
+                      <li key={item} className="tabular-nums text-foreground">{item}</li>
+                    ))}
+                  </ul>
+                )}
+                <p className="text-[12px] text-muted-foreground">
+                  {t('workspace.activation.confirmSafeNote')}
+                </p>
+              </div>
+            )}
+            confirmLabel={t('workspace.activation.activate')}
+            cancelLabel={t('common.cancel')}
+            workingLabel={t('workspace.activation.activating')}
+            variant="primary"
+            onConfirm={async () => {
+              const target = pendingActivation
+              const activated = await commitActivateWorkspace(target.wsId)
+              setPendingActivation(null)
+              target.resolve(activated)
+            }}
+            onClose={() => {
+              const target = pendingActivation
+              setPendingActivation(null)
+              target.resolve(false)
+            }}
+          />
+        )}
+  </>
+
+  return (
+    <WorkspaceActionsContext.Provider value={workspaceActions}>
+      <WorkspacesContext.Provider value={contextValue}>
+        {renderContent ? renderContent(content) : content}
       </WorkspacesContext.Provider>
     </WorkspaceActionsContext.Provider>
   )
@@ -925,27 +1072,26 @@ function patchSession(
   )
 }
 
-function patchManagerSession(
-  manager: ManagerWorkspaceSnapshot | null,
+function patchCommanderSession(
+  commander: CommanderSnapshot | null,
   sessionId: string,
   patch: Partial<SessionRecord>,
-): ManagerWorkspaceSnapshot | null {
-  if (manager === null) return null
+): CommanderSnapshot | null {
+  if (commander === null || commander.session?.id !== sessionId) return commander
   return {
-    ...manager,
-    sessions: manager.sessions.map((session) => (
-      session.id === sessionId ? { ...session, ...patch } : session
-    )),
+    ...commander,
+    session: { ...commander.session, ...patch },
   }
 }
 
-function removeManagerSession(
-  manager: ManagerWorkspaceSnapshot | null,
+function clearCommanderSession(
+  commander: CommanderSnapshot | null,
   sessionId: string,
-): ManagerWorkspaceSnapshot | null {
-  if (manager === null) return null
+): CommanderSnapshot | null {
+  if (commander === null || commander.session?.id !== sessionId) return commander
   return {
-    ...manager,
-    sessions: manager.sessions.filter((session) => session.id !== sessionId),
+    ...commander,
+    initialized: false,
+    session: null,
   }
 }

@@ -5,6 +5,7 @@
 import { createInterface } from 'node:readline/promises'
 import { stdin as input, stdout as output } from 'node:process'
 import { posix, resolve } from 'node:path'
+import type { Readable } from 'node:stream'
 
 import {
   copyAiCredentials,
@@ -18,6 +19,8 @@ import {
 } from './machine-inventory.ts'
 import {
   readMachineRegistrySummary,
+  findRegisteredMachine,
+  requireMachineEnabled,
   type MachineRegistrySummary,
   type RegisteredMachine,
 } from './machine-registry.ts'
@@ -112,6 +115,7 @@ export interface ProjectCommandIo {
     stderr?: { write(chunk: string): void }
   }) => Promise<ProjectTransferReceipt>
   receiveTransfer?: () => Promise<ProjectTransferReceipt>
+  transferSource?: Readable
 }
 
 export async function runProjectCommand(
@@ -240,7 +244,7 @@ async function runProjectTransfer(argv: string[], io: ProjectCommandIo): Promise
     env: io.env,
     supervisorRoot: io.supervisorRoot,
   })))()
-  const machine = requireRegisteredMachine(machines, options.machine)
+  let machine = requireRegisteredMachine(machines, options.machine)
   const inspectMachine = io.inspectMachine ?? ((entry) => inspectRegisteredMachine(entry, {
     env: io.env,
     supervisorRoot: io.supervisorRoot,
@@ -325,6 +329,15 @@ async function runProjectTransfer(argv: string[], io: ProjectCommandIo): Promise
 
   sourceRuntime = await inspectSource(source.home)
   if (sourceRuntime.class !== 'absent') throw transferBlocked('Source Runtime changed after planning; transfer was not started.')
+  const latestMachines = await (io.loadMachines ?? (() => readMachineRegistrySummary({
+    env: io.env,
+    supervisorRoot: io.supervisorRoot,
+  })))()
+  const latestMachine = requireRegisteredMachine(latestMachines, machine.id ?? machine.key)
+  if (latestMachine.sshTarget !== machine.sshTarget || latestMachine.sshPort !== machine.sshPort || latestMachine.identityFile !== machine.identityFile) {
+    throw transferBlocked('Destination connection changed after planning; re-run the transfer plan.')
+  }
+  machine = latestMachine
   remote = await inspectMachine(machine)
   if (remote.connection !== 'online' || !remote.capabilities.transferReceive) {
     throw transferBlocked('Destination Machine changed after planning; transfer was not started.')
@@ -348,7 +361,7 @@ async function runProjectTransferReceive(argv: string[], io: ProjectCommandIo): 
   if (argv.length > 0) throw usageError('project transfer-receive does not accept arguments')
   const supervisorRoot = io.supervisorRoot ?? resolveSupervisorRootPath({ env: io.env })
   const receive = io.receiveTransfer ?? (() => receiveProjectTransferStream({
-    source: process.stdin,
+    source: io.transferSource ?? process.stdin,
     register: async (plan) => {
       const context = { supervisorRoot }
       const registry = await readSupervisorAliceProjectRegistry(context, { env: io.env })
@@ -424,6 +437,9 @@ export function formatProjectTransferPlan(plan: ProjectTransferPlan): string {
   const excludedSessions = plan.excluded
     .filter((entry) => entry.reason === 'session-plane' || entry.reason === 'untracked-session-dossier')
     .reduce((sum, entry) => sum + entry.files, 0)
+  const excludedMachineLocal = plan.excluded
+    .filter((entry) => entry.reason === 'machine-local')
+    .reduce((sum, entry) => sum + entry.files, 0)
   const credentials = plan.policy.credentials === 'omit'
     ? 'omitted by request'
     : `${plan.credentials.ai.count} AI, ${plan.credentials.broker.count} broker, ${plan.credentials.connector.count} Connector, ${plan.credentials.providerKeys.count} provider key(s)`
@@ -439,6 +455,7 @@ export function formatProjectTransferPlan(plan: ProjectTransferPlan): string {
     `  Free space   ${formatBytes(plan.destination.requiredFreeBytes)} required on destination`,
     `  Credentials  ${credentials}`,
     `  Sessions     0 imported; ${excludedSessions} runtime file(s) excluded`,
+    `  Machine      ${excludedMachineLocal} machine-local file(s) or link(s) excluded`,
     `  Issues       ${plan.scheduledIssues.length} exact-Session scheduled owner(s); policy ${plan.policy.scheduledIssues ?? 'required'}`,
   ]
   if (plan.blockers.length > 0) {
@@ -459,8 +476,9 @@ function formatProjectTransferReceipt(receipt: ProjectTransferReceipt): string {
 }
 
 function requireRegisteredMachine(summary: MachineRegistrySummary, key: string): RegisteredMachine {
-  const machine = summary.machines.find((entry) => entry.key === key)
+  const machine = findRegisteredMachine(summary, key)
   if (!machine) throw usageError(`Machine "${key}" is not registered.`)
+  requireMachineEnabled(machine)
   return machine
 }
 
@@ -528,7 +546,7 @@ function parseCopyArgs(argv: string[]): { from?: string; to?: string; yes: boole
 }
 
 async function loadRegistry(io: ProjectCommandIo) {
-  const context = await (io.resolveContext ?? (() => resolveStoredLaunchContext({})))()
+  const context = await (io.resolveContext ?? (() => resolveStoredLaunchContext({ project: 'default' })))()
   const registry = await (io.loadRegistry ?? readSupervisorAliceProjectRegistry)(context)
   return { context, registry }
 }

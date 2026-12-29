@@ -15,7 +15,7 @@ import { createHash, randomBytes } from 'node:crypto'
 
 // ==================== Types ====================
 
-export type BrokerEngine = 'ccxt' | 'alpaca' | 'ibkr' | 'leverup' | 'longbridge' | 'mock' | 'sim'
+export type BrokerEngine = 'ccxt' | 'alpaca' | 'ibkr' | 'leverup' | 'longbridge' | 'mock' | (string & {})
 
 export interface ModeOption {
   id: string
@@ -336,8 +336,8 @@ export const CCXT_CUSTOM_PRESET: BrokerPresetDef = {
 
 export const ALPACA_PRESET: BrokerPresetDef = {
   id: 'alpaca',
-  label: 'Alpaca (US Equities)',
-  description: 'Commission-free US stocks and ETFs with fractional shares.',
+  label: 'Alpaca (Stocks & Crypto)',
+  description: 'US stocks, ETFs and spot crypto trading; read-only option contracts and snapshots.',
   category: 'recommended',
   hint: 'Paper and Live use **separate** API keys — generate from the matching dashboard at alpaca.markets. Paper is free and unlimited; Live places real orders on real money.',
   defaultName: 'alpaca-paper',
@@ -371,7 +371,7 @@ export const IBKR_PRESET: BrokerPresetDef = {
   label: 'IBKR (TWS / IB Gateway)',
   description: 'Interactive Brokers via local TWS or IB Gateway socket — stocks, options, futures, FX, bonds.',
   category: 'recommended',
-  hint: 'IBKR auth happens via your TWS/Gateway login — no API keys here. Make sure TWS is running and "Enable ActiveX and Socket Clients" is on (File → Global Configuration → API → Settings). Default ports: 7496 (live) / 7497 (paper). For IB Gateway: 4001 (live) / 4002 (paper).',
+  hint: 'Log in to TWS or IB Gateway — no API keys here. TWS: enable "ActiveX and Socket Clients" in Global Configuration → API → Settings; default ports are 7496 (live) / 7497 (paper). IB Gateway: socket API access is enabled by default; no TWS checkbox is needed. Default ports are 4001 (live) / 4002 (paper). Match the port here to the Socket port in the application you are running.',
   defaultName: 'ibkr',
   badge: 'IB',
   badgeColor: 'text-warning',
@@ -469,34 +469,6 @@ Paste the **private key of the authorized wallet** below. LeverUp's team confirm
 
 // ==================== Testing presets ====================
 
-export const SIM_PRESET: BrokerPresetDef = {
-  id: 'sim',
-  label: 'Sim Broker (paper)',
-  description: 'Persistent paper account with market-data-priced fills and no broker credentials.',
-  category: 'testing',
-  hint: 'No real credentials required. Market orders fill from the configured market-data quote with optional slippage; limit and stop orders fill lazily when quotes cross their trigger price.',
-  defaultName: 'sim',
-  badge: 'SIM',
-  badgeColor: 'text-warning',
-  engine: 'sim',
-  guardCategory: 'securities',
-  zodSchema: z.object({
-    initialCash: z.coerce.number().positive().default(100_000).describe('Initial Cash'),
-    currency: z.string().default('USD').describe('Base Currency'),
-    slippageBps: z.coerce.number().min(0).default(5).describe('Slippage (bps)'),
-    commissionPerTrade: z.coerce.number().min(0).default(1).describe('Commission Per Trade'),
-  }),
-  subtitleFields: [{ field: 'currency', prefix: 'Sim · ' }],
-  fingerprintFields: ['currency'],
-  toEngineConfig: (d) => ({
-    initialCash: d.initialCash,
-    currency: d.currency,
-    slippageBps: d.slippageBps,
-    commissionPerTrade: d.commissionPerTrade,
-  }),
-  isPaper: () => true,
-}
-
 export const SIMULATOR_PRESET: BrokerPresetDef = {
   id: 'mock-simulator',
   label: 'Simulator (testing only)',
@@ -546,7 +518,6 @@ export const BROKER_PRESET_CATALOG: BrokerPresetDef[] = [
   // Escape hatch — untested CCXT exchanges; lives at the end of Crypto.
   CCXT_CUSTOM_PRESET,
   // ---- Testing ----
-  SIM_PRESET,
   SIMULATOR_PRESET,
 ]
 

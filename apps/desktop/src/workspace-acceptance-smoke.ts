@@ -10,6 +10,7 @@ export interface WorkspaceAcceptanceReceipt {
   readonly durationMs: number
   readonly error?: string
   readonly checks: {
+    readonly updateLifecycle: boolean
     readonly workspaceCreated: boolean
     readonly gitReady: boolean
     readonly cliEnvironmentInjected: boolean
@@ -52,6 +53,7 @@ export async function runRendererWorkspaceAcceptanceSmoke(
     const shellMarker = '__OPENALICE_WORKSPACE_CLI_CONTRACT_OK__'
     const shellFailureMarker = '__OPENALICE_WORKSPACE_CLI_STEP_FAILED__'
     const checks = {
+      updateLifecycle: false,
       workspaceCreated: false,
       gitReady: false,
       cliEnvironmentInjected: false,
@@ -76,12 +78,18 @@ export async function runRendererWorkspaceAcceptanceSmoke(
       const owner = snapshot?.workspaces?.find((row) => row.wsId === workspaceId)
       return Boolean(owner?.issues?.some((issue) => issue.id === issueId))
     }
+    const fetchIssueDetail = async (workspaceId, issueId) => {
+      const res = await fetch(
+        '/api/issues/' + encodeURIComponent(workspaceId) + '/' + encodeURIComponent(issueId),
+      )
+      // Atomic issue status rewrites can briefly return 404 between unlink/rename ticks.
+      if (res.status === 404) return null
+      return json(res)
+    }
     const waitForScheduledRun = async (workspaceId, issueId) => {
       const deadline = Date.now() + 120000
       while (Date.now() < deadline) {
-        const detail = await json(await fetch(
-          '/api/issues/' + encodeURIComponent(workspaceId) + '/' + encodeURIComponent(issueId),
-        ))
+        const detail = await fetchIssueDetail(workspaceId, issueId)
         const record = detail?.runs?.[0]
         if (record && record.status !== 'running') return { record, detail }
         await new Promise((resolve) => setTimeout(resolve, 100))
@@ -91,9 +99,7 @@ export async function runRendererWorkspaceAcceptanceSmoke(
     const waitForIssueStatus = async (workspaceId, issueId, status) => {
       const deadline = Date.now() + 10000
       while (Date.now() < deadline) {
-        const detail = await json(await fetch(
-          '/api/issues/' + encodeURIComponent(workspaceId) + '/' + encodeURIComponent(issueId),
-        ))
+        const detail = await fetchIssueDetail(workspaceId, issueId)
         if (detail?.issue?.status === status) return detail
         await new Promise((resolve) => setTimeout(resolve, 100))
       }
@@ -227,9 +233,21 @@ export async function runRendererWorkspaceAcceptanceSmoke(
           () => shellReadyReject(new Error('Workspace shell-ready timeout: ' + output.slice(-4000))),
           10000,
         )
-        bridge.send(connectionId, new TextEncoder().encode(
+        const shellProbe = new TextEncoder().encode(
           "printf '__OPENALICE_%s_READY__\\\\n' 'SHELL'\\r",
-        ))
+        )
+        // A quiet terminal is not a reliable readiness signal: ConPTY may keep
+        // emitting prompt-control bytes after the login shell is usable. This
+        // probe has no side effects, so use its marker as the readiness signal
+        // and retry until the shell acknowledges it. ConPTY can lose the first
+        // typed byte during startup.
+        while (!output.includes('__OPENALICE_SHELL_READY__')) {
+          bridge.send(connectionId, shellProbe)
+          await Promise.race([
+            shellReady,
+            new Promise((resolve) => setTimeout(resolve, 500)),
+          ])
+        }
         await shellReady
         helperReadyTimer = setTimeout(
           () => helperReadyReject(new Error('Workspace CLI helper-ready timeout: ' + output.slice(-4000))),
@@ -288,7 +306,24 @@ export async function runRendererWorkspaceAcceptanceSmoke(
         body: JSON.stringify({ tag, template: 'chat' }),
       }))
       workspaceId = created.workspace.id
+      if (created.workspace.activationState !== 'active') {
+        await json(await fetch('/api/workspaces/' + encodeURIComponent(workspaceId) + '/activate', {
+          method: 'POST',
+        }))
+      }
       checks.workspaceCreated = true
+      const inventory = await json(await fetch('/api/updates/inventory?force=1'))
+      if (!inventory.units.some(unit => unit.id === 'alice-harness:' + workspaceId)) throw new Error('Shared update inventory omitted injected Skills')
+      await window.openAlice.clientUpdates.activate()
+      const deadline = Date.now() + 15000
+      let receipt
+      do {
+        receipt = await window.openAlice.clientUpdates.operation()
+        if (receipt?.phase === 'succeeded') break
+        await new Promise(resolve => setTimeout(resolve, 200))
+      } while (Date.now() < deadline)
+      if (receipt?.phase !== 'succeeded' || !receipt.completed['desktop:reconnect']) throw new Error('Packaged native handoff did not verify required readiness: ' + JSON.stringify(receipt))
+      checks.updateLifecycle = true
 
       await json(await fetch('/api/workspaces/' + encodeURIComponent(workspaceId) + '/agent-config/pi', {
         method: 'PUT',

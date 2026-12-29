@@ -1,225 +1,289 @@
 /**
- * App version awareness — current version + latest GitHub release.
+ * App version awareness — current version + latest channel release.
  *
- * The current version comes from package.json#version (read once at
- * module load). The latest version comes from the GitHub Releases API
- * (cached in-memory with a TTL — GitHub unauthenticated rate limit is
- * 60 req/h per IP, so we don't want to hit it on every UI load).
- *
- * The repo owner+name is derived from package.json#repository.url so
- * fork users don't poll the upstream repo.
- *
- * Self-hosted source distribution: when the user sees "update
- * available" they manually run `git pull && pnpm build` and restart.
- * Auto-execute is out of scope (Electron will handle that path
- * differently when packaging lands).
+ * The current version comes from the shared product build identity.
+ * The latest stable or beta version comes from the matching OpenAlice
+ * CDN manifest and is cached in memory with separate success/error TTLs.
+ * Explicit runtime identity and installed provenance, rather than package
+ * semver alone, select the channel and update authority. Source development
+ * stays on the dev channel even though package.json still supplies its display
+ * version. Dev discovery stays in the native CLI, pinned/custom installs do
+ * not discover updates, and service-managed runtimes defer to the service that
+ * deployed them.
+ * GitHub Release assets remain the immutable payload source, but update
+ * discovery does not depend on GitHub's anonymous API.
  */
 
+import { DiscoveryStore, selectRelease, releaseChannelMatchesVersion, installSourceUpdateChannel, releaseChannelForVersion, type ReleaseDecision } from '@traderalice/update-lifecycle'
 import { readFileSync } from 'node:fs'
-import { resolve, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { getProductVersion as getCurrentVersion } from '@traderalice/update-lifecycle/node'
+export { getCurrentVersion }
 
-// ==================== Current version (from package.json) ====================
-
-interface PackageJson {
-  version?: string
-  repository?: { url?: string } | string
-}
-
-let _packageJson: PackageJson | null = null
-
-function readPackageJson(): PackageJson {
-  if (_packageJson !== null) return _packageJson
-  const here = fileURLToPath(import.meta.url)
-  const candidates = [
-    process.env['OPENALICE_APP_HOME'] && resolve(process.env['OPENALICE_APP_HOME'], 'package.json'),
-    resolve(process.cwd(), 'package.json'),
-    resolve(dirname(here), '..', '..', 'package.json'),
-  ].filter((value): value is string => Boolean(value))
-  for (const candidate of [...new Set(candidates)]) {
-    try {
-      const parsed = JSON.parse(readFileSync(candidate, 'utf-8')) as PackageJson
-      if (typeof parsed.version === 'string') {
-        _packageJson = parsed
-        return _packageJson
-      }
-    } catch {
-      // Packaged Alice/UTA and source execution have different import.meta.url
-      // roots; continue through the explicit app home, cwd, and source fallbacks.
-    }
-  }
-  _packageJson = {}
-  return _packageJson
-}
-
-export function getCurrentVersion(): string {
-  return readPackageJson().version ?? '0.0.0'
-}
-
-/** Parse owner+repo from `git+https://github.com/<owner>/<repo>.git` style URLs. */
-export function getRepoSlug(): { owner: string; repo: string } | null {
-  const repository = readPackageJson().repository
-  const url = typeof repository === 'string' ? repository : repository?.url ?? ''
-  const match = url.match(/github\.com[/:]([^/]+)\/([^/.]+)/i)
-  if (!match) return null
-  return { owner: match[1], repo: match[2] }
-}
-
-// ==================== Semver comparison (minimal) ====================
-
-interface ParsedVersion {
-  core: number[]
-  pre: string | null
-}
-
-function parseVersion(s: string): ParsedVersion {
-  const stripped = s.replace(/^v/, '')
-  const dashIdx = stripped.indexOf('-')
-  const core = dashIdx === -1 ? stripped : stripped.slice(0, dashIdx)
-  const pre = dashIdx === -1 ? null : stripped.slice(dashIdx + 1)
-  const coreNums = core.split('.').map((n) => parseInt(n, 10) || 0)
-  while (coreNums.length < 3) coreNums.push(0)
-  return { core: coreNums.slice(0, 3), pre }
-}
-
-/**
- * Compare two semver-style versions. Returns negative if a<b, 0 if equal,
- * positive if a>b. Handles the common cases (MAJOR.MINOR.PATCH-PRERELEASE)
- * — not a full RFC-compliant comparator, but enough for "is the remote
- * release newer than ours".
- */
-export function compareVersions(a: string, b: string): number {
-  const A = parseVersion(a)
-  const B = parseVersion(b)
-  for (let i = 0; i < 3; i++) {
-    if (A.core[i] !== B.core[i]) return A.core[i] - B.core[i]
-  }
-  // Cores equal — release > prerelease
-  if (A.pre === null && B.pre === null) return 0
-  if (A.pre === null) return 1
-  if (B.pre === null) return -1
-  // Both prereleases — lexicographic comparison
-  return A.pre < B.pre ? -1 : A.pre > B.pre ? 1 : 0
-}
-
-// ==================== Latest release (cached GitHub fetch) ====================
+// ==================== Latest release (cached manifest fetch) ====================
 
 export interface LatestRelease {
   version: string
   url: string
-  body: string
+  body: string | null
   publishedAt: string
 }
 
-interface CacheEntry {
-  fetchedAt: number
-  result: LatestRelease | null
+export type ReleaseChannel = 'stable' | 'beta'
+
+const MANIFEST_URLS: Record<ReleaseChannel, string> = {
+  stable: 'https://download.openalice.ai/manifest.json',
+  beta: 'https://download.openalice.ai/beta/manifest.json',
+}
+
+interface FetchLatestReleaseOptions {
+  /** Force re-fetch even if this channel's cache is fresh. */
+  force?: boolean
+  /** Override the channel inferred from the installed product version. */
+  channel?: ReleaseChannel
+}
+
+export type VersionChannel = 'stable' | 'beta' | 'dev' | 'pinned' | 'custom'
+export type UpdateAuthority = 'source' | 'desktop' | 'cli' | 'service' | 'none'
+
+type EnvLike = Readonly<Record<string, string | undefined>>
+type ReadTextFile = (path: string) => string
+
+interface UpdateContext {
+  channel: VersionChannel
+  authority: UpdateAuthority
   error: string | null
+}
+
+interface GetVersionInfoOptions extends FetchLatestReleaseOptions {
+  /** Report running identity without contacting the release feed. */
+  currentOnly?: boolean
+  /** Test seam for the running process environment. */
+  env?: EnvLike
+  /** Test seam for installed provenance reads. */
+  readTextFile?: ReadTextFile
 }
 
 const SUCCESS_TTL_MS = 60 * 60 * 1000 // 1h
 const ERROR_TTL_MS = 5 * 60 * 1000 // 5min
 
-let cache: CacheEntry | null = null
+// Fixed feed inventory: each channel owns one bounded single-flight resource.
+const cache = new Map<ReleaseChannel, DiscoveryStore<LatestRelease>>()
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+function parseReleaseManifest(value: unknown, channel: ReleaseChannel): LatestRelease {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${channel} release manifest is not an object`)
+  }
+
+  const manifest = value as Record<string, unknown>
+  if (manifest['channel'] !== channel) {
+    throw new Error(`${channel} release manifest declares channel ${String(manifest['channel'])}`)
+  }
+
+  const version = manifest['version']
+  if (typeof version !== 'string' || !releaseChannelMatchesVersion(channel, version)) {
+    throw new Error(`${channel} release manifest advertises out-of-channel version ${String(version)}`)
+  }
+
+  const releaseNotesUrl = manifest['releaseNotesUrl']
+  if (typeof releaseNotesUrl !== 'string' || !isHttpUrl(releaseNotesUrl)) {
+    throw new Error(`${channel} release manifest has an invalid releaseNotesUrl`)
+  }
+
+  const publishedAt = manifest['publishedAt']
+  if (
+    typeof publishedAt !== 'string'
+    || publishedAt.trim() === ''
+    || !Number.isFinite(Date.parse(publishedAt))
+  ) {
+    throw new Error(`${channel} release manifest has an invalid publishedAt`)
+  }
+
+  return {
+    version,
+    url: releaseNotesUrl,
+    body: null,
+    publishedAt,
+  }
+}
 
 /**
- * Fetch the latest GitHub release. Returns null + error string when the
- * API is unreachable / rate-limited / repo has no releases. Result
- * (success or failure) is cached so a flapping UI doesn't burn the
- * rate limit.
+ * Fetch the latest release from the requested OpenAlice CDN channel manifest.
+ * Retains the last valid result alongside an error when refreshing fails.
+ * Successes and failures are cached independently per channel so repeated UI
+ * loads do not flap the discovery endpoint.
  */
-export async function fetchLatestRelease(opts?: {
-  /** Force re-fetch even if cache is fresh. */
-  force?: boolean
-}): Promise<{ result: LatestRelease | null; error: string | null }> {
-  const now = Date.now()
-  if (!opts?.force && cache) {
-    const ttl = cache.error ? ERROR_TTL_MS : SUCCESS_TTL_MS
-    if (now - cache.fetchedAt < ttl) {
-      return { result: cache.result, error: cache.error }
-    }
+export async function fetchLatestRelease(
+  opts?: FetchLatestReleaseOptions,
+): Promise<{ result: LatestRelease | null; error: string | null }> {
+  const channel = opts?.channel ?? releaseChannelForVersion(getCurrentVersion())
+  if (!channel) return { result: null, error: 'Running product identity has no supported release channel' }
+  let store = cache.get(channel)
+  if (!store) {
+    store = new DiscoveryStore<LatestRelease>({ successTtlMs: SUCCESS_TTL_MS, errorTtlMs: ERROR_TTL_MS })
+    cache.set(channel, store)
   }
-
-  const slug = getRepoSlug()
-  if (!slug) {
-    cache = { fetchedAt: now, result: null, error: 'Could not derive repo slug from package.json' }
-    return { result: null, error: cache.error }
-  }
-
-  try {
-    // Use /releases (not /releases/latest) — the latter excludes
-    // prerelease tags by default. We accept prereleases as valid
-    // updates because most active projects (including this one)
-    // ship -beta/-rc versions before stable. Drafts are still
-    // skipped explicitly.
-    const url = `https://api.github.com/repos/${slug.owner}/${slug.repo}/releases?per_page=10`
-    const res = await fetch(url, {
-      headers: { 'Accept': 'application/vnd.github+json' },
+  await store.check(async () => {
+    const res = await fetch(MANIFEST_URLS[channel], {
+      headers: { 'Accept': 'application/json' },
       signal: AbortSignal.timeout(10_000),
     })
-    if (!res.ok) {
-      const error = `GitHub API ${res.status} ${res.statusText}`
-      cache = { fetchedAt: now, result: null, error }
-      return { result: null, error }
-    }
-    type ReleaseRow = { tag_name?: string; html_url?: string; body?: string; published_at?: string; draft?: boolean; prerelease?: boolean }
-    const list = await res.json() as ReleaseRow[]
-    // GitHub returns newest-first by default. Take the first non-draft.
-    const data = Array.isArray(list) ? list.find((r) => !r.draft && r.tag_name) : null
-    if (!data || !data.tag_name) {
-      cache = { fetchedAt: now, result: null, error: 'No published releases found' }
-      return { result: null, error: cache.error }
-    }
-    const result: LatestRelease = {
-      version: data.tag_name.replace(/^v/, ''),
-      url: data.html_url ?? `https://github.com/${slug.owner}/${slug.repo}/releases`,
-      body: data.body ?? '',
-      publishedAt: data.published_at ?? '',
-    }
-    cache = { fetchedAt: now, result, error: null }
-    return { result, error: null }
-  } catch (err) {
-    const error = err instanceof Error ? err.message : String(err)
-    cache = { fetchedAt: now, result: null, error }
-    return { result: null, error }
-  }
+    if (!res.ok) throw new Error(`OpenAlice ${channel} manifest ${res.status} ${res.statusText}`)
+    return parseReleaseManifest(await res.json(), channel)
+  }, opts?.force)
+  const { value: result, error } = store.getSnapshot()
+  return { result, error }
 }
 
 /** Reset the in-memory cache. Test-only. */
 export function _resetCacheForTest(): void {
-  cache = null
+  for (const store of cache.values()) store.clear()
+  cache.clear()
 }
 
 // ==================== Combined view ====================
 
 export interface VersionInfo {
   current: string
+  channel: VersionChannel
+  updateAuthority: UpdateAuthority
   latest: string | null
+  /** Compatibility projection for released clients; decision is authoritative. */
   hasUpdate: boolean
+  decision: ReleaseDecision | null
   releaseUrl: string | null
   releaseNotes: string | null
   publishedAt: string | null
   error: string | null
 }
 
-export async function getVersionInfo(opts?: { force?: boolean }): Promise<VersionInfo> {
+export async function getVersionInfo(opts?: GetVersionInfoOptions): Promise<VersionInfo> {
   const current = getCurrentVersion()
-  const { result, error } = await fetchLatestRelease(opts)
+  const context = opts?.channel
+    ? { channel: opts.channel, authority: 'source' as const, error: null }
+    : resolveUpdateContext(
+        opts?.env ?? process.env,
+        opts?.readTextFile ?? ((path) => readFileSync(path, 'utf8')),
+        current,
+      )
+
+  if (
+    opts?.currentOnly
+    || context.error
+    || context.authority === 'service'
+    || context.authority === 'none'
+    || context.channel === 'dev'
+    || context.channel === 'pinned'
+    || context.channel === 'custom'
+  ) {
+    return {
+      current,
+      channel: context.channel,
+      updateAuthority: context.authority,
+      latest: null,
+      hasUpdate: false,
+      decision: null,
+      releaseUrl: null,
+      releaseNotes: null,
+      publishedAt: null,
+      error: context.error,
+    }
+  }
+
+  const { result, error } = await fetchLatestRelease({
+    force: opts?.force,
+    channel: context.channel,
+  })
   if (!result) {
     return {
-      current, latest: null, hasUpdate: false,
+      current,
+      channel: context.channel,
+      updateAuthority: context.authority,
+      latest: null, hasUpdate: false, decision: null,
       releaseUrl: null, releaseNotes: null, publishedAt: null,
       error,
     }
   }
-  const hasUpdate = compareVersions(result.version, current) > 0
+  const decision = selectRelease(
+    { channel: context.channel, version: current },
+    { channel: context.channel, version: result.version },
+    context.channel,
+  )
+  const hasUpdate = !error && decision.status === 'available'
   return {
     current,
+    channel: context.channel,
+    updateAuthority: context.authority,
     latest: result.version,
     hasUpdate,
+    decision,
     releaseUrl: result.url,
     releaseNotes: result.body,
     publishedAt: result.publishedAt,
-    error: null,
+    error: error ?? (decision.status === 'unknown' ? 'Cannot determine the running release identity' : null),
   }
+}
+
+function resolveUpdateContext(
+  env: EnvLike,
+  readTextFile: ReadTextFile,
+  currentVersion: string,
+): UpdateContext {
+  const runtimeProfile = env['OPENALICE_RUNTIME_PROFILE']?.trim()
+    || env['OPENALICE_LAUNCHER']?.trim()
+
+  // package.json remains the source runtime's display/build baseline, but it
+  // must not turn a dev checkout into the stable or beta update channel.
+  if (isSourceRuntimeProfile(runtimeProfile)) {
+    return { channel: 'dev', authority: 'source', error: null }
+  }
+
+  if (runtimeProfile === 'electron-packaged') {
+    return { channel: releaseChannelForVersion(currentVersion) ?? 'custom', authority: 'desktop', error: null }
+  }
+
+  const installedSourcePath = env['OPENALICE_INSTALL_SOURCE']?.trim()
+  const installedChannel = installedSourcePath
+    ? readInstalledChannel(installedSourcePath, readTextFile)
+    : null
+  const provenanceError = installedSourcePath && installedChannel === null
+    ? 'Installed OpenAlice update metadata is invalid'
+    : null
+  const channel = installedChannel ?? (
+    installedSourcePath
+      ? 'custom'
+      : releaseChannelForVersion(currentVersion) ?? 'custom'
+  )
+
+  if (runtimeProfile === 'docker') {
+    return { channel, authority: 'service', error: provenanceError }
+  }
+
+  if (installedSourcePath) {
+    const authority = channel === 'pinned' || channel === 'custom' ? 'none' : 'cli'
+    return { channel, authority, error: provenanceError }
+  }
+
+  return { channel: 'dev', authority: 'source', error: null }
+}
+
+function isSourceRuntimeProfile(runtimeProfile: string | undefined): boolean {
+  return runtimeProfile === 'dev'
+    || runtimeProfile === 'electron-dev'
+    || runtimeProfile === 'electron'
+}
+
+function readInstalledChannel(path: string, readTextFile: ReadTextFile): VersionChannel | null {
+  try {
+    const channel = installSourceUpdateChannel(JSON.parse(readTextFile(path)))
+    return channel === 'development' ? 'dev' : channel
+  } catch { return null }
 }

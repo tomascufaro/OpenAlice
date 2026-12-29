@@ -6,10 +6,10 @@
  * malformed files equal the default document (Dev Panel hidden).
  */
 
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
 
+import { atomicWriteFile } from './atomic-write.js'
 import { dataPath } from './paths.js'
 
 export const ACTIVITY_PAGE_IDS = [
@@ -23,6 +23,7 @@ export const ACTIVITY_PAGE_IDS = [
   'office',
   'automation',
   'market',
+  'canvas',
   'issue',
   'connectors',
   'settings',
@@ -64,7 +65,7 @@ export function defaultUiLayout(): UiLayout {
   return {
     version: 1,
     groups: [
-      { id: 'primary', items: ['chat', 'inbox', 'issue', 'auto-quant', 'tracked', 'market'] },
+      { id: 'primary', items: ['canvas', 'chat', 'market', 'inbox', 'issue', 'auto-quant', 'tracked'] },
       { id: 'beta', items: ['prediction', 'office', 'portfolio', 'connectors'] },
       { id: 'system', items: ['workspaces', 'automation', 'settings', 'dev'] },
     ],
@@ -215,7 +216,20 @@ export function normalizeUiLayout(input: unknown): UiLayout {
     if (seen.has(page)) continue
     const targetId = defaultGroupIdForPage(page)
     const target = groups.find((group) => group.id === targetId) ?? groups[0]
-    target.items.push(page)
+    if (page === 'canvas' && target.id === 'primary') {
+      if (target.items[0] === 'market' && target.items[1] === 'chat') {
+        target.items.splice(0, 2, 'canvas', 'chat', 'market')
+      } else {
+        const chatIndex = target.items.indexOf('chat')
+        if (chatIndex >= 0) {
+          target.items.splice(chatIndex, 0, 'canvas')
+        } else {
+          target.items.push('canvas')
+        }
+      }
+    } else {
+      target.items.push(page)
+    }
     seen.add(page)
   }
 
@@ -251,15 +265,7 @@ export async function readUiLayout(path = uiLayoutPath()): Promise<UiLayout> {
 let mutationQueue: Promise<unknown> = Promise.resolve()
 
 async function writeUiLayoutFile(layout: UiLayout, path: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true })
-  const tempPath = `${path}.${process.pid}.tmp`
-  try {
-    await writeFile(tempPath, JSON.stringify(layout, null, 2) + '\n', { mode: 0o600 })
-    await rename(tempPath, path)
-  } catch (error) {
-    await unlink(tempPath).catch(() => undefined)
-    throw error
-  }
+  await atomicWriteFile(path, JSON.stringify(layout, null, 2) + '\n', { mode: 0o600 })
 }
 
 export async function writeUiLayout(input: unknown, path = uiLayoutPath()): Promise<UiLayout> {

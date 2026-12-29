@@ -1,7 +1,8 @@
-import * as pty from 'node-pty';
 import type { WebSocket } from 'ws';
 
 import type { Logger } from './logger.js';
+import { loadPtyBackend } from './pty-runtime.js';
+import type { PtyBackend, PtyProcess } from './pty-types.js';
 import { HeadlessTerminalSnapshot } from './headless-terminal-snapshot.js';
 import {
   isClientControlMessage,
@@ -31,8 +32,11 @@ export interface PersistentSessionOptions {
   readonly highWatermarkBytes: number;
   readonly lowWatermarkBytes: number;
   readonly onDisposed: () => void;
+  /** Test seam; production loads the platform module only when spawning. */
+  readonly pty?: PtyBackend;
   readonly initialTerminalViewAttributes?: TerminalViewAttributes;
   readonly onTerminalViewAttributes?: (attributes: TerminalViewAttributes) => void;
+  readonly onQuiescent?: (session: PersistentSession) => void;
   /**
    * V3.S5 — bytes prepended to the ReplayBuffer before the PTY spawns. Used
    * by shell resume: the prior session's scrollback is pushed back into the
@@ -59,12 +63,15 @@ export type SessionAttachResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: 'locked'; readonly owner: SessionControllerOwner };
 
+type PointerPromptResult =
+  | { ok: true }
+  | { ok: false; reason: 'disposed' | 'not_settled' | 'interrupted' | 'write_error' };
+
 const MAX_DIM = 1000;
 const CURSOR_TICK_MS = 2000;
 const CURSOR_BYTES_INTERVAL = 64 * 1024;
-const RESPAWN_DEBOUNCE_MS = 1000;
-const RESPAWN_WINDOW_MS = 30_000;
-const RESPAWN_WINDOW_LIMIT = 3;
+const DEFAULT_QUIESCENCE_MS = 3000;
+const DEFAULT_POINTER_ENTER_DELAY_MS = 500;
 
 /**
  * A PTY whose lifetime is decoupled from any single WebSocket.
@@ -85,7 +92,9 @@ const RESPAWN_WINDOW_LIMIT = 3;
  * reattach.
  */
 export class PersistentSession {
-  private term: pty.IPty;
+  private finishExecution!: (result: { reason: string; failed?: boolean }) => void;
+  readonly completed = new Promise<{ reason: string; failed?: boolean }>(resolve => { this.finishExecution = resolve; });
+  private term: PtyProcess;
   private readonly buffer: ReplayBuffer;
   private readonly headless: HeadlessTerminalSnapshot;
   private terminalViewAttributes: TerminalViewAttributes | null = null;
@@ -94,6 +103,7 @@ export class PersistentSession {
   private ws: WebSocket | null = null;
   private paused = false;
   private disposed = false;
+  private currentChildExited = false;
   private cursorTimer: NodeJS.Timeout | null = null;
   private lastCursorSeq = 0;
   private messageHandler: ((raw: unknown, isBinary: boolean) => void) | null = null;
@@ -102,8 +112,6 @@ export class PersistentSession {
   private controller: SessionControllerOwner | null = null;
   private currentCols: number;
   private currentRows: number;
-  private respawnTimes: number[] = [];
-  private respawnTimer: NodeJS.Timeout | null = null;
   /**
    * The CLI's own session id (claude: UUID in JSONL filename; codex: rollout
    * UUID; etc.). Discovered post-spawn by the transcript watcher when the
@@ -120,6 +128,11 @@ export class PersistentSession {
    */
   private firstExit: { code: number; signal: number | null } | null = null;
   private exitWaiters: Set<(info: { code: number; signal: number | null }) => void> = new Set();
+  private lastOutputAt = Date.now();
+  private lastUserInputAt = 0;
+  private quiescenceTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingPointerTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingPointerResolve: ((result: PointerPromptResult) => void) | null = null;
 
   constructor(opts: PersistentSessionOptions) {
     this.opts = opts;
@@ -160,7 +173,7 @@ export class PersistentSession {
     });
   }
 
-  private spawnChild(): pty.IPty {
+  private spawnChild(): PtyProcess {
     if (this.opts.command.length === 0) {
       throw new Error('command must contain at least one argv element');
     }
@@ -173,35 +186,37 @@ export class PersistentSession {
     }).argv;
     if (!argv0) throw new Error('command must contain at least one argv element');
 
-    const term = pty.spawn(argv0, args, {
+    const backend = this.opts.pty ?? loadPtyBackend();
+    const term = backend.spawn(argv0, args, {
       name: 'xterm-256color',
       cols: this.currentCols,
       rows: this.currentRows,
       cwd: this.opts.cwd,
       env: this.opts.env,
-      // Raw bytes; xterm.js decodes UTF-8 with proper streaming state.
-      encoding: null,
     });
 
+    if (!backend.supportsFlowControl) {
+      this.log.warn('session.pty_flow_control_unavailable', { backend: backend.name });
+    }
+
+    this.currentChildExited = false;
     term.onData((data) => this.onPtyData(data as unknown as Buffer | string));
     term.onExit(({ exitCode, signal }) => this.onChildExit(term, exitCode, signal));
     return term;
   }
 
   /**
-   * Child process exited but the session itself is sticking around. We tell
-   * the client (lifecycle child-exit), then schedule a respawn after a short
-   * debounce — unless the child has been crashing too often, in which case
-   * we open the circuit breaker and dispose for real.
+   * Child exit ends this execution. A new process requires a new managed execution.
    */
   private onChildExit(
-    exited: pty.IPty,
+    exited: PtyProcess,
     exitCode: number,
     signalRaw: number | undefined,
   ): void {
     if (this.disposed) return;
     // Ignore exits from an already-replaced term (paranoia).
     if (exited !== this.term) return;
+    this.currentChildExited = true;
     const signal = typeof signalRaw === 'number' ? signalRaw : null;
     this.log.info('session.child_exit', {
       pid: exited.pid,
@@ -220,35 +235,8 @@ export class PersistentSession {
       signal,
     });
 
-    const now = Date.now();
-    this.respawnTimes = this.respawnTimes.filter((t) => now - t < RESPAWN_WINDOW_MS);
-    this.respawnTimes.push(now);
-    if (this.respawnTimes.length > RESPAWN_WINDOW_LIMIT) {
-      this.log.warn('session.respawn_circuit_open', {
-        recentCrashes: this.respawnTimes.length,
-      });
-      this.sendControl({ type: 'exit', code: exitCode, signal });
-      this.dispose('respawn circuit open');
-      return;
-    }
-
-    if (this.respawnTimer) clearTimeout(this.respawnTimer);
-    this.respawnTimer = setTimeout(() => this.respawnNow(), RESPAWN_DEBOUNCE_MS);
-    this.respawnTimer.unref();
-  }
-
-  private respawnNow(): void {
-    this.respawnTimer = null;
-    if (this.disposed) return;
-    try {
-      this.term = this.spawnChild();
-      this.log.info('session.respawned', { pid: this.term.pid });
-      this.sendControl({ type: 'lifecycle', kind: 'child-respawn', pid: this.term.pid });
-    } catch (err) {
-      this.log.error('session.respawn_failed', { err });
-      this.sendControl({ type: 'exit', code: -1, signal: null });
-      this.dispose('respawn failed');
-    }
+    this.finishExecution({ reason: `child-exit:${exitCode}:${signal ?? 'none'}`, failed: exitCode !== 0 });
+    this.dispose('child exited');
   }
 
   get pid(): number {
@@ -281,6 +269,92 @@ export class PersistentSession {
 
   get startedAt(): number {
     return this._startedAt;
+  }
+
+  get lastOutputAtMs(): number {
+    return this.lastOutputAt;
+  }
+
+  readScreenTail(maxLines = 8): string[] {
+    return this.headless.readScreenTail(maxLines);
+  }
+
+  isTuiSettledForDelivery(quiescenceMs = DEFAULT_QUIESCENCE_MS): boolean {
+    if (this.disposed || this.currentChildExited || this.firstExit !== null) return false;
+    if (Date.now() - this.lastOutputAt < quiescenceMs) return false;
+    if (Date.now() - this.lastUserInputAt < quiescenceMs) return false;
+    if (this.headless.isSpinnerInTitle() || this.headless.isPermissionPromptVisible()) return false;
+    return true;
+  }
+
+  sendPointerPrompt(
+    text: string,
+    opts?: { enterDelayMs?: number; requireSettled?: boolean; quiescenceMs?: number },
+  ): Promise<PointerPromptResult> {
+    const sanitized = text.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim();
+    if (!sanitized) return Promise.resolve({ ok: false, reason: 'write_error' });
+    if (this.disposed || this.currentChildExited) {
+      return Promise.resolve({ ok: false, reason: 'disposed' });
+    }
+    if (
+      opts?.requireSettled !== false
+      && !this.isTuiSettledForDelivery(opts?.quiescenceMs ?? DEFAULT_QUIESCENCE_MS)
+    ) {
+      return Promise.resolve({ ok: false, reason: 'not_settled' });
+    }
+
+    this.cancelPendingPointer('interrupted');
+    const userInputBaseline = this.lastUserInputAt;
+    let resolve!: (result: PointerPromptResult) => void;
+    const promise = new Promise<PointerPromptResult>((promiseResolve) => {
+      resolve = promiseResolve;
+    });
+    this.pendingPointerResolve = resolve;
+    try {
+      this.term.write(sanitized);
+    } catch (err) {
+      if (this.pendingPointerResolve === resolve) this.pendingPointerResolve = null;
+      this.log.warn('session.write_error', { err });
+      resolve({ ok: false, reason: 'write_error' });
+      return promise;
+    }
+    // A synchronous test/backend hook may have cancelled the delivery from
+    // inside write(); do not arm Enter after that interruption.
+    if (this.pendingPointerResolve !== resolve) return promise;
+
+    this.pendingPointerTimer = setTimeout(() => {
+      this.pendingPointerTimer = null;
+      this.pendingPointerResolve = null;
+      if (this.disposed || this.currentChildExited) {
+        resolve({ ok: false, reason: 'disposed' });
+        return;
+      }
+      if (
+        this.lastUserInputAt !== userInputBaseline
+        || this.headless.isPermissionPromptVisible()
+      ) {
+        resolve({ ok: false, reason: 'interrupted' });
+        return;
+      }
+      try {
+        this.term.write('\r');
+        resolve({ ok: true });
+      } catch (err) {
+        this.log.warn('session.write_error', { err });
+        resolve({ ok: false, reason: 'write_error' });
+      }
+    }, opts?.enterDelayMs ?? DEFAULT_POINTER_ENTER_DELAY_MS);
+    this.pendingPointerTimer.unref();
+    return promise;
+  }
+
+  private cancelPendingPointer(reason: 'disposed' | 'interrupted'): void {
+    const timer = this.pendingPointerTimer;
+    const resolve = this.pendingPointerResolve;
+    this.pendingPointerTimer = null;
+    this.pendingPointerResolve = null;
+    if (timer !== null) clearTimeout(timer);
+    resolve?.({ ok: false, reason });
   }
 
   /**
@@ -459,16 +533,41 @@ export class PersistentSession {
     this.log.event('session.detached');
   }
 
+  /** Await the current child before another execution may start. */
+  async disposeAndWait(reason: string): Promise<void> {
+    if (this.term.terminateTree) { await this.term.terminateTree(); this.dispose(reason); return; }
+    if (this.disposed && this.currentChildExited) return;
+    if (this.currentChildExited) { this.dispose(reason); return; }
+    const term = this.term;
+    let exited = false;
+    let resolveExit!: () => void;
+    const exit = new Promise<void>((resolve) => { resolveExit = resolve; });
+    const listener = term.onExit(() => { exited = true; resolveExit(); });
+    const wait = async (ms: number) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try { await Promise.race([exit, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]); }
+      finally { if (timer) clearTimeout(timer); }
+    };
+    try {
+      if (this.disposed) term.kill('SIGKILL');
+      else this.dispose(reason);
+      await wait(2_000);
+      if (!exited) { term.kill('SIGKILL'); await wait(2_000); }
+      if (!exited) throw new Error('Interactive process did not exit; background handoff was not started');
+    } finally { listener.dispose(); }
+  }
+
   dispose(reason: string): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.quiescenceTimer) {
+      clearTimeout(this.quiescenceTimer);
+      this.quiescenceTimer = null;
+    }
+    this.cancelPendingPointer('disposed');
     if (this.cursorTimer) {
       clearInterval(this.cursorTimer);
       this.cursorTimer = null;
-    }
-    if (this.respawnTimer) {
-      clearTimeout(this.respawnTimer);
-      this.respawnTimer = null;
     }
     try {
       this.term.kill();
@@ -488,11 +587,23 @@ export class PersistentSession {
       }
     }
     this.log.info('session.disposed', { reason });
+    this.finishExecution({ reason });
     this.opts.onDisposed();
   }
 
   private onPtyData(data: Buffer | string): void {
     if (this.disposed) return;
+    this.lastOutputAt = Date.now();
+    if (this.quiescenceTimer) {
+      clearTimeout(this.quiescenceTimer);
+      this.quiescenceTimer = null;
+    }
+    this.quiescenceTimer = setTimeout(() => {
+      this.quiescenceTimer = null;
+      if (this.isTuiSettledForDelivery()) this.opts.onQuiescent?.(this);
+    }, DEFAULT_QUIESCENCE_MS);
+    this.quiescenceTimer.unref();
+
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
     this.buffer.append(buf);
 
@@ -503,6 +614,15 @@ export class PersistentSession {
       forwardQueryReplies: ws === null || ws.readyState !== ws.OPEN,
     });
     if (ws !== null) {
+      // Backends without a native pause primitive (Windows Bun ConPTY) must
+      // not accumulate an unbounded socket queue. Preserve the agent and its
+      // bounded scrollback; the client can reconnect and replay that tail.
+      if (!this.term.pause && ws.bufferedAmount >= this.opts.highWatermarkBytes) {
+        this.log.warn('session.slow_consumer_detached');
+        this.detach();
+        ws.close(1013, 'Terminal consumer is too slow; reconnect to resume');
+        return;
+      }
       ws.send(buf, { binary: true }, (err) => {
         if (err) {
           this.log.warn('session.send_error', { err });
@@ -511,14 +631,18 @@ export class PersistentSession {
         if (this.paused && ws.bufferedAmount <= this.opts.lowWatermarkBytes) {
           this.paused = false;
           try {
-            this.term.resume();
+            this.term.resume?.();
           } catch {
             // ignore
           }
         }
       });
 
-      if (!this.paused && ws.bufferedAmount >= this.opts.highWatermarkBytes) {
+      if (
+        !this.paused
+        && this.term.pause
+        && ws.bufferedAmount >= this.opts.highWatermarkBytes
+      ) {
         this.paused = true;
         try {
           this.term.pause();
@@ -540,7 +664,7 @@ export class PersistentSession {
     if (!this.paused) return;
     this.paused = false;
     try {
-      this.term.resume();
+      this.term.resume?.();
     } catch {
       // PTY may be dying; ignore.
     }
@@ -562,6 +686,8 @@ export class PersistentSession {
     if (this.ws !== ws) return; // stale (this ws was kicked)
 
     if (isBinary) {
+      this.lastUserInputAt = Date.now();
+      this.cancelPendingPointer('interrupted');
       const buf = toBuffer(raw);
       if (!buf) return;
       try {

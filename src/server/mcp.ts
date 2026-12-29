@@ -15,7 +15,8 @@ import type { IEntityStore } from '../core/entity-store.js'
 import type { WorkspaceService } from '../workspaces/service.js'
 import type { InboxOrigin } from '../core/inbox-store.js'
 import { extractMcpShape, wrapToolExecute } from '../core/mcp-export.js'
-import { registerCliRoutes } from './cli.js'
+import { makeHeadlessControl, makeScheduleControl, makeSessionControl, registerCliRoutes } from './cli.js'
+import { makeWorkspaceRuntimeControl } from './workspace-runtime-control.js'
 import { resolveInboxOrigin } from './inbox-origin.js'
 import { createWorkspaceConversationControl } from '../workspaces/conversation-control.js'
 import { sessionCoworkerLabel } from '../workspaces/session-registry.js'
@@ -70,12 +71,15 @@ export class McpPlugin implements Plugin {
     private getWorkspaceService: () => WorkspaceService | null,
   ) {}
 
-  async start(_ctx: EngineContext) {
+  async start(ctx: EngineContext) {
     const toolCenter = this.toolCenter
     const workspaceToolCenter = this.workspaceToolCenter
     const inboxStore = this.inboxStore
     const entityStore = this.entityStore
     const getWorkspaceService = this.getWorkspaceService
+    const scriptDatafeedManager = ctx.scriptDatafeedManager
+    const scriptNewsfeedManager = ctx.scriptNewsfeedManager
+    const scriptBrokerManager = ctx.scriptBrokerManager
 
     /** Build a per-request McpServer with the global ToolCenter catalog. */
     const createGlobalMcpServer = async () => {
@@ -106,6 +110,7 @@ export class McpPlugin implements Plugin {
         entityStore,
         ...(svc ? { provenanceStore: svc.provenanceStore } : {}),
         ...(svc ? { conversation: createWorkspaceConversationControl(svc) } : {}),
+        ...(svc ? { orchestration: svc.orchestration } : {}),
         ...(svc ? { templateUpgrades: svc.templateUpgrades } : {}),
         ...(svc ? {
           setSessionDisplayName: async (input) => {
@@ -120,6 +125,15 @@ export class McpPlugin implements Plugin {
             }
           },
         } : {}),
+        ...(svc ? {
+          sessionControl: makeSessionControl(svc),
+          headlessControl: makeHeadlessControl(svc),
+          scheduleControl: makeScheduleControl(svc),
+          workspaceRuntimeControl: makeWorkspaceRuntimeControl(svc),
+        } : {}),
+        ...(scriptDatafeedManager ? { scriptDatafeedManager } : {}),
+        ...(scriptNewsfeedManager ? { scriptNewsfeedManager } : {}),
+        ...(scriptBrokerManager ? { scriptBrokerManager } : {}),
         // Parity with the CLI gateway so external MCP consumers get the same
         // workspace_path resolution — shared helper, so the two can't drift.
         resolveWorkspace: makeWorkspaceResolver(getWorkspaceService),
@@ -172,6 +186,7 @@ export class McpPlugin implements Plugin {
         } : {}),
         ...(svc
           ? {
+              issueRuns: { start: (w: string, i: string, r?: string) => svc.startIssueRun(w, i, r) },
               board: {
                 snapshot: () => svc.issuesSnapshot(),
                 detail: (w: string, i: string) => svc.issueDetail(w, i),
@@ -182,6 +197,7 @@ export class McpPlugin implements Plugin {
         // Agent-invisible run provenance from the out-of-band header (resolved
         // server-side from the authoritative registry). Absent → undefined.
         ...(origin ? { origin } : {}),
+        ...(origin?.kind === 'headless' && origin.runId && svc ? { callerRun: svc.headlessTasks.get(origin.runId) ?? undefined } : {}),
       })
       const mcp = new McpServer({ name: 'open-alice-workspace', version: '1.0.0' })
       for (const [name, t] of Object.entries(tools)) {
@@ -248,6 +264,9 @@ export class McpPlugin implements Plugin {
       inboxStore,
       entityStore,
       getWorkspaceService,
+      ...(scriptDatafeedManager ? { scriptDatafeedManager } : {}),
+      ...(scriptNewsfeedManager ? { scriptNewsfeedManager } : {}),
+      ...(scriptBrokerManager ? { scriptBrokerManager } : {}),
     })
 
     // LOOPBACK-ONLY, ALWAYS — deliberately NOT honoring OPENALICE_BIND_HOST.

@@ -1,3 +1,9 @@
+import { SessionAdmissionError } from '../../workspaces/session-admission.js';
+import type { ExecutionOrigin } from '../../workspaces/session-execution-manager.js';
+import { createAIProvider } from '../../ai-providers/provider.js'
+import { createWorkspaceContentRoutes } from './workspace-content.js';
+import { createStickerRoutes } from './stickers.js';
+import { prepareProjectWorkspaces, readProjectWorkspaceSetup } from '../../workspaces/project-workspace-setup.js';
 /**
  * Hono routes for the Workspaces feature, mounted at /api/workspaces.
  *
@@ -6,7 +12,9 @@
  * the original `server/src/index.ts` `handleHttp` switch did.
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import { NativeAIProvider } from '../../ai-providers/native-provider.js';
+import { providerModelCatalog } from '../../ai-providers/model-catalog.js';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve as resolvePath } from 'node:path';
@@ -33,12 +41,20 @@ import { logger as launcherLogger } from '../../workspaces/logger.js';
 import { readWorkspaceMetadata, workspaceMetadataSchema, writeWorkspaceMetadata } from '../../workspaces/workspace-metadata.js';
 import {
   normalizeSessionTitle,
+  sessionDisplayTitle,
   sessionPreferredTitle,
   type SessionRecord,
 } from '../../workspaces/session-registry.js';
 import { projectPublicSession, projectPublicSessionRuntime, type PublicSession } from '../../workspaces/public-session.js';
 import type { WorkspaceMeta } from '../../workspaces/workspace-registry.js';
-import { HeadlessCapacityError, HeadlessResumeError, resumeFromRecord, type SessionFactoryContext, type WorkspaceService } from '../../workspaces/service.js';
+import {
+  HeadlessCapacityError,
+  HeadlessResumeError,
+  WorkspaceActivationError,
+  resumeFromRecord,
+  type SessionFactoryContext,
+  type WorkspaceService,
+} from '../../workspaces/service.js';
 import {
   parseSessionPresence,
   ResumePresenceError,
@@ -72,6 +88,7 @@ import {
   createSessionRuntimeBinding,
   resolveSessionRuntimeBinding,
   SessionRuntimeBindingError,
+  type SessionRuntimeSelection,
 } from '../../workspaces/session-runtime-binding.js';
 import type { SessionCreatedBy } from '../../workspaces/session-metadata.js';
 import { sessionMetadata } from '../../workspaces/session-metadata.js';
@@ -107,15 +124,18 @@ import {
   AUTO_QUANT_WORKSPACE_TEMPLATE,
   CHAT_WORKSPACE_TEMPLATE,
 } from '../../workspaces/chat-workspace-resolver.js';
+import { workspaceTemplateSlot } from '../../workspaces/active-workspace-slots.js';
+import { ALICE_HARNESS_SKILLS } from '../../workspaces/alice-harness-policy.js';
 import { TemplateUpgradeError } from '../../workspaces/template-upgrade.js';
 import { HarnessSourceUpgradeError } from '../../workspaces/harness-source-upgrade.js';
 import { WorkspaceAbsorbError } from '../../workspaces/workspace-absorb.js';
 import {
-  MANAGER_WORKSPACE_ID,
-  MANAGER_SYSTEM_PROMPT,
-  managerTerminalPrompt,
-  managerSkillPath,
-} from '../../workspaces/manager-workspace.js';
+  COMMANDER_WORKSPACE_ID,
+  COMMANDER_WORKSPACE_TAG,
+  COMMANDER_SYSTEM_PROMPT,
+  commanderTerminalPrompt,
+  commanderSkillPath,
+} from '../../workspaces/commander-workspace.js';
 
 const workspaceRuntimeModeDefaultsRequestSchema = z.object({
   defaultAgent: z.string().trim().min(1).max(64).nullable(),
@@ -239,6 +259,7 @@ function redactLaunchCommand(argv: readonly string[]): readonly string[] {
 
 /** The 201 body both `/:id/sessions/spawn` and `/quick-chat` return. */
 interface SpawnedSessionBody {
+  readonly surface?: 'terminal' | 'webpi';
   readonly sessionId: string;
   readonly wsId: string;
   readonly name: string;
@@ -263,6 +284,32 @@ export function createWorkspaceRoutes(
   quickChatPreferences: QuickChatWorkspacePreferenceDeps = defaultQuickChatWorkspacePreferenceDeps,
 ): Hono {
   const app = new Hono();
+
+  app.get('/session-takeovers', (c) => c.json({
+    requests: svc.executions.takeovers.list().map(row => ({ ...row,
+      sessionTitle: (() => { const record = svc.sessionRegistry.get(row.workspaceId, row.recordId); return record ? sessionDisplayTitle(record) : row.recordId })(),
+    })), idleSeconds: svc.executions.takeovers.idleSeconds, serverNow: Date.now(),
+  }));
+  app.put('/session-takeovers/settings', async (c) => {
+    const body = await safeJson(c).catch(() => null) as { idleSeconds?: unknown } | null;
+    if (typeof body?.idleSeconds !== 'number' || !Number.isInteger(body.idleSeconds) || body.idleSeconds < 10 || body.idleSeconds > 3600) return c.json({ error: 'invalid_timeout' }, 400);
+    await svc.executions.takeovers.configure(body.idleSeconds);
+    return c.json({ idleSeconds: svc.executions.takeovers.idleSeconds });
+  });
+  app.post('/session-takeovers/:requestId/decision', async (c) => {
+    const body = await safeJson(c).catch(() => null) as { decision?: unknown } | null;
+    if (body?.decision !== 'approve' && body?.decision !== 'reject') return c.json({ error: 'invalid_decision' }, 400);
+    try { await svc.executions.takeovers.decide(c.req.param('requestId'), body.decision); return c.json({ ok: true }); }
+    catch (error) { return c.json({ error: 'takeover_decision_failed', message: String(error) }, 409); }
+  });
+  app.post('/:id/sessions/:sid/activity', (c) => {
+    const record = svc.sessionRegistry.get(c.req.param('id'), c.req.param('sid'));
+    if (!record) return c.json({ error: 'not_found' }, 404);
+    svc.executions.takeovers.activity(record.resumeId);
+    return c.json({ ok: true });
+  });
+
+  app.route('/stickers', createStickerRoutes(svc));
   const headlessSessionInFlight = new Map<string, Promise<OpenHeadlessSessionResult>>();
   const readAutoQuantPreference = () =>
     (quickChatPreferences.readAutoQuantPreferences ?? readAutoQuantPreferences)();
@@ -302,10 +349,14 @@ export function createWorkspaceRoutes(
   });
 
   const resolveDefaultAgentId = async (meta: WorkspaceMeta): Promise<string | undefined> => {
-    const metadata = await readWorkspaceMetadata(meta.dir);
-    if (metadata.ok && metadata.metadata.defaultAgent) {
-      const adapter = svc.adapters.get(metadata.metadata.defaultAgent);
-      if (adapter && isAgentRuntime(adapter)) return metadata.metadata.defaultAgent;
+    const settings = await readWorkspaceRuntimeSettings(meta.dir);
+    if (!settings.ok && settings.reason === 'invalid') {
+      throw new Error(`invalid Workspace runtime settings: ${settings.error}`);
+    }
+    const agent = settings.ok ? resolveWorkspaceRuntimeAgent(settings.settings, 'interactive') : undefined;
+    if (agent) {
+      const adapter = svc.adapters.get(agent);
+      if (adapter && isAgentRuntime(adapter)) return agent;
     }
     const configured = await readWorkspaceDefaultAgent().catch(() => null);
     if (configured) {
@@ -326,11 +377,13 @@ export function createWorkspaceRoutes(
   async function spawnInteractiveSession(
     meta: WorkspaceMeta,
     opts: {
+      readonly origin: ExecutionOrigin;
       readonly agentId?: string;
       readonly resume?: SessionFactoryContext['resume'];
       /** Product-level conversation id. Resolved to a native id only here. */
       readonly resumeId?: string;
       readonly initialPrompt?: string;
+      readonly surface?: 'terminal' | 'webpi';
       readonly title?: string;
       readonly sourceRunId?: string;
       readonly credentialSource?: 'native';
@@ -342,7 +395,7 @@ export function createWorkspaceRoutes(
     },
   ): Promise<SpawnSessionResult> {
     const id = meta.id;
-    const operationLease = svc.operationGuard?.acquire(id, 'interactive-session-start') ?? null;
+    const operationLease = svc.operationGuard?.acquireShared(id, 'interactive-session-start') ?? null;
     if (svc.operationGuard && !operationLease) {
       return {
         ok: false,
@@ -373,7 +426,7 @@ export function createWorkspaceRoutes(
       return { ok: false, status: 409, body: { error: 'resume_busy', message: 'this conversation already has a running turn' } };
     }
     if (requestedIdentity?.agentSessionId) resume = { sessionId: requestedIdentity.agentSessionId };
-    const freshProductSession = !requestedIdentity && meta.id !== MANAGER_WORKSPACE_ID;
+    const freshProductSession = !requestedIdentity && meta.id !== COMMANDER_WORKSPACE_ID;
     const runtimeSettings = freshProductSession
       ? await readWorkspaceRuntimeSettings(meta.dir)
       : null;
@@ -402,6 +455,10 @@ export function createWorkspaceRoutes(
       return { ok: false, status: 400, body: { error: 'unknown_agent', message: `no adapter: ${agentId}` } };
     }
     const adapter = svc.resolveAdapter(meta, agentId);
+    if (opts.surface === 'webpi' && (!adapter.capabilities.web?.freshSession || !adapter.composeWebCommand)) {
+      return { ok: false, status: 400, body: { error: 'unsupported_surface', message: 'This runtime cannot start a fresh GUI session' } };
+    }
+
     if (requestedIdentity && requestedIdentity.agent !== adapter.id) {
       return { ok: false, status: 400, body: { error: 'resume_wrong_agent' } };
     }
@@ -494,8 +551,7 @@ export function createWorkspaceRoutes(
         ...(!opts.resumeId && opts.createdBy
           ? { metadata: sessionMetadata(opts.createdBy) }
           : {}),
-        state: 'running',
-        surface: 'terminal',
+        surface: opts.surface ?? 'terminal',
         ...(fallbackTitle ? { fallbackTitle } : {}),
         ...(opts.sourceRunId ? { sourceRunId: opts.sourceRunId } : {}),
       });
@@ -516,6 +572,14 @@ export function createWorkspaceRoutes(
           sessionRecordId: record.id,
         })
       }
+      if (opts.surface === 'webpi') {
+        operationLease?.release();
+        releaseClaim();
+        const snapshot = await svc.executions.web(meta, record, opts.origin);
+        if (initialPrompt) await svc.web.prompt(record.id, initialPrompt);
+        releaseClaim();
+        return { ok: true, session: { sessionId: record.id, wsId: id, name: record.name, agent: adapter.id, resumeId: record.resumeId, pid: snapshot.pid ?? 0, startedAt: snapshot.startedAt, title: sessionPreferredTitle(record) ?? null, surface: 'webpi' } };
+      }
       const ctx: SessionFactoryContext = {
         ...(resume !== undefined ? { resume } : {}),
         agentId,
@@ -524,7 +588,7 @@ export function createWorkspaceRoutes(
         recordName,
         ...(sessionRuntime ? { sessionRuntime } : {}),
       };
-      const session = svc.pool.spawn(id, ctx);
+      const session = await svc.executions.terminal(id, ctx, opts.origin);
       if (freshProductSession && sessionRuntime && existsSync(meta.dir)) {
         await rememberWorkspaceRuntimeBinding({
           wsDir: meta.dir,
@@ -552,7 +616,7 @@ export function createWorkspaceRoutes(
         resumeId: identity.resumeId,
         agent: adapter.id,
         sessionRecordId: record.id,
-        surface: 'terminal',
+        surface: opts.surface ?? 'terminal',
         cause: { kind: 'ui' },
       })
       releaseClaim();
@@ -571,19 +635,13 @@ export function createWorkspaceRoutes(
       };
     } catch (err) {
       releaseClaim();
-      await svc.sessionCoordinator.transition({
-        wsId: id,
-        resumeId: record.resumeId,
-        state: 'paused',
-        surface: 'terminal',
-      }).catch(() => undefined);
       launcherLogger.error('workspace.session_spawn_failed', { id, err });
       await svc.recordAgentRuntime?.('runtime.spawn_failed', {
         workspaceId: id,
         resumeId: record.resumeId,
         agent: adapter.id,
         sessionRecordId: record.id,
-        surface: 'terminal',
+        surface: opts.surface ?? 'terminal',
         cause: { kind: 'ui' },
         error: (err as Error).message,
       })
@@ -596,16 +654,18 @@ export function createWorkspaceRoutes(
 
   const publicSession = (record: SessionRecord): PublicSession => {
     const terminal = svc.pool.get(record.id);
-    const browser = svc.webPi?.get(record.id) ?? null;
+    const browser = svc.web?.get(record.id) ?? null;
     const identity = svc.resumeRegistry.get(record.resumeId);
     const binding = identity?.runtimeBinding;
     return projectPublicSession(record, {
       terminal,
-      webPi: browser,
+      web: browser,
       headless: svc.isResumeActive(record.resumeId),
       runtimeBinding: binding,
       ...(identity?.displayName ? { displayName: identity.displayName } : {}),
       ...(identity ? { presence: sessionPresence(identity) } : {}),
+      ...(identity?.metadata?.createdBy ? { createdBy: identity.metadata.createdBy } : {}),
+      latestExecution: svc.headlessTasks?.latestForResumeId(record.resumeId) ?? null,
     });
   };
 
@@ -626,7 +686,7 @@ export function createWorkspaceRoutes(
   ): Promise<OpenHeadlessSessionResult> => {
     await svc.sessionRegistry.ensureLoaded(meta.id);
     const existing = svc.sessionRegistry.findByResumeId(meta.id, resumeId);
-    if (existing && (svc.pool.get(existing.id) || svc.webPi.get(existing.id))) {
+    if (existing && (svc.pool.get(existing.id) || svc.web.get(existing.id))) {
       return { ok: true, created: false, session: publicSession(existing) };
     }
     const identity = svc.resumeRegistry.get(resumeId);
@@ -660,9 +720,10 @@ export function createWorkspaceRoutes(
     }
 
     const spawned = await spawnInteractiveSession(meta, {
+      origin: { kind: 'user', entry: task ? 'headless-session-open' : 'resume-session-open' },
       agentId: identity.agent,
       resumeId,
-      title: task?.prompt ?? title ?? `Conversation ${resumeId}`,
+      title: title?.trim() || task?.prompt || `Conversation ${resumeId}`,
       ...(task ? { sourceRunId: task.taskId } : {}),
     });
     if (!spawned.ok) {
@@ -680,79 +741,225 @@ export function createWorkspaceRoutes(
   };
 
   const rememberRecentChat = async (meta: WorkspaceMeta): Promise<void> => {
-    if (meta.template !== CHAT_WORKSPACE_TEMPLATE) return;
+    if (workspaceTemplateSlot(meta.template) !== CHAT_WORKSPACE_TEMPLATE) return;
     try {
+      const current = await quickChatPreferences.readQuickChatPreferences();
+      if (current.recentChatWorkspaceId && current.recentChatWorkspaceId !== meta.id) {
+        const activeChat = svc.registry.get(current.recentChatWorkspaceId);
+        if (activeChat && workspaceTemplateSlot(activeChat.template) === CHAT_WORKSPACE_TEMPLATE) {
+          // Do not let inspecting/chatting in a standby Chat workspace silently
+          // preempt the active Chat slot without going through activateWorkspace.
+          return;
+        }
+      }
+      if (typeof svc.listActiveWorkspaces === 'function') {
+        const activeWorkspaces = await svc.listActiveWorkspaces();
+        const activeChat = activeWorkspaces.find(
+          (ws) => workspaceTemplateSlot(ws.template) === CHAT_WORKSPACE_TEMPLATE,
+        );
+        if (activeChat && activeChat.id !== meta.id) {
+          return;
+        }
+      }
       await quickChatPreferences.rememberRecentChatWorkspace(meta.id);
     } catch (err) {
       launcherLogger.warn('quick_chat.preference_write_failed', { id: meta.id, err });
     }
   };
 
-  const managerWebPiOptions = {
-    appendSystemPrompt: MANAGER_SYSTEM_PROMPT,
-    skills: [managerSkillPath(svc.config.launcherRepoRoot)],
-    // WebPi has no TUI in which it could render Pi's trust prompt. Entering the
-    // explicit manager surface is the user's approval for its launcher-owned
+  const commanderWebOptions = {
+    appendSystemPrompt: COMMANDER_SYSTEM_PROMPT,
+    skills: [commanderSkillPath(svc.config.launcherRepoRoot)],
+    // The Web surface has no TUI in which it could render Pi's trust prompt. Entering the
+    // explicit Commander surface is the user's approval for its launcher-owned
     // skill and active-office-floor cwd.
     approveProject: true,
   } as const;
 
-  const publicManager = async () => {
-    const meta = svc.managerWorkspace;
+  const resolveCommanderSessionRecord = async () => {
+    const meta = svc.commanderWorkspace;
     await svc.sessionRegistry.ensureLoaded(meta.id);
+    const pointer = await svc.getCommanderPointer?.() ?? null;
+    const isUsable = (candidate: SessionRecord | undefined): candidate is SessionRecord => {
+      if (!candidate) return false;
+      const identity = svc.resumeRegistry.get(candidate.resumeId);
+      return identity?.lifecycle !== 'retired' && sessionPresence(identity) !== 'deleted';
+    };
+    const byPointer = pointer
+      ? svc.sessionRegistry.findByResumeId?.(meta.id, pointer.resumeId)
+        ?? svc.sessionRegistry.listFor(meta.id).find((row) => row.resumeId === pointer.resumeId)
+      : undefined;
+    const fallback = svc.sessionRegistry
+      .listFor(meta.id)
+      .filter(isUsable)
+      .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))[0];
+    const record = isUsable(byPointer) ? byPointer : fallback ?? null;
+    return { meta, pointer, record };
+  };
+
+  const publicCommander = async () => {
+    const { meta, pointer, record } = await resolveCommanderSessionRecord();
     void svc.refreshSessionTitles?.(meta);
+    const resumeId = record?.resumeId ?? pointer?.resumeId ?? null;
+    const mailbox = svc.commanderMailbox ?? svc.sessionMailbox;
+    const unreadReports = resumeId && mailbox ? mailbox.pendingFor(resumeId).length : 0;
+    const activeWorkers = resumeId && svc.orchestration
+      ? svc.orchestration
+          .listTasks({ parentResumeId: resumeId })
+          .filter((task) => task.status === 'running' || task.status === 'waiting_parent').length
+      : 0;
+    const activeWorkspaceCount = svc.listActiveWorkspaces
+      ? (await svc.listActiveWorkspaces()).length
+      : svc.registry.list().length;
     return {
       id: meta.id,
       tag: meta.tag,
-      activeWorkspaceCount: svc.registry.list().length,
-      sessions: svc.sessionRegistry
-        .listFor(meta.id)
-        .filter((record) => {
-          const identity = svc.resumeRegistry.get(record.resumeId);
-          return identity?.lifecycle !== 'retired' && sessionPresence(identity) !== 'deleted';
-        })
-        .map(publicSession)
-        .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt)),
+      initialized: Boolean(record),
+      session: record ? publicSession(record) : null,
+      unreadReports,
+      activeWorkers,
+      activeWorkspaceCount,
     };
   };
 
-  // ── launcher-owned Workspace manager ───────────────────────────────────
-  // The manager's cwd is the active office floor, but it is intentionally not
-  // inserted into the business Workspace registry. Its sessions live in the
-  // same durable Session/Resume registries. Pi opens through WebPi; the other
-  // supported agent runtimes keep their native TUI surface.
-  app.get('/manager', async (c) => c.json({ manager: await publicManager() }));
+  // ── launcher-owned global Commander ────────────────────────────────────
+  // Single persistent Commander session per AliceProject operating one level
+  // above all active business Workspaces. Web-capable runtimes launch directly
+  // on the Web surface with COMMANDER_SYSTEM_PROMPT + commander skill; native
+  // TUI runtimes fall back to Terminal PTY seeded with commanderTerminalPrompt.
+  app.get('/commander', async (c) => c.json({ commander: await publicCommander() }));
 
-  app.post('/manager/quick-start', async (c) => {
-    let prompt: string;
+  app.post('/commander/open', async (c) => {
+    let prompt: string | undefined;
     let agentId: string | undefined;
     let credentialSource: 'native' | undefined;
     let credentialSlug: string | undefined;
     let model: string | undefined;
     let reasoningEffort: ModelReasoningEffort | undefined;
     try {
-      const body = await safeJson(c);
-      const fields = body && typeof body === 'object' ? body as Record<string, unknown> : {};
-      const seed = parseSeedPrompt(fields['prompt']);
-      if (seed === null) return c.json({ error: 'prompt_required' }, 400);
-      if ('error' in seed) return c.json(seed, 400);
-      prompt = seed.prompt;
-      if (typeof fields['agent'] === 'string' && fields['agent'].length > 0) {
-        agentId = fields['agent'];
+      const rawText = await c.req.text();
+      if (rawText.trim().length > 0) {
+        const body: unknown = JSON.parse(rawText);
+        const fields = body && typeof body === 'object' && !Array.isArray(body)
+          ? body as Record<string, unknown>
+          : {};
+        if (fields['prompt'] !== undefined && fields['prompt'] !== null) {
+          if (typeof fields['prompt'] !== 'string') {
+            return c.json({ error: 'bad_request', message: 'prompt must be a string' }, 400);
+          }
+          if (fields['prompt'].trim().length > 0) {
+            const seed = parseSeedPrompt(fields['prompt']);
+            if (seed && 'error' in seed) return c.json(seed, 400);
+            if (seed) prompt = seed.prompt;
+          }
+        }
+        if (typeof fields['agent'] === 'string' && fields['agent'].length > 0) {
+          agentId = fields['agent'];
+        }
+        if (typeof fields['credentialSlug'] === 'string' && fields['credentialSlug'].length > 0) {
+          credentialSlug = fields['credentialSlug'];
+        }
+        if (fields['credentialSource'] === 'native') credentialSource = 'native';
+        const rawModel = fields['model'];
+        if (typeof rawModel === 'string' && rawModel.trim().length > 0) model = rawModel.trim();
+        const rawEffort = fields['reasoningEffort'];
+        if (isModelReasoningEffort(rawEffort)) reasoningEffort = rawEffort;
       }
-      if (typeof fields['credentialSlug'] === 'string' && fields['credentialSlug'].length > 0) {
-        credentialSlug = fields['credentialSlug'];
-      }
-      if (fields['credentialSource'] === 'native') credentialSource = 'native';
-      const rawModel = fields['model'];
-      if (typeof rawModel === 'string' && rawModel.trim().length > 0) model = rawModel.trim();
-      const rawEffort = fields['reasoningEffort'];
-      if (isModelReasoningEffort(rawEffort)) reasoningEffort = rawEffort;
     } catch (error) {
       return c.json({ error: 'bad_request', message: (error as Error).message }, 400);
     }
 
-    const meta = svc.managerWorkspace;
+    const { meta, record: existingRecord } = await resolveCommanderSessionRecord();
+    if (existingRecord) {
+      const adapter = svc.adapters.get(existingRecord.agent);
+      if (!adapter) {
+        return c.json({ error: 'unknown_agent', message: `no adapter: ${existingRecord.agent}` }, 400);
+      }
+      if (adapter.capabilities.web && adapter.composeWebCommand) {
+        try {
+          await prepareAgentRuntimeWorkspace(adapter, {
+            wsId: meta.id,
+            cwd: meta.dir,
+            launcherRepoRoot: svc.config.launcherRepoRoot,
+          });
+          let snapshot = svc.web.get(existingRecord.id)
+            ?? await svc.executions.web(
+              meta,
+              existingRecord,
+              { kind: 'user', entry: 'commander-open' },
+              commanderWebOptions,
+            );
+          if (prompt && snapshot.phase === 'idle') {
+            snapshot = await svc.web.prompt(existingRecord.id, prompt);
+          }
+          return c.json({
+            commander: await publicCommander(),
+            session: publicSession(existingRecord),
+            snapshot,
+          }, 200);
+        } catch (error) {
+          if (error instanceof SessionAdmissionError) {
+            return c.json({ error: error.code, message: error.message, blocks: error.blocks, retryAt: error.retryAt }, 409);
+          }
+          if (error instanceof HeadlessResumeError) {
+            return c.json({ error: 'resume_busy', message: error.message }, 409);
+          }
+          return c.json({ error: 'commander_open_failed', message: (error as Error).message }, 500);
+        }
+      }
+
+      if (!svc.pool.get(existingRecord.id)) {
+        const identity = svc.resumeRegistry.get(existingRecord.resumeId);
+        if (identity?.agentSessionId) {
+          const resumed = await spawnInteractiveSession(meta, {
+            origin: { kind: 'user', entry: 'commander-open' },
+            resumeId: existingRecord.resumeId,
+            agentId: existingRecord.agent,
+          });
+          if (!resumed.ok) return c.json(resumed.body, resumed.status as 400 | 409 | 500);
+        } else {
+          try {
+            await prepareAgentRuntimeWorkspace(adapter, {
+              wsId: meta.id,
+              cwd: meta.dir,
+              launcherRepoRoot: svc.config.launcherRepoRoot,
+            });
+            const sessionRuntime = identity?.runtimeBinding
+              ? await resolveSessionRuntimeBinding({
+                  adapter,
+                  cwd: meta.dir,
+                  binding: identity.runtimeBinding,
+                })
+              : createNativeSessionRuntimeBinding({ adapter });
+            await svc.executions.terminal(
+              meta.id,
+              {
+                agentId: existingRecord.agent,
+                recordId: existingRecord.id,
+                recordName: existingRecord.name,
+                initialPrompt: commanderTerminalPrompt(prompt),
+                sessionRuntime,
+              },
+              { kind: 'user', entry: 'commander-open' },
+            );
+          } catch (error) {
+            if (error instanceof SessionAdmissionError) {
+              return c.json({ error: error.code, message: error.message, blocks: error.blocks, retryAt: error.retryAt }, 409);
+            }
+            if (error instanceof HeadlessResumeError) {
+              return c.json({ error: 'resume_busy', message: error.message }, 409);
+            }
+            return c.json({ error: 'commander_open_failed', message: (error as Error).message }, 500);
+          }
+        }
+      }
+      return c.json({
+        commander: await publicCommander(),
+        session: publicSession(existingRecord),
+        snapshot: null,
+      }, 200);
+    }
+
     const resolvedAgentId = agentId ?? await resolveDefaultAgentId(meta);
     if (!resolvedAgentId) {
       return c.json({ error: 'no_agent_runtime', message: 'no agent runtime is registered' }, 400);
@@ -767,49 +974,146 @@ export function createWorkspaceRoutes(
         message: `${resolvedAgentId} is not an agent runtime`,
       }, 400);
     }
+
+    const useWeb = Boolean(resolvedAdapter.capabilities.web && resolvedAdapter.composeWebCommand);
+
+    if (svc.ensureCommanderIdentity) {
+      let ensured: Awaited<ReturnType<NonNullable<typeof svc.ensureCommanderIdentity>>>;
+      try {
+        ensured = await svc.ensureCommanderIdentity({
+          agent: resolvedAgentId,
+          ...(credentialSource ? { credentialSource } : {}),
+          ...(credentialSlug ? { credentialSlug } : {}),
+          ...(model ? { model } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          createdBy: { kind: 'interactive', surface: 'commander' },
+          surface: useWeb ? 'webpi' : 'terminal',
+          fallbackTitle: prompt ?? COMMANDER_WORKSPACE_TAG,
+        });
+      } catch (err) {
+        if (err instanceof SessionRuntimeBindingError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        return c.json({ error: 'commander_open_failed', message: (err as Error).message }, 500);
+      }
+      const record = ensured?.sessionRecord ?? null;
+      if (!record) {
+        return c.json({ error: 'registry_failed', message: 'Commander Session record is missing' }, 500);
+      }
+      if (useWeb) {
+        try {
+          await prepareAgentRuntimeWorkspace(resolvedAdapter, {
+            wsId: meta.id,
+            cwd: meta.dir,
+            launcherRepoRoot: svc.config.launcherRepoRoot,
+          });
+          let snapshot = await svc.executions.web(
+            meta,
+            record,
+            { kind: 'user', entry: 'commander-open' },
+            commanderWebOptions,
+          );
+          if (prompt && snapshot.phase === 'idle') {
+            snapshot = await svc.web.prompt(record.id, prompt);
+          }
+          return c.json({
+            commander: await publicCommander(),
+            session: publicSession(record),
+            snapshot,
+          }, 201);
+        } catch (error) {
+          if (error instanceof SessionAdmissionError) {
+            return c.json({ error: error.code, message: error.message, blocks: error.blocks, retryAt: error.retryAt }, 409);
+          }
+          if (error instanceof HeadlessResumeError) {
+            return c.json({ error: 'resume_busy', message: error.message }, 409);
+          }
+          return c.json({ error: 'commander_open_failed', message: (error as Error).message }, 500);
+        }
+      }
+
+      try {
+        await prepareAgentRuntimeWorkspace(resolvedAdapter, {
+          wsId: meta.id,
+          cwd: meta.dir,
+          launcherRepoRoot: svc.config.launcherRepoRoot,
+        });
+        const identity = svc.resumeRegistry.get(record.resumeId);
+        const sessionRuntime = identity?.runtimeBinding
+          ? await resolveSessionRuntimeBinding({
+              adapter: resolvedAdapter,
+              cwd: meta.dir,
+              binding: identity.runtimeBinding,
+            })
+          : createNativeSessionRuntimeBinding({ adapter: resolvedAdapter });
+        await svc.executions.terminal(
+          meta.id,
+          {
+            agentId: resolvedAgentId,
+            recordId: record.id,
+            recordName: record.name,
+            initialPrompt: commanderTerminalPrompt(prompt),
+            sessionRuntime,
+          },
+          { kind: 'user', entry: 'commander-open' },
+        );
+        return c.json({
+          commander: await publicCommander(),
+          session: publicSession(record),
+          snapshot: null,
+        }, 201);
+      } catch (error) {
+        if (error instanceof SessionAdmissionError) {
+          return c.json({ error: error.code, message: error.message, blocks: error.blocks, retryAt: error.retryAt }, 409);
+        }
+        if (error instanceof HeadlessResumeError) {
+          return c.json({ error: 'resume_busy', message: error.message }, 409);
+        }
+        return c.json({ error: 'commander_open_failed', message: (error as Error).message }, 500);
+      }
+    }
+
     const spawned = await spawnInteractiveSession(meta, {
+      origin: { kind: 'user', entry: 'commander-open' },
       agentId: resolvedAgentId,
       ...(credentialSource ? { credentialSource } : {}),
       ...(credentialSlug ? { credentialSlug } : {}),
       ...(model ? { model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
-      ...(resolvedAgentId === 'pi' ? {} : { initialPrompt: managerTerminalPrompt(prompt) }),
-      title: prompt,
-      createdBy: { kind: 'interactive', surface: 'manager' },
+      ...(useWeb ? {} : { initialPrompt: commanderTerminalPrompt(prompt) }),
+      title: prompt ?? COMMANDER_WORKSPACE_TAG,
+      createdBy: { kind: 'interactive', surface: 'commander' },
     });
     if (!spawned.ok) return c.json(spawned.body, spawned.status as 400 | 409 | 500);
 
     const record = svc.sessionRegistry.get(meta.id, spawned.session.sessionId);
-    if (!record) return c.json({ error: 'registry_failed', message: 'manager Session record is missing' }, 500);
+    if (!record) return c.json({ error: 'registry_failed', message: 'Commander Session record is missing' }, 500);
 
-    if (record.agent !== 'pi') {
+    if (!useWeb) {
       return c.json({
-        manager: await publicManager(),
+        commander: await publicCommander(),
         session: publicSession(record),
         snapshot: null,
       }, 201);
     }
 
     try {
-      // A fresh native Pi id is allocated by the ordinary interactive spawn
-      // seam. Stop its unused TUI immediately, then reopen that exact native
-      // conversation in RPC mode and submit the visible user prompt.
-      svc.pool.disposeToken(record.id, 'switch fresh manager Session to WebPi');
-      await svc.startWebPiSession(meta, record, managerWebPiOptions);
-      const snapshot = await svc.webPi.prompt(record.id, prompt);
+      let snapshot = await svc.executions.web(
+        meta,
+        record,
+        { kind: 'user', entry: 'commander-open' },
+        commanderWebOptions,
+      );
+      if (prompt && snapshot.phase === 'idle') {
+        snapshot = await svc.web.prompt(record.id, prompt);
+      }
       return c.json({
-        manager: await publicManager(),
+        commander: await publicCommander(),
         session: publicSession(record),
         snapshot,
       }, 201);
     } catch (error) {
-      await svc.sessionRegistry.update(meta.id, record.id, {
-        state: 'paused',
-        surface: 'webpi',
-        lastActiveAt: new Date().toISOString(),
-      }).catch(() => undefined);
-      launcherLogger.error('workspace_manager.quick_start_failed', { recordId: record.id, error });
-      return c.json({ error: 'manager_start_failed', message: (error as Error).message }, 500);
+      return c.json({ error: 'commander_open_failed', message: (error as Error).message }, 500);
     }
   });
 
@@ -841,7 +1145,7 @@ export function createWorkspaceRoutes(
           baseUrl: cfg.baseUrl ?? undefined,
           wireShape: cfg.wireShape ?? undefined,
         });
-    const reasoningSemantics = resolveModelSemantics(vendor, cfg.model)?.reasoning;
+    const reasoningSemantics = (slug && cfg.model ? createAIProvider(slug, credentials[slug]!).resolveModel(cfg.model).semantics : resolveModelSemantics(vendor, cfg.model))?.reasoning;
     return {
       slug,
       model: cfg.model ?? null,
@@ -903,6 +1207,7 @@ export function createWorkspaceRoutes(
           capabilities: a.capabilities,
           installed: av?.installed ?? true,
           binPath: av?.path ?? null,
+          fingerprint: av?.fingerprint ?? null,
         };
       }),
     });
@@ -948,6 +1253,19 @@ export function createWorkspaceRoutes(
         transcriptDir: plan.transcriptDir,
       },
     });
+  });
+
+  app.on(['GET', 'POST'], '/agents/:agent/models', async (c) => {
+    const workspaceId = c.req.query('workspaceId');
+    const workspace = workspaceId ? svc.resolveRuntimeWorkspace(workspaceId) : undefined;
+    if (workspaceId && !workspace) return c.json({ error: 'Workspace not found' }, 404);
+    try {
+      const adapter = svc.adapters.get(c.req.param('agent'));
+      if (!adapter || !isAgentRuntime(adapter)) return c.json({ error: 'Agent runtime not found' }, 404);
+      return c.json(await providerModelCatalog.read(new NativeAIProvider(adapter, workspace?.dir ?? process.cwd()), c.req.method === 'POST'));
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : 'Model discovery failed' }, 502);
+    }
   });
 
   app.get('/agent-runtime-readiness', (c) => {
@@ -1050,12 +1368,33 @@ export function createWorkspaceRoutes(
       return c.json({ error: 'workspace_template_mismatch' }, 400);
     }
     try {
-      await rememberAutoQuantWorkspace(workspace.id);
+      if (typeof svc.activateWorkspace === 'function') {
+        await svc.activateWorkspace(workspace.id);
+        if (
+          quickChatPreferences.rememberAutoQuantDefaultWorkspace
+          && quickChatPreferences.rememberAutoQuantDefaultWorkspace
+            !== defaultQuickChatWorkspacePreferenceDeps.rememberAutoQuantDefaultWorkspace
+        ) {
+          await quickChatPreferences.rememberAutoQuantDefaultWorkspace(workspace.id);
+        }
+      } else {
+        await rememberAutoQuantWorkspace(workspace.id);
+      }
       return c.json({ defaultWorkspaceId: workspace.id, ready: true });
     } catch (err) {
+      if (err instanceof WorkspaceActivationError) {
+        const status = err.code === 'not_found' ? 404 : 409;
+        return c.json({ error: err.code === 'not_found' ? 'workspace_not_found' : 'workspace_departed', message: err.message }, status);
+      }
       launcherLogger.warn('auto_quant.preference_write_failed', { id: workspace.id, err });
       return c.json({ error: 'preferences_write_failed', message: (err as Error).message }, 500);
     }
+  });
+
+  app.get('/project-setup', async (c) => c.json(await readProjectWorkspaceSetup(undefined, svc)));
+  app.post('/project-setup/retry', async (c) => {
+    await prepareProjectWorkspaces(svc);
+    return c.json(await readProjectWorkspaceSetup(undefined, svc));
   });
 
   app.post('/chat/initialize', async (c) => {
@@ -1151,9 +1490,24 @@ export function createWorkspaceRoutes(
       return c.json({ error: 'workspace_template_mismatch' }, 400);
     }
     try {
-      await rememberAutoPredictionWorkspace(workspace.id);
+      if (typeof svc.activateWorkspace === 'function') {
+        await svc.activateWorkspace(workspace.id);
+        if (
+          quickChatPreferences.rememberAutoPredictionDefaultWorkspace
+          && quickChatPreferences.rememberAutoPredictionDefaultWorkspace
+            !== defaultQuickChatWorkspacePreferenceDeps.rememberAutoPredictionDefaultWorkspace
+        ) {
+          await quickChatPreferences.rememberAutoPredictionDefaultWorkspace(workspace.id);
+        }
+      } else {
+        await rememberAutoPredictionWorkspace(workspace.id);
+      }
       return c.json({ defaultWorkspaceId: workspace.id, ready: true });
     } catch (err) {
+      if (err instanceof WorkspaceActivationError) {
+        const status = err.code === 'not_found' ? 404 : 409;
+        return c.json({ error: err.code === 'not_found' ? 'workspace_not_found' : 'workspace_departed', message: err.message }, status);
+      }
       launcherLogger.warn('auto_prediction.preference_write_failed', { id: workspace.id, err });
       return c.json({ error: 'preferences_write_failed', message: (err as Error).message }, 500);
     }
@@ -1262,18 +1616,7 @@ export function createWorkspaceRoutes(
       else nextObj['description'] = v;
     }
     if ('defaultAgent' in fields) {
-      const v = fields['defaultAgent'];
-      if (v === null) {
-        delete nextObj['defaultAgent'];
-      } else if (typeof v === 'string') {
-        const adapter = svc.adapters.get(v);
-        if (!adapter || !isAgentRuntime(adapter)) {
-          return c.json({ error: 'invalid_agent', message: `unknown agent runtime: ${v}` }, 400);
-        }
-        nextObj['defaultAgent'] = v;
-      } else {
-        return c.json({ error: 'invalid_agent', message: 'defaultAgent must be a runtime id or null' }, 400);
-      }
+      return c.json({ error: 'invalid_metadata', message: 'Agent preferences belong in runtime-settings, not metadata' }, 400);
     }
     const next = workspaceMetadataSchema.safeParse(nextObj);
     if (!next.success) {
@@ -1354,7 +1697,39 @@ export function createWorkspaceRoutes(
     }
   });
 
-  // ── single workspace (offboarding + git/files sub-resources) ─────────────
+  // ── single workspace (activation + offboarding + git/files sub-resources) ─
+
+  app.get('/:id/activation-preview', async (c) => {
+    const id = c.req.param('id');
+    if (!validId(id)) return c.json({ error: 'not_found' }, 404);
+    try {
+      const preview = await svc.previewWorkspaceActivation(id);
+      if (!preview) return c.json({ error: 'workspace_not_found' }, 404);
+      return c.json(preview);
+    } catch (err) {
+      launcherLogger.error('workspace.activation_preview_failed', { id, err });
+      return c.json({ error: 'activation_preview_failed', message: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/:id/activate', async (c) => {
+    const id = c.req.param('id');
+    if (!validId(id)) return c.json({ error: 'not_found' }, 404);
+    try {
+      const result = await svc.activateWorkspace(id);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof WorkspaceActivationError) {
+        const status = err.code === 'not_found' ? 404 : 409;
+        return c.json({
+          error: err.code === 'not_found' ? 'workspace_not_found' : 'workspace_departed',
+          message: err.message,
+        }, status);
+      }
+      launcherLogger.error('workspace.activate_failed', { id, err });
+      return c.json({ error: 'activate_failed', message: (err as Error).message }, 500);
+    }
+  });
 
   app.get('/:id/offboarding', async (c) => {
     const id = c.req.param('id');
@@ -1389,12 +1764,39 @@ export function createWorkspaceRoutes(
     }
   });
 
-  app.get('/:id/template-upgrade', async (c) => {
+  app.get('/alice-harness/catalog', async (c) => {
+    try { return c.json(await svc.aliceHarnessUpgrades.projectHarnessCatalog()); }
+    catch (error) { return c.json({ error: (error as Error).message }, 500); }
+  });
+
+  app.get('/:id/alice-harness/skills/:skill', async (c) => {
+    try { return c.json(await svc.aliceHarnessUpgrades.skillProjection(c.req.param('id'), c.req.param('skill'))); }
+    catch (error) { return c.json({ error: (error as Error).message }, error instanceof TemplateUpgradeError && error.code === 'not_found' ? 404 : 400); }
+  });
+
+  app.get('/:id/alice-harness', async (c) => {
+    try { return c.json(await svc.aliceHarnessUpgrades.harnessStatus(c.req.param('id'))); }
+    catch (error) { return c.json({ error: (error as Error).message }, error instanceof TemplateUpgradeError && error.code === 'not_found' ? 404 : 400); }
+  });
+  app.put('/:id/alice-harness/config', async (c) => {
+    try {
+      await svc.aliceHarnessUpgrades.configureHarness(c.req.param('id'), await c.req.json());
+      return c.json({ ok: true });
+    } catch (error) { return c.json({ error: (error as Error).message }, error instanceof TemplateUpgradeError && error.code === 'busy' ? 409 : 400); }
+  });
+
+  const projectionSchema = z.object({ skill: z.enum(ALICE_HARNESS_SKILLS), action: z.enum(['install', 'update', 'remove', 'restore']) }).strict();
+  for (const [route, manager] of [['template-upgrade', svc.templateUpgrades], ['alice-harness-upgrade', svc.aliceHarnessUpgrades]] as const) {
+  app.get(`/:id/${route}`, async (c) => {
     const id = c.req.param('id');
     if (!validId(id)) return c.json({ error: 'not_found' }, 404);
     try {
-      return c.json({ plan: await svc.templateUpgrades.plan(id) });
+      const requested = c.req.query('skill') || c.req.query('action');
+      const projection = requested ? projectionSchema.parse({ skill: c.req.query('skill'), action: c.req.query('action') }) : undefined;
+      if (projection && route !== 'alice-harness-upgrade') return c.json({ error: 'bad_request' }, 400);
+      return c.json({ plan: await manager.plan(id, projection) });
     } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: 'bad_request', message: 'Invalid Skill operation' }, 400);
       if (err instanceof TemplateUpgradeError) {
         const status = err.code === 'not_found' ? 404
           : err.code === 'unsupported' || err.code === 'busy' ? 409
@@ -1406,7 +1808,7 @@ export function createWorkspaceRoutes(
     }
   });
 
-  app.post('/:id/template-upgrade', async (c) => {
+  app.post(`/:id/${route}`, async (c) => {
     const id = c.req.param('id');
     if (!validId(id)) return c.json({ error: 'not_found' }, 404);
     const body = await safeJson(c);
@@ -1421,15 +1823,19 @@ export function createWorkspaceRoutes(
             entry[1] === 'workspace' || entry[1] === 'template'))
       : undefined;
     try {
-      const result = await svc.templateUpgrades.apply(id, {
+      const projection = fields['projection'] ? projectionSchema.parse(fields['projection']) : undefined;
+      if (projection && route !== 'alice-harness-upgrade') return c.json({ error: 'bad_request' }, 400);
+      const result = await manager.apply(id, {
+        projection,
         planDigest: fields['planDigest'],
         ...(resolutions ? { resolutions } : {}),
       });
       return c.json({ result, workspace: await svc.publicMeta(svc.registry.get(id)!) });
     } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: 'bad_request', message: 'Invalid Skill operation' }, 400);
       if (err instanceof TemplateUpgradeError) {
         const status = err.code === 'not_found' ? 404
-          : err.code === 'busy' || err.code === 'staged_changes' || err.code === 'stale_plan'
+          : err.code === 'busy' || err.code === 'staged_changes' || err.code === 'stale_plan' || err.code === 'blocked'
             ? 409
             : 400;
         return c.json({ error: err.code, message: err.message, plan: err.plan }, status);
@@ -1439,16 +1845,24 @@ export function createWorkspaceRoutes(
     }
   });
 
+  }
+
   app.get('/:id/source-upgrade', async (c) => {
     const id = c.req.param('id');
     if (!validId(id)) return c.json({ error: 'not_found' }, 404);
     try {
       const preferences = await readHarnessPreference();
+      const template = svc.registry.get(id)?.template;
+      // AQ/AP discovery includes stable upstream tags even with auto-apply off.
+      // Manual review must expose those same candidates; permission to merge
+      // still requires the exact reviewed digest and all source-owner guards.
+      const includeUnverified = preferences.showUnverifiedHarnessReleases
+        || template === 'auto-quant-v2' || template === 'auto-prediction';
       const targetVersion = c.req.query('targetVersion');
       return c.json({
         plan: await svc.sourceUpgrades.plan(
           id,
-          preferences.showUnverifiedHarnessReleases,
+          includeUnverified,
           targetVersion || undefined,
         ),
       });
@@ -1474,9 +1888,15 @@ export function createWorkspaceRoutes(
     }
     try {
       const preferences = await readHarnessPreference();
+      const template = svc.registry.get(id)?.template;
+      // AQ/AP discovery includes stable upstream tags even with auto-apply off.
+      // Manual review must expose those same candidates; permission to merge
+      // still requires the exact reviewed digest and all source-owner guards.
+      const includeUnverified = preferences.showUnverifiedHarnessReleases
+        || template === 'auto-quant-v2' || template === 'auto-prediction';
       const result = await svc.sourceUpgrades.apply(
         id,
-        preferences.showUnverifiedHarnessReleases,
+        includeUnverified,
         { planDigest: fields['planDigest'], targetVersion: fields['targetVersion'] },
       );
       return c.json({ result, workspace: await svc.publicMeta(svc.registry.get(id)!) });
@@ -1639,6 +2059,8 @@ export function createWorkspaceRoutes(
     });
   });
 
+  app.route('/', createWorkspaceContentRoutes(id => svc.registry.get(id)?.dir));
+
   app.get('/:id/file', async (c) => {
     const id = c.req.param('id');
     if (!validId(id)) return c.json({ error: 'not_found' }, 404);
@@ -1669,7 +2091,8 @@ export function createWorkspaceRoutes(
   app.get('/:id/resumes', async (c) => {
     const id = c.req.param('id');
     if (!validId(id)) return c.json({ error: 'not_found' }, 404);
-    const directory = await svc.sessionDirectory(id, 100);
+    const resumeId = c.req.query('resumeId');
+    const directory = await svc.sessionDirectory(id, 100, resumeId || undefined);
     if (!directory) return c.json({ error: 'workspace_not_found' }, 404);
     return c.json(directory);
   });
@@ -1700,6 +2123,7 @@ export function createWorkspaceRoutes(
               : 'invalid_presence_transition';
         return c.json({ error, message: err.message }, err.code === 'not_found' ? 404 : 409);
       }
+      if (err instanceof SessionAdmissionError) return c.json({ error: err.code, message: err.message, blocks: err.blocks, retryAt: err.retryAt }, 409);
       if (err instanceof HeadlessResumeError) {
         return c.json(
           { error: `resume_${err.code}`, message: err.message },
@@ -1773,7 +2197,7 @@ export function createWorkspaceRoutes(
       && (
         interactive.state === 'running'
         || svc.pool.get(interactive.id)
-        || svc.webPi?.has(interactive.id)
+        || svc.web?.has(interactive.id)
       )
     ) {
       return c.json({
@@ -1940,6 +2364,7 @@ export function createWorkspaceRoutes(
       return c.json({ error: 'bad_request', message: (err as Error).message }, 400);
     }
     const result = await spawnInteractiveSession(meta, {
+      origin: { kind: 'user', entry: 'session-spawn' },
       ...(agentId !== undefined ? { agentId } : {}),
       ...(resumeId !== undefined ? { resumeId } : {}),
       ...(initialPrompt !== undefined ? { initialPrompt } : {}),
@@ -1961,6 +2386,7 @@ export function createWorkspaceRoutes(
   // Workspace template; the native Coding Agent remains the worker.
   // Body: { prompt, agent?, targetWsId?, template? }
   app.post('/quick-chat', async (c) => {
+    let surface: 'terminal' | 'webpi' | undefined;
     let prompt: string;
     let agentId: string | undefined;
     let credentialSource: 'native' | undefined;
@@ -1972,6 +2398,8 @@ export function createWorkspaceRoutes(
     try {
       const body = await safeJson(c);
       const fields = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+      if (fields['surface'] !== undefined && fields['surface'] !== 'terminal' && fields['surface'] !== 'webpi') return c.json({ error: 'invalid_surface' }, 400);
+      surface = fields['surface'] as typeof surface;
       const seed = parseSeedPrompt(fields['prompt']);
       if (seed === null) return c.json({ error: 'prompt_required' }, 400);
       if ('error' in seed) return c.json(seed, 400);
@@ -2098,6 +2526,8 @@ export function createWorkspaceRoutes(
     }
 
     const spawn = await spawnInteractiveSession(meta, {
+      origin: { kind: 'user', entry: 'quick-chat' },
+      surface,
       ...(agentId !== undefined ? { agentId } : {}),
       ...(credentialSource !== undefined ? { credentialSource } : {}),
       ...(credentialSlug !== undefined ? { credentialSlug } : {}),
@@ -2127,6 +2557,9 @@ export function createWorkspaceRoutes(
       const live = svc.pool.get(token);
       if (!record && !live) return c.json({ error: 'not_found' }, 404);
 
+      const claimed = record ? (svc.claimResume?.(record.resumeId) ?? true) : false;
+      if (record && !claimed) return c.json({ error: 'resume_busy', message: 'A background turn owns this Session' }, 409);
+      try {
       let scrollbackRel: string | null = null;
       if (record?.agent === 'shell' && live) {
         try {
@@ -2138,12 +2571,11 @@ export function createWorkspaceRoutes(
           launcherLogger.warn('scrollback.dump_failed', { id, token, err });
         }
       }
-      const wasTerminalRunning = svc.pool.disposeToken(token, action === 'pause' ? 'paused' : 'tab stop');
-      const wasWebPiRunning = await svc.webPi?.stop(token, action === 'pause' ? 'paused' : 'tab stop') ?? false;
-      const wasRunning = wasTerminalRunning || wasWebPiRunning;
+      const wasTerminalRunning = Boolean(live);
+      const wasWebRunning = svc.web.has(token);
+      const wasRunning = record ? await svc.executions.stop(record.resumeId, `user-${action}`) : false;
       if (record) {
         const patch: Partial<SessionRecord> = {
-          state: 'paused',
           lastActiveAt: new Date().toISOString(),
         };
         if (scrollbackRel) patch.scrollbackFile = scrollbackRel;
@@ -2166,11 +2598,12 @@ export function createWorkspaceRoutes(
           resumeId: record.resumeId,
           agent: record.agent,
           sessionRecordId: record.id,
-          surface: wasWebPiRunning && !wasTerminalRunning ? 'webpi' : 'terminal',
+          surface: wasWebRunning && !wasTerminalRunning ? 'webpi' : 'terminal',
           status: 'paused',
         })
       }
       return c.json({ ok: true, wasRunning });
+      } finally { if (claimed && record) svc.releaseResume?.(record.resumeId); }
     });
   }
 
@@ -2185,7 +2618,7 @@ export function createWorkspaceRoutes(
     if (
       record.state !== 'paused'
       || svc.pool.get(token)
-      || svc.webPi?.has(token)
+      || svc.web?.has(token)
     ) {
       return c.json({
         error: 'session_not_paused',
@@ -2298,7 +2731,7 @@ export function createWorkspaceRoutes(
       }
       // Choosing the terminal surface is an explicit handoff. Never leave Pi's
       // RPC host and PTY alive against the same native session file.
-      if (svc.webPi?.has(token)) await svc.webPi.stop(token, 'switch to terminal');
+
       const meta = svc.resolveRuntimeWorkspace?.(id) ?? svc.registry.get(id);
       if (!meta) return c.json({ error: 'workspace_not_found' }, 404);
       const adapter = svc.adapters.get(record.agent);
@@ -2383,50 +2816,11 @@ export function createWorkspaceRoutes(
           ...(sessionRuntime ? { sessionRuntime } : {}),
           ...(initialReplayBytes ? { initialReplayBytes } : {}),
         };
-        const session = svc.pool.spawn(id, ctx);
-        // Give the child a brief window to prove it stays up. If it exits
-        // within ~800ms (claude --continue against a stale projectKey, broken
-        // .mcp.json, missing trust, etc.) we'd otherwise return 200 OK while
-        // the pool respawn-loops itself into a circuit breaker behind the
-        // user's back. Surface the failure so the caller knows resume failed.
-        const earlyExit = await session.waitForFirstExit(800);
-        if (earlyExit) {
-          svc.pool.disposeToken(token, 'resume_early_exit');
-          await svc.sessionRegistry
-            .update(id, token, { state: 'paused', lastActiveAt: new Date().toISOString() })
-            .catch(() => undefined);
-          launcherLogger.warn('workspace.session_resume_early_exit', {
-            id,
-            sessionId: token,
-            agent: adapter.id,
-            code: earlyExit.code,
-            signal: earlyExit.signal,
-          });
-          await svc.recordAgentRuntime?.('runtime.spawn_failed', {
-            workspaceId: record.wsId,
-            resumeId: record.resumeId,
-            agent: adapter.id,
-            sessionRecordId: record.id,
-            surface: 'terminal',
-            cause: { kind: 'ui' },
-            error: `agent exited within startup window (code=${earlyExit.code})`,
-          });
-          return c.json({
-            error: 'spawn_died',
-            message: `agent exited within startup window (code=${earlyExit.code})`,
-            exitCode: earlyExit.code,
-            signal: earlyExit.signal,
-          }, 500);
-        }
+        const session = await svc.executions.terminal(id, ctx, { kind: 'user', entry: 'session-resume' });
         if (record.scrollbackFile) {
           await svc.scrollbackStore.remove(record.scrollbackFile);
           delete (record as { scrollbackFile?: string }).scrollbackFile;
         }
-        await svc.sessionRegistry
-          .update(id, token, { state: 'running', surface: 'terminal', lastActiveAt: new Date().toISOString() })
-          .catch((err) =>
-            launcherLogger.warn('session_registry.resume_update_failed', { id, token, err }),
-          );
         launcherLogger.info('workspace.session_resumed', {
           id,
           sessionId: token,
@@ -2473,60 +2867,127 @@ export function createWorkspaceRoutes(
     }
   });
 
-  // WebPi is a presentation of an existing Pi Session, not another runtime.
-  // The four routes below expose Pi's own RPC state/messages without adapting
-  // them into OpenAlice message blocks.
-  app.post('/:id/sessions/:sid/webpi/open', async (c) => {
+  // The Web surface is a presentation of an existing Session through its
+  // runtime's structured protocol, not another runtime. The routes below
+  // expose the neutral live snapshot; adapters and transports own the wire.
+  const webSessionContext = (c: Context) => {
     const id = c.req.param('id');
     const token = c.req.param('sid');
-    if (!validId(id) || !validId(token)) return c.json({ error: 'not_found' }, 404);
+    if (!validId(id) || !validId(token)) return null;
+    const record = svc.sessionRegistry.get(id, token);
+    if (!record) return null;
+    return { id, token, record };
+  };
+
+  app.post('/:id/sessions/:sid/web/open', async (c) => {
+    const ctx = webSessionContext(c);
+    if (!ctx) return c.json({ error: 'not_found' }, 404);
+    const { id, token, record } = ctx;
     // Older embedders/tests may provide only the business registry. Keep the
     // ordinary Workspace path compatible while the launcher-owned manager is
     // resolved through the newer service seam.
     const meta = svc.resolveRuntimeWorkspace?.(id) ?? svc.registry.get(id);
-    const record = svc.sessionRegistry.get(id, token);
-    if (!meta || !record) return c.json({ error: 'not_found' }, 404);
-    if (record.agent !== 'pi') {
-      return c.json({ error: 'unsupported_surface', message: 'WebPi is available only for Pi Sessions' }, 409);
+    if (!meta) return c.json({ error: 'not_found' }, 404);
+    const adapter = svc.adapters.get(record.agent);
+    if (!adapter) return c.json({ error: 'unknown_agent' }, 500);
+    if (!adapter.capabilities.web || !adapter.composeWebCommand) {
+      return c.json({
+        error: 'unsupported_surface',
+        message: `${adapter.displayName} has no Web conversation surface; open it in the terminal instead`,
+      }, 409);
     }
     if (svc.isResumeActive(record.resumeId)) {
       return c.json({ error: 'resume_busy', message: 'this conversation has a running headless turn' }, 409);
     }
-    const adapter = svc.adapters.get('pi');
-    if (!adapter) return c.json({ error: 'unknown_agent' }, 500);
+    const body = await c.req.text();
+    let runtimeSelection: SessionRuntimeSelection | undefined;
+    if (body.trim()) {
+      let input: unknown;
+      try { input = JSON.parse(body); } catch { return c.json({ error: 'bad_request' }, 400); }
+      const parsed = pausedSessionRuntimeRequestSchema.safeParse(input);
+      if (!parsed.success) return c.json({ error: 'bad_request', message: parsed.error.issues[0]?.message }, 400);
+      runtimeSelection = {
+        ...(parsed.data.credentialSource === 'native'
+          ? { credentialSource: 'native' as const }
+          : { credentialSlug: parsed.data.credentialSlug! }),
+        ...(parsed.data.model ? { model: parsed.data.model } : {}),
+        ...(parsed.data.reasoningEffort ? { reasoningEffort: parsed.data.reasoningEffort } : {}),
+      };
+    }
     try {
       await prepareAgentRuntimeWorkspace(adapter, {
         wsId: id,
         cwd: meta.dir,
         launcherRepoRoot: svc.config.launcherRepoRoot,
       });
-      if (svc.pool.get(token)) svc.pool.disposeToken(token, 'switch to WebPi');
-      const snapshot = await svc.startWebPiSession(
+      const snapshot = await svc.executions.web(
         meta,
         record,
-        id === svc.managerWorkspace?.id ? managerWebPiOptions : undefined,
+        { kind: 'user', entry: runtimeSelection ? 'web-reconfigure' : 'web-open' },
+        { ...(id === svc.commanderWorkspace?.id ? commanderWebOptions : {}), ...(runtimeSelection ? { runtimeSelection } : {}) },
       );
       return c.json({ ok: true, snapshot, session: publicSession(record) });
     } catch (err) {
-      await svc.sessionRegistry.update(id, token, {
-        state: 'paused',
-        surface: 'webpi',
-        lastActiveAt: new Date().toISOString(),
-      }).catch(() => undefined);
+      if (err instanceof SessionAdmissionError) return c.json({ error: err.code, message: err.message, blocks: err.blocks, retryAt: err.retryAt }, 409);
+      if (err instanceof HeadlessResumeError) {
+        return c.json({ error: 'resume_busy', message: err.message }, 409);
+      }
+      if (svc.web.has(token)) {
+        return c.json({ error: 'web_open_failed', message: (err as Error).message }, 400);
+      }
       if (err instanceof AgentCredentialError) return c.json(err.toBody(), 400);
-      launcherLogger.error('webpi.open_failed', { id, token, err });
-      return c.json({ error: 'webpi_open_failed', message: (err as Error).message }, 500);
+      launcherLogger.error('web_session.open_failed', { id, token, err });
+      return c.json({ error: 'web_open_failed', message: (err as Error).message }, 500);
     }
   });
 
-  app.get('/:id/sessions/:sid/webpi', (c) => {
-    const id = c.req.param('id');
-    const token = c.req.param('sid');
-    if (!validId(id) || !validId(token)) return c.json({ error: 'not_found' }, 404);
-    const record = svc.sessionRegistry.get(id, token);
+  // Session controls use roster identity and server-owned user attribution.
+  app.get('/:id/sessions/:sid/control', (c) => {
+    const record = svc.sessionRegistry.get(c.req.param('id'), c.req.param('sid'));
     if (!record) return c.json({ error: 'not_found' }, 404);
-    const snapshot = svc.webPi.get(token);
-    if (!snapshot) return c.json({ error: 'webpi_not_running' }, 409);
+    return c.json({
+      execution: svc.executions.current(record.resumeId),
+      blocks: svc.executions.admission.blocks(record.resumeId),
+      cooldownSeconds: svc.executions.admission.cooldownSeconds,
+      serverNow: Date.now(),
+    });
+  });
+  app.post('/:id/sessions/:sid/interrupt', async (c) => {
+    const record = svc.sessionRegistry.get(c.req.param('id'), c.req.param('sid'));
+    if (!record) return c.json({ error: 'not_found' }, 404);
+    const body = z.object({ executionId: z.string().min(1) }).strict().safeParse(await safeJson(c).catch(() => null));
+    if (!body.success) return c.json({ error: 'bad_request', message: 'executionId is required' }, 400);
+    try {
+      const stopped = await svc.executions.interrupt(record.resumeId, body.data.executionId, { kind: 'user', entry: 'session-interrupt', workspaceId: record.wsId });
+      return c.json({ stopped });
+    } catch (error) { return c.json({ error: 'interrupt_failed', message: (error as Error).message }, 409); }
+  });
+  app.post('/:id/sessions/:sid/blocks/:blockId/release', async (c) => {
+    const record = svc.sessionRegistry.get(c.req.param('id'), c.req.param('sid'));
+    if (!record) return c.json({ error: 'not_found' }, 404);
+    try {
+      await svc.executions.admission.release(record.resumeId, c.req.param('blockId'), { kind: 'user', entry: 'session-block-release', workspaceId: record.wsId });
+      return c.json({ ok: true });
+    } catch (error) { return c.json({ error: 'release_failed', message: (error as Error).message }, 409); }
+  });
+  app.put('/session-controls/settings', async (c) => {
+    const body = z.object({ cooldownSeconds: z.number().int().min(10).max(86400) }).strict().safeParse(await safeJson(c).catch(() => null));
+    if (!body.success) return c.json({ error: 'bad_request', message: 'cooldownSeconds must be 10–86400' }, 400);
+    await svc.executions.admission.configure(body.data.cooldownSeconds, { kind: 'user', entry: 'session-control-settings' });
+    return c.json({ ok: true });
+  });
+
+  app.get('/:id/sessions/:sid/executions', (c) => {
+    const record = svc.sessionRegistry.get(c.req.param('id'), c.req.param('sid'));
+    if (!record) return c.json({ error: 'not_found' }, 404);
+    return c.json({ executions: svc.executions.list(record.resumeId) });
+  });
+
+  app.get('/:id/sessions/:sid/web', (c) => {
+    const ctx = webSessionContext(c);
+    if (!ctx) return c.json({ error: 'not_found' }, 404);
+    const snapshot = svc.web.get(ctx.token);
+    if (!snapshot) return c.json({ error: 'web_not_running' }, 409);
     const knownRevision = Number.parseInt(c.req.query('revision') ?? '', 10);
     if (Number.isSafeInteger(knownRevision) && knownRevision === snapshot.revision) {
       return c.json({ unchanged: true, revision: snapshot.revision });
@@ -2534,36 +2995,55 @@ export function createWorkspaceRoutes(
     return c.json({ snapshot });
   });
 
-  app.post('/:id/sessions/:sid/webpi/prompt', async (c) => {
-    const id = c.req.param('id');
-    const token = c.req.param('sid');
-    if (!validId(id) || !validId(token)) return c.json({ error: 'not_found' }, 404);
-    const record = svc.sessionRegistry.get(id, token);
-    if (!record || record.agent !== 'pi') return c.json({ error: 'not_found' }, 404);
+  app.post('/:id/sessions/:sid/web/prompt', async (c) => {
+    const ctx = webSessionContext(c);
+    if (!ctx) return c.json({ error: 'not_found' }, 404);
+    if (svc.executions.takeovers.isHandingOff(ctx.record.resumeId) || svc.isResumeActive(ctx.record.resumeId)) return c.json({ error: 'resume_busy', message: 'Session configuration is changing; try again shortly' }, 409);
     const body = await safeJson(c).catch(() => null);
     const message = body && typeof body === 'object' ? (body as Record<string, unknown>)['message'] : null;
     if (typeof message !== 'string' || !message.trim()) {
       return c.json({ error: 'bad_request', message: 'message is required' }, 400);
     }
     try {
-      const snapshot = await svc.webPi.prompt(token, message);
-      await svc.sessionRegistry.update(id, token, { lastActiveAt: new Date().toISOString() });
+      svc.executions.takeovers.activity(ctx.record.resumeId);
+      const snapshot = await svc.web.prompt(ctx.token, message);
+      await svc.sessionRegistry.update(ctx.id, ctx.token, { lastActiveAt: new Date().toISOString() });
       return c.json({ ok: true, snapshot });
     } catch (err) {
-      return c.json({ error: 'webpi_prompt_failed', message: (err as Error).message }, 409);
+      return c.json({ error: 'web_prompt_failed', message: (err as Error).message }, 409);
     }
   });
 
-  app.post('/:id/sessions/:sid/webpi/abort', async (c) => {
-    const id = c.req.param('id');
-    const token = c.req.param('sid');
-    if (!validId(id) || !validId(token)) return c.json({ error: 'not_found' }, 404);
-    const record = svc.sessionRegistry.get(id, token);
-    if (!record || record.agent !== 'pi') return c.json({ error: 'not_found' }, 404);
+  app.post('/:id/sessions/:sid/web/abort', async (c) => {
+    const ctx = webSessionContext(c);
+    if (!ctx) return c.json({ error: 'not_found' }, 404);
     try {
-      return c.json({ ok: true, snapshot: await svc.webPi.abort(token) });
+      return c.json({ ok: true, snapshot: await svc.web.abort(ctx.token) });
     } catch (err) {
-      return c.json({ error: 'webpi_abort_failed', message: (err as Error).message }, 409);
+      return c.json({ error: 'web_abort_failed', message: (err as Error).message }, 409);
+    }
+  });
+
+  // Answer a runtime permission/question request with one of the options the
+  // runtime itself offered, or free text for a question. The host and transport
+  // validate the answer against the pending request.
+  app.post('/:id/sessions/:sid/web/respond', async (c) => {
+    const ctx = webSessionContext(c);
+    if (!ctx) return c.json({ error: 'not_found' }, 404);
+    const body = await safeJson(c).catch(() => null);
+    const fields = body && typeof body === 'object' ? body as Record<string, unknown> : {};
+    const requestId = fields['requestId'];
+    const optionId = fields['optionId'];
+    const text = fields['text'];
+    if (typeof requestId !== 'string' || !requestId || typeof optionId !== 'string' || (text !== undefined && typeof text !== 'string')) {
+      return c.json({ error: 'bad_request', message: 'requestId and optionId are required' }, 400);
+    }
+    try {
+      const snapshot = await svc.web.respond(ctx.token, requestId, optionId, text as string | undefined);
+      await svc.sessionRegistry.update(ctx.id, ctx.token, { lastActiveAt: new Date().toISOString() });
+      return c.json({ ok: true, snapshot });
+    } catch (err) {
+      return c.json({ error: 'web_respond_failed', message: (err as Error).message }, 409);
     }
   });
 
@@ -2744,7 +3224,7 @@ export function createWorkspaceRoutes(
       resumeMode: resume === undefined ? 'fresh' : resume === 'last' ? 'last' : 'by-id',
     });
     try {
-      const result = await svc.runHeadlessProbe(meta, adapter, resume, prompt, timeoutMs);
+      const result = await svc.executions.probe(meta, adapter, resume, prompt, timeoutMs, { kind: 'user', entry: 'diagnostic-probe' });
       return c.json(result);
     } catch (err) {
       if (err instanceof AgentCredentialError) {
@@ -2845,7 +3325,7 @@ export function createWorkspaceRoutes(
     // `wait:true` → run synchronously and return the full result (curl/tests).
     if (wait) {
       try {
-        const result = await svc.runHeadlessTask(meta, adapter, prompt, timeoutMs);
+        const result = await svc.executions.wait(meta, adapter, prompt, { kind: 'user', entry: 'headless-api-wait' }, timeoutMs);
         return c.json(result);
       } catch (err) {
         if (err instanceof AgentCredentialError) {
@@ -2860,11 +3340,12 @@ export function createWorkspaceRoutes(
     // the agent can additionally publish durable user-facing work to Inbox.
     try {
       const dispatched = resumeId
-        ? await svc.dispatchHeadlessTask(meta, adapter, prompt, timeoutMs, undefined, resumeId)
-        : await svc.dispatchHeadlessTask(
+        ? await svc.executions.dispatch(meta, adapter, prompt, { kind: 'user', entry: 'headless-api' }, timeoutMs, undefined, resumeId)
+        : await svc.executions.dispatch(
             meta,
             adapter,
             prompt,
+            { kind: 'user', entry: 'headless-api' },
             timeoutMs,
             undefined,
             undefined,
@@ -2878,6 +3359,7 @@ export function createWorkspaceRoutes(
       if (err instanceof HeadlessCapacityError) {
         return c.json({ error: 'capacity', message: err.message }, 429);
       }
+      if (err instanceof SessionAdmissionError) return c.json({ error: err.code, message: err.message, blocks: err.blocks, retryAt: err.retryAt }, 409);
       if (err instanceof HeadlessResumeError) {
         return c.json(
           { error: `resume_${err.code}`, message: err.message },
@@ -2900,16 +3382,12 @@ export function createWorkspaceRoutes(
     }
     const record = svc.sessionRegistry.get(id, token);
     if (!record) return c.json({ error: 'not_found' }, 404);
-    const wasTerminalRunning = svc.pool.disposeToken(token, 'session deleted');
-    const wasWebPiRunning = await svc.webPi?.stop(token, 'session deleted') ?? false;
-    const wasRunning = wasTerminalRunning || wasWebPiRunning;
+    const wasTerminalRunning = Boolean(svc.pool.get(token));
+    const wasWebRunning = svc.web.has(token);
+    const wasRunning = await svc.executions.stop(record.resumeId, 'user-session-delete');
     if (record.scrollbackFile) {
       await svc.scrollbackStore.remove(record.scrollbackFile);
     }
-    await svc.sessionRegistry.update(id, token, {
-      state: 'paused',
-      lastActiveAt: new Date().toISOString(),
-    });
     await svc.deleteSessionPresence({ wsId: id, resumeId: record.resumeId });
     launcherLogger.info('workspace.session_deleted', { id, sessionId: token, wasRunning });
     if (wasRunning) {
@@ -2918,7 +3396,7 @@ export function createWorkspaceRoutes(
         resumeId: record.resumeId,
         agent: record.agent,
         sessionRecordId: record.id,
-        surface: wasWebPiRunning && !wasTerminalRunning ? 'webpi' : 'terminal',
+        surface: wasWebRunning && !wasTerminalRunning ? 'webpi' : 'terminal',
         status: 'interrupted',
       });
     }
@@ -2953,9 +3431,9 @@ export function createWorkspaceRoutes(
       const list = entries.map(([slug, cred]) => {
         const resolvedModel = resolveInjectionModel(cred);
         const projected = adapter && resolvedModel
-          ? credentialToWorkspaceAiCred(cred, adapter, { model: resolvedModel })
+          ? credentialToWorkspaceAiCred(cred, adapter, { model: resolvedModel }, slug)
           : null;
-        const reasoningMode = resolveModelSemantics(cred.vendor, resolvedModel)?.reasoning?.mode;
+        const reasoningMode = resolvedModel ? createAIProvider(slug, cred).resolveModel(resolvedModel).semantics?.reasoning?.mode : undefined;
         return {
           slug,
           vendor: cred.vendor,
@@ -3151,6 +3629,7 @@ export function createWorkspaceRoutes(
         cfg,
         adapter.capabilities.aiProvider,
         vendor,
+        slug && cfg.model ? createAIProvider(slug, credentials[slug]!).resolveModel(cfg.model).semantics : undefined,
       );
       await adapter.writeAiConfig(meta.dir, projected);
       // Remember an explicit model choice on the originating vault credential

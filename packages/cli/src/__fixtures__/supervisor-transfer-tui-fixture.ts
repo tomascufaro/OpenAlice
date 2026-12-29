@@ -1,3 +1,4 @@
+import { fixtureHome } from './fixture-home.ts'
 import { resolveLaunchContext } from '../launch-context.ts'
 import type { MachineFleetEnvelope, MachineInventory } from '../machine-inventory.ts'
 import type { ProjectTransferPlan } from '../project-transfer.ts'
@@ -20,17 +21,18 @@ const fleet: MachineFleetEnvelope = {
   schemaVersion: 1,
   generatedAt: '2026-08-23T00:00:00.000Z',
   machines: [
-    machine('local', 'This computer', 'local', [project('source', 'Source Project', '/fixture/source')]),
+    machine('local', 'This computer', 'local', [project('source', 'Source Project', `${fixtureHome}/source`)]),
     machine('cloud', 'Cloud fixture', 'online', [project('default', 'Remote Default', '/home/alice/.openalice')]),
   ],
 }
 
 const exitCode = await runSupervisorTui({}, {
   env: process.env,
+  webRelay: null,
   resolveContext: () => resolveLaunchContext({
     cwd: process.cwd(),
-    homeDir: '/fixture',
-    flags: { project: 'source', home: '/fixture/source' },
+    homeDir: `${fixtureHome}`,
+    flags: { project: 'source', home: `${fixtureHome}/source` },
   }),
   inspect: async () => ({ class: 'absent', state: 'absent', owner: null, endpoints: {} }),
   inspectTransferSource: async () => ({ class: 'absent', state: 'absent', owner: null, endpoints: {} }),
@@ -52,16 +54,20 @@ const exitCode = await runSupervisorTui({}, {
   },
   sendProjectTransfer: async (input) => {
     sendCalls += 1
-    if (scenario === 'checksum-retry' && sendCalls === 1) {
-      throw new Error('Synthetic checksum mismatch from remote receiver.')
-    }
+    input.onProgress?.({ files: 1, bytes: 1024, totalFiles: 4, totalBytes: 4096 })
     if (scenario === 'cancel-retry' && sendCalls === 1) {
       await new Promise<never>((_resolve, reject) => {
-        input.signal?.addEventListener('abort', () => {
+        const abort = () => {
           aborted = true
           reject(new Error('Synthetic transfer cancellation acknowledged.'))
-        }, { once: true })
+        }
+        if (input.signal?.aborted) abort()
+        else input.signal?.addEventListener('abort', abort, { once: true })
       })
+    }
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    if (scenario === 'checksum-retry' && sendCalls === 1) {
+      throw new Error('Synthetic checksum mismatch from remote receiver.')
     }
     return receipt(input.plan)
   },
@@ -144,7 +150,7 @@ function transferPlan(sourceHome: string, destinationHome: string, destinationKe
       requiredFreeBytes: 64 * 1024 * 1024,
     },
     policy: { credentials: 'omit', scheduledIssues: 'keep-blocked' },
-    portable: { entries: [], files: 0, directories: 0, symlinks: 0, bytes: 0 },
+    portable: { entries: [], files: 4, directories: 0, symlinks: 0, bytes: 4096 },
     excluded: [{
       reason: 'session-plane',
       files: 3,

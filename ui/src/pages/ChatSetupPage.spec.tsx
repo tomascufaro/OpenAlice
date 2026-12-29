@@ -18,6 +18,10 @@ vi.mock('../contexts/workspaces-context', () => ({
   useWorkspaces: () => mocks.useWorkspaces(),
 }))
 
+vi.mock('../hooks/useProjectWorkspaceSetup', () => ({
+  useProjectWorkspaceSetup: () => ({ setup: { pending: [], errors: {}, phase: 'complete' }, error: null, busy: false, retry: vi.fn() }),
+}))
+
 vi.mock('../tabs/store', () => ({
   useWorkspace: (selector: (state: { openOrFocus: typeof mocks.openOrFocus }) => unknown) =>
     selector({ openOrFocus: mocks.openOrFocus }),
@@ -58,9 +62,9 @@ function context(workspaces: readonly Workspace[]): WorkspacesContextValue {
     defaultAgent: null,
     issueDefaultAgent: null,
     listError: null,
-    workspaceManager: null,
-    workspaceManagerLoaded: true,
-    workspaceManagerError: null,
+    commander: null,
+    commanderLoaded: true,
+    commanderError: null,
     hasLoaded: true,
     templatesLoaded: true,
     templatesError: null,
@@ -70,8 +74,8 @@ function context(workspaces: readonly Workspace[]): WorkspacesContextValue {
     refresh: vi.fn(),
     refreshTemplates: vi.fn(async () => undefined),
     refreshAutoQuantPreference: vi.fn(async () => undefined),
-    refreshWorkspaceManager: vi.fn(async () => undefined),
-    quickStartWorkspaceManager: vi.fn(async () => { throw new Error('not used') }),
+    refreshCommander: vi.fn(async () => undefined),
+    openCommander: vi.fn(async () => { throw new Error('not used') }),
     spawn: vi.fn(async () => undefined),
     openHeadlessRun: vi.fn(async () => undefined),
     setDefaultAgent: vi.fn(async () => undefined),
@@ -82,7 +86,7 @@ function context(workspaces: readonly Workspace[]): WorkspacesContextValue {
     quickChat: vi.fn(async () => ''),
     pauseSession: vi.fn(async () => undefined),
     resumeSession: vi.fn(async () => undefined),
-    openWebPiSession: vi.fn(async () => undefined),
+    openWebSession: vi.fn(async () => undefined),
     requestDeleteSession: vi.fn(),
     setSessionPresence: vi.fn(async () => undefined),
     setSessionDisplayName: vi.fn(async () => undefined),
@@ -106,7 +110,7 @@ describe('Chat setup', () => {
     mocks.useWorkspaces.mockReturnValue(context([]))
     render(<ChatSetupPage />)
 
-    expect(screen.queryByPlaceholderText('Ask Alice…')).toBeNull()
+    expect(screen.queryByPlaceholderText('Describe the task, question, or decision…')).toBeNull()
     expect(screen.queryByText('v9.9.9')).toBeNull()
     expect(screen.queryByText('Pinned Harness version')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Initialize Ask Alice' }))

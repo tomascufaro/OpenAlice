@@ -8,6 +8,7 @@ import {
   type IssueDetail as IssueDetailData,
   type IssueProvenanceRecord,
 } from '../api/issues'
+import type { ScheduleSnapshot } from '../api/schedule'
 import { resetAgentRuntimesStore } from '../hooks/useAgentRuntimes'
 import { i18n } from '../i18n'
 import { IssueActivity, IssueDetail } from './IssueDetail'
@@ -34,6 +35,8 @@ const mocks = vi.hoisted(() => ({
   updateIssue: vi.fn(),
   runNow: vi.fn(),
   retry: vi.fn(),
+  useScheduleSnapshot: vi.fn<() => { snapshot: ScheduleSnapshot | null; refresh: () => Promise<void> }>(),
+  refreshSchedule: vi.fn().mockResolvedValue(undefined),
 }))
 
 const scheduledIssue: IssueDetailData = {
@@ -65,6 +68,14 @@ vi.mock('../hooks/useIssueDetail', () => ({
     mutate: mocks.mutate,
   }),
 }))
+
+vi.mock('../hooks/useSchedules', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../hooks/useSchedules')>()
+  return {
+    ...actual,
+    useScheduleSnapshot: () => mocks.useScheduleSnapshot(),
+  }
+})
 
 vi.mock('../contexts/workspaces-context', () => ({
   useWorkspaces: () => ({
@@ -145,6 +156,7 @@ beforeEach(async () => {
   resetAgentRuntimesStore()
   await i18n.changeLanguage('en')
   delete scheduledIssue.issue.automationHealth
+  delete scheduledIssue.assigneeSession
   delete scheduledIssue.issue.credential
   delete scheduledIssue.issue.model
   delete scheduledIssue.issue.effort
@@ -220,6 +232,10 @@ beforeEach(async () => {
       semantics: { reasoning: { mode: 'optional', efforts: ['low', 'high', 'max'], defaultEffort: 'high' } },
     }],
   }] })
+  mocks.useScheduleSnapshot.mockReturnValue({
+    snapshot: null,
+    refresh: mocks.refreshSchedule,
+  })
 })
 
 afterEach(() => {
@@ -341,7 +357,7 @@ describe('IssueActivity provenance identity', () => {
 
     expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull()
     fireEvent.click(screen.getByRole('button', {
-      name: 'Show Session details for opencode · resume-open-coral-harbor-j76vuu',
+      name: 'Show Session details for opencode, resume-open-coral-harbor-j76vuu',
     }))
     expect(onOpenSession).not.toHaveBeenCalled()
     expect(screen.getByRole('dialog', {
@@ -354,7 +370,7 @@ describe('IssueActivity provenance identity', () => {
     })).toBeNull()
 
     fireEvent.click(screen.getByRole('button', {
-      name: 'Show Session details for opencode · resume-open-coral-harbor-j76vuu',
+      name: 'Show Session details for opencode, resume-open-coral-harbor-j76vuu',
     }))
     fireEvent.click(screen.getByRole('button', { name: 'Open conversation' }))
     await waitFor(() => expect(onOpenSession).toHaveBeenCalledWith(expect.objectContaining(record)))
@@ -362,31 +378,44 @@ describe('IssueActivity provenance identity', () => {
 })
 
 describe('IssueDetail property controls', () => {
+  it('changes priority through the shared property menu', async () => {
+    render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Priority: High' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Low' }))
+    await waitFor(() => expect(mocks.updateIssue).toHaveBeenCalledWith('demo-ws-auto-quant', 'morning-scan', { priority: 'low' }))
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+  })
+
+  it('keeps the status menu and server value when a write fails', async () => {
+    mocks.updateIssue.mockRejectedValueOnce(new Error('Issue is unavailable'))
+    render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Status: In Progress' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Done' }))
+    await waitFor(() => expect(screen.getByText('Issue is unavailable')).toBeTruthy())
+    expect(screen.getByRole('menu')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Status: In Progress' })).toBeTruthy()
+  })
+
   it('names every editable property and resolves inherited runtime defaults', async () => {
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
     const title = screen.getByRole('heading', { level: 1, name: 'Morning movers scan' })
     const header = title.closest('header')
-    const identityRow = header?.querySelector('div')
     expect(header).toBeTruthy()
-    expect(identityRow?.className).toContain('flex-col')
-    expect(identityRow?.className).toContain('sm:flex-row')
+    expect(screen.getByRole('button', { name: 'Status: In Progress' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Priority: High' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Assignee' })).toBeTruthy()
+    expect(screen.getByRole('combobox', { name: 'Runtime' })).toBeTruthy()
 
-    const status = screen.getByRole('combobox', { name: 'Status' })
-    expect(status).toBeTruthy()
-    expect(status.className).toContain('h-10')
-    expect(status.className).toContain('w-full')
-    expect(screen.getByRole('combobox', { name: 'Priority' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Assignee' }).className).toContain('w-full')
     expect(screen.getByRole('combobox', { name: 'Runtime' })).toBeTruthy()
     expect(screen.queryByRole('combobox', { name: 'Run timeout' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Configure codex' }).className).toContain('size-10')
+    expect(screen.getByRole('button', { name: 'Configure codex' })).toBeTruthy()
     expect(screen.getByRole('heading', { level: 3, name: 'Schedule' })).toBeTruthy()
-    expect(screen.getByRole('heading', { level: 3, name: 'Agent' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Agent', level: 3 })).toBeTruthy()
     const commentBehavior = screen.getByRole('button', { name: 'Comment behavior' })
     expect(commentBehavior.className).toContain('w-full')
     expect(commentBehavior.textContent).toContain('Default')
-    expect(commentBehavior.textContent).toContain('Standard reply wrapper')
+    expect(commentBehavior.title).toContain('Standard reply wrapper')
     expect(screen.getByText('America/New_York').className).toContain('break-all')
     expect(screen.getByRole('button', { name: 'AI configuration' }).textContent)
       .toContain('Runtime managed')
@@ -396,7 +425,7 @@ describe('IssueDetail property controls', () => {
     fireEvent.click(screen.getByRole('button', { name: i18n.t('chatLanding.selectModelAndEffort') }))
     fireEvent.click(await screen.findByRole('menuitem', { name: /Model/ }))
     fireEvent.click(await screen.findByRole('menuitem', { name: i18n.t('chatLanding.customModel') }))
-    expect(await screen.findByRole('textbox', { name: i18n.t('chatLanding.customModelId') })).toBeTruthy()
+    expect(await screen.findByRole('combobox', { name: i18n.t('chatLanding.customModelId') })).toBeTruthy()
   })
 
   it('patches the optional run timeout from the execution inspector', async () => {
@@ -405,10 +434,13 @@ describe('IssueDetail property controls', () => {
       issue: { ...scheduledIssue.issue, timeout: '30m' },
     })
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
     fireEvent.click(screen.getByRole('button', { name: 'Schedule settings' }))
     const timeout = await screen.findByRole('combobox', { name: 'Run timeout' }) as HTMLSelectElement
     expect(timeout.value).toBe('')
     fireEvent.change(timeout, { target: { value: '30m' } })
+    expect(mocks.updateIssue).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => {
       expect(mocks.updateIssue).toHaveBeenCalledWith(
         'demo-ws-auto-quant',
@@ -427,22 +459,46 @@ describe('IssueDetail property controls', () => {
       },
     })
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
     fireEvent.click(screen.getByRole('button', { name: 'Schedule settings' }))
     const toggle = await screen.findByRole('checkbox', { name: /Retry a missed fire/ }) as HTMLInputElement
     expect(toggle.checked).toBe(true)
     fireEvent.click(toggle)
+    expect(mocks.updateIssue).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => {
       expect(mocks.updateIssue).toHaveBeenCalledWith(
         'demo-ws-auto-quant',
         'morning-scan',
-        { catchUp: false },
+        { when: { ...scheduledIssue.issue.when!, catchUp: false } },
       )
     })
+  })
+
+  it('keeps Agent visible and suppresses Run now while automation is running', () => {
+    scheduledIssue.issue.automationHealth = { state: 'running', message: 'A scheduled run is in progress.' }
+    render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+    expect(screen.getByRole('heading', { name: 'Agent', level: 3 })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'AI configuration' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Run now' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Assignee' }).getAttribute('aria-description')).toContain('Running')
+  })
+
+  it('opens the authoritative owner conversation from the existing assignment dialog', async () => {
+    scheduledIssue.issue.assignee = '@resume-owner'
+    scheduledIssue.assigneeSession = { resumeId: 'resume-owner', state: 'ready', workspace: { id: 'owner-ws', tag: 'owner' }, agent: 'codex', displayName: 'Research owner', active: false }
+    render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Assignee' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Choose responsibility' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open conversation' }))
+    await waitFor(() => expect(mocks.openHeadlessRun).toHaveBeenCalledWith('owner-ws', 'resume-owner', { title: 'Research owner' }))
+    expect(mocks.updateIssue).not.toHaveBeenCalled()
   })
 
   it('chooses a credential before narrowing model and effort options', async () => {
     scheduledIssue.issue.credential = 'deepseek-1'
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
     fireEvent.click(await screen.findByRole('button', { name: 'AI configuration' }))
     expect((screen.getByRole('checkbox', { name: 'Follow Workspace headless preference' }) as HTMLInputElement).checked).toBe(false)
     await waitFor(() => {
@@ -451,7 +507,7 @@ describe('IssueDetail property controls', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: i18n.t('chatLanding.selectModelAndEffort') }))
     fireEvent.click(await screen.findByRole('menuitem', { name: /Model/ }))
-    expect(await screen.findByRole('menuitemradio', { name: /deepseek-v4-flash/i })).toBeTruthy()
+    expect(await screen.findByRole('menuitemradio', { name: /DeepSeek V4 Flash/i })).toBeTruthy()
     expect(screen.queryByRole('menuitemradio', { name: /LongCat/ })).toBeNull()
     fireEvent.click(screen.getByRole('menuitem', { name: /Effort/ }))
     expect(await screen.findByRole('menuitemradio', { name: /low/ })).toBeTruthy()
@@ -462,30 +518,32 @@ describe('IssueDetail property controls', () => {
   it('confirms a bound Session capability change without rewriting Issue frontmatter', async () => {
     scheduledIssue.issue.assignee = '@resume-kind-owl-abc123'
     delete scheduledIssue.issue.agent
-    mocks.getWorkspaceSessionDirectory.mockResolvedValue({
-      sessions: [{
-        resumeId: 'resume-kind-owl-abc123',
-        agent: 'codex',
-        createdAt: Date.now() - 86_400_000,
-        updatedAt: Date.now() - 60_000,
-        resumable: true,
-        active: false,
-        runtime: {
-          credentialSource: 'native',
-          model: 'claude-sonnet-4-5',
-          reasoningEffort: 'high',
-        },
-      }],
-    })
+    scheduledIssue.assigneeSession = {
+      resumeId: 'resume-kind-owl-abc123',
+      state: 'ready',
+      workspace: { id: 'demo-ws-remote', tag: 'remote' },
+      agent: 'codex',
+      displayName: 'Remote researcher',
+      active: false,
+      runtime: {
+        credentialSource: 'native',
+        model: 'claude-sonnet-4-5',
+        reasoningEffort: 'high',
+      },
+    }
+    mocks.getWorkspaceSessionDirectory.mockResolvedValue({ sessions: [] })
 
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
 
     const trigger = await screen.findByRole('button', { name: 'AI configuration' })
     await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
     expect(trigger.textContent).toContain('Runtime managed')
-    expect(trigger.textContent).toContain('claude-sonnet-4-5 · high')
+    expect(trigger.textContent).toContain('Claude Sonnet 4.5')
+    expect(trigger.textContent).toContain('high')
     expect(screen.queryByRole('combobox', { name: 'Runtime' })).toBeNull()
     expect(screen.getByText('codex')).toBeTruthy()
+    expect(screen.queryByText('This bound Session is no longer available.')).toBeNull()
 
     fireEvent.click(trigger)
     expect(screen.queryByRole('checkbox', { name: 'Follow Workspace headless preference' })).toBeNull()
@@ -501,7 +559,7 @@ describe('IssueDetail property controls', () => {
     fireEvent.click(within(confirm).getByRole('button', { name: 'Change capabilities' }))
 
     await waitFor(() => expect(mocks.updateResumeRuntime).toHaveBeenCalledWith(
-      'demo-ws-auto-quant',
+      'demo-ws-remote',
       'resume-kind-owl-abc123',
       {
         credentialSource: 'native',
@@ -533,13 +591,14 @@ describe('IssueDetail property controls', () => {
     })
 
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
     const trigger = await screen.findByRole('button', { name: 'AI configuration' })
     await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
     fireEvent.click(trigger)
     fireEvent.click(await screen.findByRole('button', { name: i18n.t('chatLanding.selectModelAndEffort') }))
     fireEvent.click(await screen.findByRole('menuitem', { name: /Model/ }))
     fireEvent.click(await screen.findByRole('menuitem', { name: i18n.t('chatLanding.customModel') }))
-    fireEvent.change(await screen.findByRole('textbox', { name: i18n.t('chatLanding.customModelId') }), {
+    fireEvent.change(await screen.findByRole('combobox', { name: i18n.t('chatLanding.customModelId') }), {
       target: { value: 'openrouter/some-new-id' },
     })
     fireEvent.click(screen.getByRole('button', { name: i18n.t('common.save') }))
@@ -585,6 +644,7 @@ describe('IssueDetail property controls', () => {
 
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
+
     const trigger = await screen.findByRole('button', { name: 'AI configuration' })
     await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(true))
     expect(screen.getByText('Wait for the current turn to finish before changing credential, model, or effort.')).toBeTruthy()
@@ -593,6 +653,7 @@ describe('IssueDetail property controls', () => {
 
   it('places mobile work-item controls before long-form Issue content', async () => {
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
 
     const workItem = screen.getByRole('heading', { level: 3, name: 'Work item' })
     const what = screen.getByRole('heading', { level: 2, name: 'What' })
@@ -699,12 +760,13 @@ describe('IssueDetail property controls', () => {
       render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
       expect(screen.getByRole('heading', { level: 3, name: workItem })).toBeTruthy()
-      expect(screen.getByRole('combobox', { name: status })).toBeTruthy()
+      expect(screen.getByRole('button', { name: new RegExp(`^${status}:`) })).toBeTruthy()
       expect(screen.getByRole('heading', { level: 2, name: what })).toBeTruthy()
       expect(screen.getByRole('heading', { level: 2, name: activity })).toBeTruthy()
       expect(screen.getByRole('navigation', { name: sectionNavigation })).toBeTruthy()
       expect(screen.getByText(editHint)).toBeTruthy()
-      expect(screen.getByText(healthMessage)).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('issues.detail.assignee') }))
+      expect(screen.getByText(healthMessage, { exact: false })).toBeTruthy()
       expect(screen.getByText('Morning movers scan')).toBeTruthy()
       expect(screen.getByText('Scan the market and publish a brief.')).toBeTruthy()
     },
@@ -719,8 +781,9 @@ describe('IssueDetail property controls', () => {
 
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
-    expect(screen.getByText('失败')).toBeTruthy()
-    expect(screen.getByText('Provider rejected model MODEL_NOT_FOUND.')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('issues.detail.assignee') }))
+    expect(screen.getByText('失败', { exact: false })).toBeTruthy()
+    expect(screen.getByText('Provider rejected model MODEL_NOT_FOUND.', { exact: false })).toBeTruthy()
   })
 
   it('keeps stable Session identities first in a large assignee picker', async () => {
@@ -729,6 +792,7 @@ describe('IssueDetail property controls', () => {
       sessions: [
         {
           resumeId: 'resume-recent-worker',
+          displayName: 'Named research session',
           agent: 'codex',
           createdAt: Date.now() - 120_000,
           updatedAt: Date.now() - 60_000,
@@ -766,17 +830,19 @@ describe('IssueDetail property controls', () => {
     expect(dialog.className).toContain('grid-rows-[auto_auto_minmax(0,1fr)_auto]')
     const choices = within(dialog).getAllByRole('button')
     const activeIndex = choices.findIndex((choice) => choice.textContent?.includes('Current thesis room'))
-    const recentIndex = choices.findIndex((choice) => choice.textContent?.includes('Updated a very long financial'))
+    const recentIndex = choices.findIndex((choice) => choice.textContent?.includes('Named research session'))
 
     expect(activeIndex).toBeGreaterThanOrEqual(0)
     expect(recentIndex).toBeGreaterThan(activeIndex)
-    expect(choices[activeIndex]?.textContent).toContain('resume-active-owner · pi · active')
-    expect(choices[recentIndex]?.textContent).toContain('resume-recent-worker · codex')
+    expect(choices[recentIndex]?.querySelector('[data-agent-runtime-icon=codex]')).toBeTruthy()
+    expect(within(dialog).queryByText(longPreview)).toBeNull()
+    expect(choices[activeIndex]?.textContent).toContain('resume-active-owner, pi, active')
+    expect(choices[recentIndex]?.textContent).toContain('resume-recent-worker, codex')
 
     fireEvent.click(choices[activeIndex]!)
     expect(mocks.updateIssue).not.toHaveBeenCalled()
     expect(within(dialog).getByText('Pending assignment')).toBeTruthy()
-    expect(within(dialog).getByText('resume-active-owner · pi · active now')).toBeTruthy()
+    expect(within(dialog).getByText('resume-active-owner, pi, active now')).toBeTruthy()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm assignment' }))
     await waitFor(() => expect(mocks.updateIssue).toHaveBeenCalledWith(
       'demo-ws-auto-quant',
@@ -789,9 +855,9 @@ describe('IssueDetail property controls', () => {
     const reopenedDialog = await screen.findByRole('dialog', { name: 'Choose responsibility' })
 
     const search = within(reopenedDialog).getByPlaceholderText(/Search Sessions/)
-    fireEvent.change(search, { target: { value: 'financial' } })
+    fireEvent.change(search, { target: { value: 'Named research' } })
     expect(within(reopenedDialog).queryByText('Current thesis room')).toBeNull()
-    expect(within(reopenedDialog).getByText(/^Updated a very long financial.*…$/)).toBeTruthy()
+    expect(within(reopenedDialog).getByText('Named research session')).toBeTruthy()
     expect(within(reopenedDialog).queryByText(/END-OF-PREVIEW/)).toBeNull()
   })
 
@@ -852,9 +918,10 @@ describe('IssueDetail comment behavior', () => {
   it('summarizes Default in the Agent inspector and keeps the reading column as What then Activity', () => {
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
+
     const trigger = screen.getByRole('button', { name: 'Comment behavior' })
     expect(trigger.textContent).toContain('Default')
-    expect(trigger.textContent).toContain('Standard reply wrapper')
+    expect(trigger.title).toContain('Standard reply wrapper')
     expect(screen.queryByRole('heading', { level: 2, name: 'Comment prompt' })).toBeNull()
     expect(document.getElementById('issue-comment-prompt')).toBeNull()
     expect(screen.queryByRole('textbox', { name: 'Comment prompt' })).toBeNull()
@@ -868,9 +935,10 @@ describe('IssueDetail comment behavior', () => {
     scheduledIssue.issue.commentPrompt = '{comment}'
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
+
     const trigger = screen.getByRole('button', { name: 'Comment behavior' })
     expect(trigger.textContent).toContain('Custom')
-    expect(trigger.textContent).toContain('{comment}')
+    expect(trigger.title).toContain('{comment}')
     expect(screen.queryByRole('dialog', { name: 'Comment behavior' })).toBeNull()
     expect(screen.queryByRole('textbox', { name: 'Comment prompt' })).toBeNull()
     expect(mocks.updateIssue).not.toHaveBeenCalled()
@@ -878,6 +946,7 @@ describe('IssueDetail comment behavior', () => {
 
   it('opens the shared dialog on the default template without persisting', async () => {
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
 
     fireEvent.click(screen.getByRole('button', { name: 'Comment behavior' }))
     const dialog = await screen.findByRole('dialog', { name: 'Comment behavior' })
@@ -908,6 +977,7 @@ describe('IssueDetail comment behavior', () => {
     })
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
+
     fireEvent.click(screen.getByRole('button', { name: 'Comment behavior' }))
     const dialog = await screen.findByRole('dialog', { name: 'Comment behavior' })
     fireEvent.change(within(dialog).getByRole('textbox', { name: 'Comment prompt' }), {
@@ -931,6 +1001,7 @@ describe('IssueDetail comment behavior', () => {
     })
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
+
     fireEvent.click(screen.getByRole('button', { name: 'Comment behavior' }))
     const dialog = await screen.findByRole('dialog', { name: 'Comment behavior' })
     expect((within(dialog).getByRole('textbox', { name: 'Comment prompt' }) as HTMLTextAreaElement).value)
@@ -951,7 +1022,8 @@ describe('IssueDetail comment behavior', () => {
     try {
       render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
 
-      expect(screen.getByRole('heading', { level: 3, name: 'Agent' })).toBeTruthy()
+
+      expect(screen.getByRole('heading', { name: 'Agent', level: 3 })).toBeTruthy()
       expect(screen.getByRole('button', { name: 'Comment behavior' }).textContent).toContain('Default')
       expect(screen.queryByRole('heading', { level: 3, name: 'Schedule' })).toBeNull()
       expect(document.getElementById('issue-comment-prompt')).toBeNull()
@@ -973,11 +1045,109 @@ describe('IssueDetail comment behavior', () => {
   ) => {
     await i18n.changeLanguage(locale)
     const { unmount } = render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
     expect(screen.getByRole('button', { name: commentBehavior }).textContent).toContain(defaultLabel)
     unmount()
 
     scheduledIssue.issue.commentPrompt = '{comment}'
     render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
     expect(screen.getByRole('button', { name: commentBehavior }).textContent).toContain(customLabel)
+  })
+
+  it('surfaces deferred and parked schedule skipState in the Schedule inspector and refreshes after Run now', async () => {
+    const now = Date.now()
+    mocks.useScheduleSnapshot.mockReturnValue({
+      snapshot: {
+        workspaces: [
+          {
+            wsId: 'demo-ws-auto-quant',
+            tag: 'auto-quant',
+            status: 'ok',
+            tasks: [
+              {
+                id: 'morning-scan',
+                issue: 'Morning movers scan',
+                when: { kind: 'cron', cron: '30 8 * * 1-5', timezone: 'America/New_York' },
+                what: 'Scan the market and publish a brief.',
+                assignee: '@new-each-run',
+                enabled: true,
+                lastFiredAtMs: now - 3_600_000,
+                nextDueAtMs: now,
+                skipState: {
+                  kind: 'deferred',
+                  code: 'session_blocked',
+                  reason: 'Session cooling down after user rate limit.',
+                  retryAtMs: now + 10 * 60_000,
+                  sinceMs: now - 60_000,
+                },
+              },
+            ],
+          },
+        ],
+      },
+      refresh: mocks.refreshSchedule,
+    })
+
+    const { unmount } = render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
+    const deferredNotice = screen.getByTestId('schedule-skip-notice')
+    expect(deferredNotice.getAttribute('data-skip-kind')).toBe('deferred')
+    expect(within(deferredNotice).getByText('Cooling down')).toBeTruthy()
+    expect(within(deferredNotice).getByText('Retrying in 10m')).toBeTruthy()
+    expect(within(deferredNotice).getByText('Session cooling down after user rate limit.')).toBeTruthy()
+    expect(screen.getByText('in 10m')).toBeTruthy()
+    unmount()
+
+    mocks.useScheduleSnapshot.mockReturnValue({
+      snapshot: {
+        workspaces: [
+          {
+            wsId: 'demo-ws-auto-quant',
+            tag: 'auto-quant',
+            status: 'ok',
+            tasks: [
+              {
+                id: 'morning-scan',
+                issue: 'Morning movers scan',
+                when: { kind: 'cron', cron: '30 8 * * 1-5', timezone: 'America/New_York' },
+                what: 'Scan the market and publish a brief.',
+                assignee: '@resume-faulty-session',
+                enabled: true,
+                lastFiredAtMs: now - 3_600_000,
+                nextDueAtMs: now,
+                skipState: {
+                  kind: 'parked',
+                  code: 'session_blocked',
+                  reason: 'Session admission blocked due to execution fault.',
+                  sinceMs: now - 5 * 60_000,
+                },
+              },
+            ],
+          },
+        ],
+      },
+      refresh: mocks.refreshSchedule,
+    })
+    mocks.runNow.mockResolvedValueOnce(scheduledIssue)
+
+    render(<IssueDetail wsId="demo-ws-auto-quant" id="morning-scan" />)
+
+    const parkedNotice = screen.getByTestId('schedule-skip-notice')
+    expect(parkedNotice.getAttribute('data-skip-kind')).toBe('parked')
+    expect(within(parkedNotice).getByText('Paused')).toBeTruthy()
+    expect(
+      within(parkedNotice).getByText('Session admission blocked due to execution fault.'),
+    ).toBeTruthy()
+    expect(
+      within(parkedNotice).getByText(/Release the Session block, reassign the Issue, or run manually to resume\./),
+    ).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run now' }))
+    const dialog = await screen.findByRole('alertdialog', { name: 'Run this Issue now?' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Run now' }))
+
+    await waitFor(() => expect(mocks.runNow).toHaveBeenCalledWith('demo-ws-auto-quant', 'morning-scan'))
+    expect(mocks.refreshSchedule).toHaveBeenCalled()
   })
 })

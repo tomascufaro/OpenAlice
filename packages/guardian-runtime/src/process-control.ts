@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { promisify } from 'node:util'
@@ -22,10 +23,29 @@ export const defaultProcessController: ProcessController = {
     if (!Number.isInteger(pid) || pid <= 0) return false
     try {
       process.kill(pid, 0)
-      return true
-    } catch {
-      return false
+    } catch (error) {
+      // Permission failure cannot establish that an owner has exited.
+      const code = (error as NodeJS.ErrnoException).code
+      return code !== 'ESRCH' && code !== 'ERR_OUT_OF_RANGE'
     }
+    if (process.platform === 'linux') {
+      try {
+        // comm can contain parentheses and fake state fields: parse only after
+        // its final ')'. A Z leader can still have executing worker threads.
+        // Only Z with exactly one remaining thread proves the group exited:
+        // that sole zombie cannot create another worker after this snapshot.
+        // Missing/invalid thread counts stay live, as does restricted procfs.
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+        const commEnd = stat.lastIndexOf(')')
+        if (stat.startsWith(`${pid} (`) && commEnd > stat.indexOf('(') && stat[commEnd + 1] === ' ') {
+          const fields = stat.slice(commEnd + 2).trim().split(/\s+/)
+          if (fields[0] === 'Z' && fields[17] === '1') return false
+        }
+      } catch {
+        // Restricted procfs or an exit/read race: retain the positive probe.
+      }
+    }
+    return true
   },
   startedAt: readProcessStartedAt,
   machineId: readMachineId,
@@ -128,7 +148,22 @@ async function waitForProcessesExit(
   return pids.every((pid) => !controller.isAlive(pid))
 }
 
-async function readProcessStartedAt(pid: number): Promise<number | null> {
+export async function readProcessStartedAt(pid: number): Promise<number | null> {
+  try {
+    if (process.platform === 'linux') {
+      // procfs has stable machine-readable timestamps, independent of ps,
+      // locale and process-spawn contention during container startup.
+      const [processStat, bootStat, ticks] = await Promise.all([
+        readFile(`/proc/${pid}/stat`, 'utf8'),
+        readFile('/proc/stat', 'utf8'),
+        linuxClockTicks(),
+      ])
+      const started = linuxProcessStartedAt(processStat, bootStat, ticks)
+      if (started !== null) return started
+    }
+  } catch {
+    // Restricted procfs: retain the conservative cross-platform fallback.
+  }
   try {
     if (process.platform === 'win32') {
       const script = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`
@@ -235,4 +270,26 @@ export async function listDescendantPids(rootPid: number): Promise<number[]> {
   } catch {
     return []
   }
+}
+
+
+let clockTicks: Promise<number> | undefined
+function linuxClockTicks(): Promise<number> {
+  clockTicks ??= execFileAsync('getconf', ['CLK_TCK'], { timeout: 2_000 })
+    .then(({ stdout }) => {
+      const value = Number(stdout.trim())
+      if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid CLK_TCK')
+      return value
+    }).catch((error) => { clockTicks = undefined; throw error })
+  return clockTicks
+}
+
+/** /proc/<pid>/stat field 22; comm may itself contain spaces and parentheses. */
+export function linuxProcessStartedAt(processStat: string, bootStat: string, ticks: number): number | null {
+  const fields = processStat.slice(processStat.lastIndexOf(')') + 2).trim().split(/\s+/)
+  const startTicks = Number(fields[19])
+  const bootSeconds = Number(/^btime\s+(\d+)$/m.exec(bootStat)?.[1])
+  if (!Number.isFinite(startTicks) || startTicks < 0 || !Number.isFinite(bootSeconds)
+      || !Number.isFinite(ticks) || ticks <= 0 || !processStat.includes(')')) return null
+  return Math.floor((bootSeconds + startTicks / ticks) * 1_000)
 }

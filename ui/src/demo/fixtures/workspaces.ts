@@ -1,3 +1,4 @@
+import { POWER_SESSION_ID, POWER_RESUME_ID } from './power-research'
 import type { Workspace, TemplateInfo, SessionRecord } from '../../components/workspace/api'
 
 // The flagship demo workspace — the one inbox/transcript fixtures tie to.
@@ -59,11 +60,12 @@ export const demoWorkspace: Workspace = {
 }
 
 // Chat workspace — populates the Chat activity sidebar (which filters
-// `template === 'chat'`). Its featured Session uses the real WebPi renderer
+// `template === 'chat'`). Its featured Session uses the real Web conversation renderer
 // over recorded native Pi messages; the remaining rows keep the multi-runtime
 // history visible.
 export const DEMO_CHAT_WORKSPACE_ID = 'demo-chat-ws'
 export const DEMO_CHAT_SESSION_ID = 'demo-chat-session'
+export const DEMO_CHAT_RESUME_ID = 'demo-resume-chat'
 export const DEMO_AUTO_QUANT_WORKSPACE_ID = 'demo-ws-auto-quant'
 export const DEMO_AUTO_PREDICTION_WORKSPACE_ID = 'demo-ws-auto-prediction'
 export const DEMO_MACRO_WORKSPACE_ID = 'demo-ws-macro'
@@ -73,8 +75,14 @@ export const DEMO_MACRO_WORKSPACE_ID = 'demo-ws-macro'
 // treatment, and the hover pause/resume/delete icons).
 const demoChatSessions: SessionRecord[] = [
   {
+    id: POWER_SESSION_ID, resumeId: POWER_RESUME_ID, wsId: DEMO_CHAT_WORKSPACE_ID,
+    agent: 'pi', name: 'power', createdAt: new Date().toISOString(),
+    lastActiveAt: new Date().toISOString(), state: 'running', surface: 'webpi',
+    pid: 0, startedAt: Date.now(), title: 'AI power: from demand to delivery',
+  },
+  {
     id: DEMO_CHAT_SESSION_ID,
-    resumeId: 'demo-resume-chat',
+    resumeId: DEMO_CHAT_RESUME_ID,
     wsId: DEMO_CHAT_WORKSPACE_ID,
     agent: 'pi',
     name: 'p1',
@@ -160,7 +168,7 @@ const demoChatSessions: SessionRecord[] = [
 export const demoChatWorkspace: Workspace = {
   id: DEMO_CHAT_WORKSPACE_ID,
   tag: 'chat-may26',
-  displayName: 'Semis and supply chain',
+  displayName: 'Infrastructure research',
   dir: '/demo/workspaces/chat-may26',
   createdAt: new Date().toISOString(),
   template: 'chat',
@@ -170,6 +178,21 @@ export const demoChatWorkspace: Workspace = {
   sessions: demoChatSessions,
   agentOverride: { claude: false, codex: false, opencode: false, pi: false },
 }
+
+export const demoResumeRuntimes = new Map<string, NonNullable<SessionRecord['runtime']>>()
+
+const demoQuantSessions: SessionRecord[] = [
+  { resumeId: 'resume-demo-thesis-owner', agent: 'claude', displayName: 'Thesis monitor', model: 'claude-opus-4-6' },
+  { resumeId: 'resume-demo-power-research', agent: 'codex', displayName: 'Power infrastructure research', model: 'gpt-5.6-sol' },
+  { resumeId: 'resume-demo-risk-review', agent: 'pi', displayName: 'Portfolio risk review', model: 'claude-sonnet-4-5' },
+].map((seed, index) => ({
+  id: `session-${seed.resumeId}`, resumeId: seed.resumeId, wsId: DEMO_AUTO_QUANT_WORKSPACE_ID,
+  agent: seed.agent, displayName: seed.displayName, title: seed.displayName, name: `research-${index + 1}`,
+  createdAt: new Date(Date.now() - 86400000 * (index + 1)).toISOString(),
+  lastActiveAt: new Date(Date.now() - 60000 * (index + 1)).toISOString(),
+  state: 'paused', surface: 'headless', pid: null, startedAt: null,
+  runtime: { credentialSource: 'native', model: seed.model, reasoningEffort: 'high' },
+}))
 
 const demoIssueWorkspaces: Workspace[] = [
   {
@@ -186,7 +209,7 @@ const demoIssueWorkspaces: Workspace[] = [
       version: 'v0.8.31',
       commit: '426d815b18450172fbcf4c6b6af77c6ae05a4967',
     },
-    sessions: [],
+    sessions: demoQuantSessions,
     agentOverride: { claude: false, codex: false, opencode: false, pi: false },
   },
   {
@@ -224,7 +247,7 @@ export const demoWorkspaces: Workspace[] = [
 ]
 
 // Templates — names + metadata mirror the real template at
-// src/workspaces/templates/chat/template.json. The name matters: the Chat /
+// templates/chat/template.json. The name matters: the Chat /
 // Workspaces sidebars filter on the literal 'chat' template name.
 export const chatTemplate: TemplateInfo = {
   name: 'chat',
