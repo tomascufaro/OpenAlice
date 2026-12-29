@@ -743,6 +743,7 @@ export class IbkrBroker implements IBroker {
   }
 
   async getOrders(orderIds: string[]): Promise<OpenOrder[]> {
+    if (orderIds.length === 0) return []
     const allOrders = await this.bridge.requestOpenOrders()
     return allOrders
       .filter(o => orderIds.includes(String(o.order.orderId)))

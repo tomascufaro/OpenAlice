@@ -66,6 +66,7 @@ export class RequestBridge extends DefaultEWrapper {
 
   // ---- Mode C: single-slot collectors ----
   private openOrdersCollector: {
+    promise: Promise<CollectedOpenOrder[]>
     orders: CollectedOpenOrder[]
     resolve: (orders: CollectedOpenOrder[]) => void
     reject: (err: Error) => void
@@ -251,15 +252,32 @@ export class RequestBridge extends DefaultEWrapper {
 
   /** Request all open orders (batch collector). */
   requestOpenOrders(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<CollectedOpenOrder[]> {
-    return new Promise<CollectedOpenOrder[]>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.openOrdersCollector = null
-        reject(new BrokerError('NETWORK', `Open orders request timed out after ${timeoutMs}ms`))
-      }, timeoutMs)
-
-      this.openOrdersCollector = { orders: [], resolve, reject, timer }
-      this.client_!.reqOpenOrders()
+    // IBKR sends one untagged stream ending in openOrderEnd, even for concurrent callers.
+    if (this.openOrdersCollector) return this.openOrdersCollector.promise
+    let resolve!: (orders: CollectedOpenOrder[]) => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<CollectedOpenOrder[]>((onSuccess, onError) => {
+      resolve = onSuccess
+      reject = onError
     })
+    const timer = setTimeout(() => {
+      this.failOpenOrders(new BrokerError('NETWORK', `Open orders request timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    this.openOrdersCollector = { orders: [], promise, resolve, reject, timer }
+    try {
+      this.client_!.reqOpenOrders()
+    } catch (err) {
+      this.failOpenOrders(BrokerError.from(err, 'NETWORK'))
+    }
+    return promise
+  }
+
+  private failOpenOrders(error: Error): void {
+    const collector = this.openOrdersCollector
+    if (!collector) return
+    clearTimeout(collector.timer)
+    this.openOrdersCollector = null
+    collector.reject(error)
   }
 
   /** Request completed orders (filled/cancelled). */
@@ -426,11 +444,7 @@ export class RequestBridge extends DefaultEWrapper {
     this.accountCache_ = null
     this.accountCachePending_ = null
 
-    if (this.openOrdersCollector) {
-      clearTimeout(this.openOrdersCollector.timer)
-      this.openOrdersCollector.reject(error)
-      this.openOrdersCollector = null
-    }
+    this.failOpenOrders(error)
 
     if (this.completedOrdersCollector) {
       clearTimeout(this.completedOrdersCollector.timer)
@@ -498,6 +512,12 @@ export class RequestBridge extends DefaultEWrapper {
     // pending requests then died as useless timeouts instead of carrying
     // the venue's actionable message.
     if (errorCode >= 2100 && errorCode < 2200) return
+
+    // Gateway reports this permission denial without a request ID.
+    if (reqId === NO_VALID_ID && errorCode === 321 && /trading through this gateway is not allowed/i.test(errorString)) {
+      this.failOpenOrders(classifyIbkrError(errorCode, errorString))
+      return
+    }
 
     // System-level errors (reqId === -1) — connectivity events
     if (reqId === NO_VALID_ID) {
